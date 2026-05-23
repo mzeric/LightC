@@ -13,6 +13,7 @@
 #include "ra.h"
 #include "backend_pipeline.h"
 #include "types.h"
+#include "semantic.h"
 extern int yydebug;
 extern char *yytext;
 extern int yyleng;
@@ -69,6 +70,9 @@ int main(int argc, char** argv){
 	        c_parse_init();
 		yyparse();
 	fflush(stdin);
+
+	// Semantic analysis: type inference + type checking
+	semantic_analyze(top_ast_node, g_type_ctx);
 
 	build_func_cfg(top_ast_node);
 	simplify_bb(ENTRY_BLOCK_PTR->next);

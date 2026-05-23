@@ -351,8 +351,10 @@ public:
         int pointer_alias_set;
 
         bool is_tmp;
+        int pointer_depth;  // number of '*' in declarator (0 = not a pointer)
+        int array_length;   // array size from [N], -1 = incomplete, 0 = not array
 
-        anode_decl():is_tmp(false){}
+        anode_decl():is_tmp(false),pointer_depth(0),array_length(0){}
 
 };
 
@@ -632,6 +634,7 @@ anode build_func_decl(anode declar, anode params);
 anode build_decl(enum anode_code, anode speci, anode declar);
 anode build_parm_decl(anode a, anode b);
 anode build_addr_expr(anode expr);
+anode build1(int code, anode type, anode expr);
 
 
 

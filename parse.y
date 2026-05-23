@@ -86,11 +86,13 @@ extern "C" void check(const char *msg, ...){
 %token <id> STRING_LITERAL
 
 
-%type <num> assignment_operator 
+%type <num> assignment_operator
+%type <num> struct_or_union
 %type <ast_node> 	external_declaration
 %type <ast_node> 	function_definition
 %type <ast_node> 	declarator
 %type <ast_declarator> 	direct_declarator
+%type <num> 		pointer
 %type <ast_args>   	parameter_type_list
 %type <ast_args>   	parameter_list
 %type <ast_declaration>	parameter_declaration
@@ -131,6 +133,12 @@ extern "C" void check(const char *msg, ...){
 %type <ast_declaration>    declaration
 %type <ast_type>	declaration_specifiers
 %type <ast_type>	type_specifier
+%type <ast_type>	struct_or_union_specifier
+%type <ast_type>	specifier_qualifier_list
+%type <ast_node>	struct_declaration
+%type <ast_node>	struct_declarator_list
+%type <ast_node>	struct_declarator
+%type <ast_node>	struct_declaration_list
 %type <ast_qual>	type_qualifier
 %type <ast_qual>	type_qualifier_list
 %type <ast_node>	type_name
@@ -194,6 +202,30 @@ void c_parse_init(void){
 anode get_def_parse(anode id){
 	return NULL;
 }
+
+// Struct field collection helpers
+static std::vector<lightc::FieldDecl> _struct_fields;
+static bool _is_parsing_struct = false;
+
+static void collect_struct_fields(anode specifiers, anode declarator_list) {
+	anode t;
+	for (t = declarator_list; t; t = ANODE_CHAIN(t)) {
+		anode d = ANODE_VALUE(t);
+		if (!d) continue;
+		lightc::FieldDecl fd;
+		if (ANODE_CODE(d) == IDENTIFIER_NODE)
+			fd.name = IDENTIFIER_POINTER(d);
+		else if (((anode_decl*)d)->name)
+			fd.name = IDENTIFIER_POINTER(((anode_decl*)d)->name);
+		else
+			fd.name = "";
+		fd.type = specifiers ? ((anode_type*)specifiers)->type_info : nullptr;
+		fd.offset = 0;
+		if (fd.type)
+			_struct_fields.push_back(fd);
+	}
+}
+
 %}
 
 %%
@@ -481,20 +513,40 @@ declaration
 	}//声明前缀 类型 int 等
 	| declaration_specifiers  init_declarator_list ';' {
 		anode t;
-		
-		
+
 		anode p = ANODE_VALUE($2);
 		ANODE_TYPE(p) = $1;
+		// Propagate type_info from specifier to declarator
+		if ($1 && ((anode_type*)$1)->type_info) {
+			const lightc::Type *ty = ((anode_type*)$1)->type_info;
+			int depth = ((anode_decl*)p)->pointer_depth;
+			for (int i = 0; i < depth; i++)
+				ty = g_type_ctx->get_pointer_type(ty);
+			int alen = ((anode_decl*)p)->array_length;
+			if (alen != 0)
+				ty = g_type_ctx->get_array_type(ty, alen);
+			p->type_info = ty;
+		}
 		push_decl(p);
 
 		for (t = ANODE_CHAIN($2); t; t = ANODE_CHAIN(t)){
 			anode d = ANODE_VALUE(t);
 
 			ANODE_TYPE(d) = $1;
+			if ($1 && ((anode_type*)$1)->type_info) {
+				const lightc::Type *ty = ((anode_type*)$1)->type_info;
+				int depth = ((anode_decl*)d)->pointer_depth;
+				for (int i = 0; i < depth; i++)
+					ty = g_type_ctx->get_pointer_type(ty);
+				int alen = ((anode_decl*)d)->array_length;
+				if (alen != 0)
+					ty = g_type_ctx->get_array_type(ty, alen);
+				d->type_info = ty;
+			}
 			push_decl(d);
 			ANODE_CHAIN(p) = d;
 			p = d;
-		
+
 			check("lower Full 声明 (%s %s = c)\n",
 				anode_code_name(anode_code(ANODE_TYPE(ANODE_VALUE(t)))),
 				IDENTIFIER_POINTER(decl_name(ANODE_VALUE(t))),current_declspaces);
@@ -588,7 +640,12 @@ type_specifier
 			t->type_info = g_type_ctx->char_ty;
 			$$ = t;
 		}
-	| SHORT { $$ = NULL; }
+	| SHORT {
+			anode_type *t = new anode_type(INTEGER_TYPE);
+			TYPE_SIZE(t) = new anode_int_cst(2);
+			t->type_info = g_type_ctx->short_ty;
+			$$ = t;
+		}
 	| INT {
 		anode_type *t = new anode_type(INTEGER_TYPE);
 		TYPE_SIZE(t) = new anode_int_cst(sizeof(HOST_WIDTH_INT));
@@ -604,24 +661,68 @@ type_specifier
 	| FLOAT { $$ = NULL; }
 	| DOUBLE { $$ = NULL; }
 	| SIGNED { $$ = NULL; }
-	| UNSIGNED { $$ = NULL; }
-	| BOOL { $$ = NULL; }
+	| UNSIGNED {
+			anode_type *t = new anode_type(INTEGER_TYPE);
+			TYPE_SIZE(t) = new anode_int_cst(sizeof(HOST_WIDTH_INT));
+			t->type_info = g_type_ctx->uint_ty;
+			$$ = t;
+		}
+	| BOOL {
+			anode_type *t = new anode_type(BOOLEAN_TYPE);
+			t->type_info = g_type_ctx->bool_ty;
+			$$ = t;
+		}
 	| COMPLEX { $$ = NULL; }
 	| IMAGINARY { $$ = NULL; }
-	| struct_or_union_specifier { $$ = NULL; }
+	| struct_or_union_specifier { $$ = $1; }
 	| enum_specifier { $$ = NULL; }
 	| TYPE_NAME { $$ = NULL; }
 	;
 
 struct_or_union_specifier
-	: struct_or_union IDENTIFIER LEFT_BRACE struct_declaration_list RIGHT_BRACE
-	| struct_or_union LEFT_BRACE struct_declaration_list RIGHT_BRACE
-	| struct_or_union IDENTIFIER
+	: struct_or_union IDENTIFIER LEFT_BRACE struct_declaration_list RIGHT_BRACE {
+		// struct NAME { fields... } — create StructType with body
+		const char *name = $2;
+		bool is_union = ($1 == UNION);
+		const lightc::StructType *st = g_type_ctx->get_struct_type(name, is_union);
+		// set_body requires non-const, but get_struct_type returns const
+		const_cast<lightc::StructType*>(st)->set_body(_struct_fields);
+		_struct_fields.clear();
+		_is_parsing_struct = false;
+
+		anode_type *t = new anode_type(is_union ? UNION_TYPE : RECORD_TYPE);
+		t->type_info = st;
+		$$ = t;
+		free((void*)name);
+	}
+	| struct_or_union LEFT_BRACE struct_declaration_list RIGHT_BRACE {
+		// anonymous struct
+		bool is_union = ($1 == UNION);
+		const lightc::StructType *st = g_type_ctx->get_struct_type("", is_union);
+		const_cast<lightc::StructType*>(st)->set_body(_struct_fields);
+		_struct_fields.clear();
+		_is_parsing_struct = false;
+
+		anode_type *t = new anode_type(is_union ? UNION_TYPE : RECORD_TYPE);
+		t->type_info = st;
+		$$ = t;
+	}
+	| struct_or_union IDENTIFIER {
+		// forward reference: struct NAME
+		const char *name = $2;
+		bool is_union = ($1 == UNION);
+		const lightc::StructType *st = g_type_ctx->get_struct_type(name, is_union);
+
+		anode_type *t = new anode_type(is_union ? UNION_TYPE : RECORD_TYPE);
+		t->type_info = st;
+		$$ = t;
+		free((void*)name);
+	}
 	;
 
 struct_or_union
-	: STRUCT
-	| UNION
+	: STRUCT { $$ = STRUCT; }
+	| UNION { $$ = UNION; }
 	;
 
 struct_declaration_list
@@ -630,7 +731,9 @@ struct_declaration_list
 	;
 
 struct_declaration
-	: specifier_qualifier_list struct_declarator_list ';'
+	: specifier_qualifier_list struct_declarator_list ';' {
+		collect_struct_fields($1, $2);
+	}
 	;
 
 specifier_qualifier_list
@@ -686,7 +789,10 @@ function_specifier
 	;
 
 declarator
-	: pointer direct_declarator { $$ = $2; }
+	: pointer direct_declarator {
+		$$ = $2;
+		((anode_decl*)$$)->pointer_depth = $1;
+	}
 	| direct_declarator {
 		$$ = $1;
 	}
@@ -709,12 +815,23 @@ direct_declarator /* 代表所有声明语句中的变量 */
 	}/* 下面都是数组声明 */
 	| direct_declarator '[' type_qualifier_list assignment_expression ']'{check("1");}
 	| direct_declarator '[' type_qualifier_list ']'{check("1");}
-	| direct_declarator '[' assignment_expression ']'{check("1");}
+	| direct_declarator '[' assignment_expression ']'{
+		$$ = $1;
+		// Extract array size from constant expression
+		if ($3 && ANODE_CODE($3) == INTEGER_CST) {
+			((anode_decl*)$$)->array_length = ((anode_int_cst*)$3)->cst();
+		} else {
+			((anode_decl*)$$)->array_length = -1; // incomplete
+		}
+	}
 	| direct_declarator '[' STATIC type_qualifier_list assignment_expression ']'{check("1");}
 	| direct_declarator '[' type_qualifier_list STATIC assignment_expression ']'{check("1");}
 	| direct_declarator '[' type_qualifier_list '*' ']'{check("1");}
 	| direct_declarator '[' '*' ']'{check("1");}
-	| direct_declarator '[' ']'{check("1");}
+	| direct_declarator '[' ']'{
+		$$ = $1;
+		((anode_decl*)$$)->array_length = -1; // incomplete array
+	}
 	| direct_declarator '(' parameter_type_list ')' {
 		check("函数_declarator");
 		$$ = build_func_decl($1, $3);
@@ -733,10 +850,10 @@ direct_declarator /* 代表所有声明语句中的变量 */
 	;
 
 pointer
-	: '*'
-	| '*' type_qualifier_list
-	| '*' pointer
-	| '*' type_qualifier_list pointer
+	: '*' { $$ = 1; }
+	| '*' type_qualifier_list { $$ = 1; }
+	| '*' pointer { $$ = 1 + $2; }
+	| '*' type_qualifier_list pointer { $$ = 1 + $3; }
 	;
 
 type_qualifier_list
