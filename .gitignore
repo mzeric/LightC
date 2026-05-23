@@ -1,0 +1,7 @@
+/*.exe
+*.o
+._*
+lc
+parse.cc
+parse.hh
+token.cpp
