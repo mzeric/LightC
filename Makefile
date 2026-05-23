@@ -16,6 +16,12 @@ token.cpp : token.l parse.cc
 	flex -t token.l > token.cpp
 %.o:%.c ${Headers}
 
+test/test_types: test/test_types.cc types.o types.h
+	${CXX} ${CXXFLAGS} -I. test/test_types.cc types.o -o test/test_types
+
+test: test/test_types
+	./test/test_types
+
 clean:
-	rm -f *.o parse.cc parse.hh token.cpp lc
-.PHONY: all clean
+	rm -f *.o parse.cc parse.hh token.cpp lc test/test_types
+.PHONY: all clean test
