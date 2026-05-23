@@ -134,6 +134,10 @@ anode build_decl(enum anode_code code, anode name, anode type){
         ANODE_CODE(t) = code;
         ANODE_DECL_NAME(t) = name;
         ANODE_TYPE(t) = type;
+        // Bridge to new type system
+        if (type && type->type_info) {
+            t->type_info = type->type_info;
+        }
 
         return t;
 }
@@ -141,6 +145,10 @@ anode build_pointer_type(anode type)
 {
 	anode_type *t = new anode_type(POINTER_TYPE);
 	ANODE_TYPE(t) = type;
+	// Bridge to new type system
+	if (g_type_ctx && type && type->type_info) {
+		t->type_info = g_type_ctx->get_pointer_type(type->type_info);
+	}
 	return t;
 }
 anode build_addr_expr(anode expr)
