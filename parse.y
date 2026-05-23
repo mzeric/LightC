@@ -4,6 +4,7 @@
 
 #include "anode.h"
 #include "lexer.h"
+#include "types.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -579,28 +580,28 @@ storage_class_specifier
 type_specifier
 	: VOID {
 			anode_type *t = new anode_type(VOID_TYPE);
+			t->type_info = g_type_ctx->void_ty;
 			$$ = t;
 		}
 	| CHAR {
-		//$$ = new BuiltinType(BuiltinType::Char);
-		$$ = NULL;
-	}
+			anode_type *t = new anode_type(CHAR_TYPE);
+			t->type_info = g_type_ctx->char_ty;
+			$$ = t;
+		}
 	| SHORT { $$ = NULL; }
 	| INT {
 		anode_type *t = new anode_type(INTEGER_TYPE);
 		TYPE_SIZE(t) = new anode_int_cst(sizeof(HOST_WIDTH_INT));
+		t->type_info = g_type_ctx->int_ty;
 		$$ = t;
-
-		//$$ = new BuiltinType(BuiltinType::Integer);
-		//$$->ast_type = llvm::Type::getInt32Ty(*llvm_context);
-		//std::cout << "hello type_specifier" << std::endl;
 	}
-	| LONG { $$ = NULL; }
-	| FLOAT {
-//		$$ = new ASTType();
-//		$$->ast_type = llvm::Type::getFloatTy(*llvm_context);
-		$$ = NULL;
-	}
+	| LONG {
+			anode_type *t = new anode_type(INTEGER_TYPE);
+			TYPE_SIZE(t) = new anode_int_cst(8);
+			t->type_info = g_type_ctx->long_ty;
+			$$ = t;
+		}
+	| FLOAT { $$ = NULL; }
 	| DOUBLE { $$ = NULL; }
 	| SIGNED { $$ = NULL; }
 	| UNSIGNED { $$ = NULL; }

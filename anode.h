@@ -11,8 +11,7 @@
 #include <set>
 #include <list>
 #include <map>
-
-
+#include "types.h"
 
 #define DEFTREECODE(sym, name, type, len) sym,
 enum anode_code{
@@ -102,7 +101,8 @@ class anode_node{
 public:
         anode           chain;
         unsigned        code;
-        anode           type; /* each has a type info */
+        anode           type; /* each has a type info (legacy anode_type) */
+        const lightc::Type *type_info; /* new type system (nullable) */
         unsigned short  stack_index;
         struct basic_block_s *basic_block;
 
@@ -142,10 +142,11 @@ public:
     anode_node(){
         chain = NULL;
         type  = NULL;
+        type_info = nullptr;
         version = 0;
         stack_index = 0;
         users = new std::set<anode*>;
-        
+
         is_reg = false;
         addr = 0;
         hint = NULL;

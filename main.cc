@@ -12,6 +12,7 @@
 #include "emit.h"
 #include "ra.h"
 #include "backend_pipeline.h"
+#include "types.h"
 extern int yydebug;
 extern char *yytext;
 extern int yyleng;
@@ -60,6 +61,11 @@ int main(int argc, char** argv){
 	}
 
 	yydebug = 0;
+
+	// Initialize global type context
+	lightc::TypeContext type_ctx;
+	g_type_ctx = &type_ctx;
+
 	        c_parse_init();
 		yyparse();
 	fflush(stdin);
