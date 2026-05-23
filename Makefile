@@ -1,6 +1,6 @@
 OBJS=token.o anode.o main.o decl.o ssa_cons2.o parse.o dfa.o ra.o lower.o \
-     ssa_cons.o code.o code_legacy.o code_olive.o backend.o \
-     ssa_destruct.o emit.o isel.o burg.o codegen_burg.o emit_final.o backend_pipeline.o
+     ssa_cons.o ssa_destruct.o emit.o isel.o burg.o codegen_burg.o \
+     emit_final.o backend_pipeline.o
 Headers= anode.h
 
 # Try to detect Lua via pkg-config

@@ -8,8 +8,6 @@
 #include "parse.hh"
 #include "dfa.h"
 #include "lower.h"
-#include "code.h"
-#include "code_legacy.h"
 #include "ssa_destruct.h"
 #include "emit.h"
 #include "ra.h"
