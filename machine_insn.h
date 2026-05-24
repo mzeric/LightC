@@ -29,6 +29,10 @@ enum MOp {
     MOP_RET,          // ret (value in eax)
     MOP_PROLOGUE,     // push rbp; mov rsp,rbp; sub rsp,N
     MOP_LEAVE,        // leave; ret
+    MOP_LOAD_IND,     // vd = [vs[0]]       indirect load (movq (%reg), %dst)
+    MOP_STORE_IND,    // [vs[0]] = vs[1]    indirect store (movq %src, (%reg))
+    MOP_LEA,          // vd = &stack[var]   leaq offset(%rbp), %dst
+    MOP_ADD_SCALED,   // vd = vs[0] + vs[1] * imm  scaled add for pointer arithmetic
     MOP_NOP,          // no-op
 };
 
@@ -42,6 +46,7 @@ struct MInsn {
     int          vs[2];        // source vregs (-1 = none)
     int64_t      imm;          // immediate value
     int          fp_offset;    // stack frame offset (LOAD/STORE, base=rbp)
+    int          scale;        // scale factor for MOP_ADD_SCALED (1,2,4,8)
     CC           cc;           // condition code (CMP/JCC)
     const char*  label;        // label / function name string
 
@@ -49,10 +54,11 @@ struct MInsn {
     int          pd;           // physical dest register (-1 = unassigned)
     int          ps[2];        // physical source registers
     bool         is_spilled;
+    bool         ptr_sz;       // true if this insn moves/loads/stores a 64-bit pointer
 
     MInsn()
-        : op(MOP_NOP), vd(-1), imm(0), fp_offset(0), cc(CC_EQ),
-          label(nullptr), pd(-1), is_spilled(false) {
+        : op(MOP_NOP), vd(-1), imm(0), fp_offset(0), scale(1), cc(CC_EQ),
+          label(nullptr), pd(-1), is_spilled(false), ptr_sz(false) {
         vs[0] = vs[1] = -1;
         ps[0] = ps[1] = -1;
     }

@@ -21,8 +21,22 @@ public:
 
     int alloc(anode var) {
         if (offsets_.find(var) == offsets_.end()) {
+            // Determine size from type_info
+            int sz = 4; // default: int
+            if (var->type_info) {
+                int tsz = var->type_info->size();
+                if (tsz > 0) sz = tsz;
+            } else if (var->type && TYPE_SIZE(var->type)) {
+                anode sz_node = TYPE_SIZE(var->type);
+                if (ANODE_CODE(sz_node) == INTEGER_CST)
+                    sz = (int)((anode_int_cst*)sz_node)->int_cst;
+            }
+            if (sz <= 0) sz = 4;
+            // Align current offset down, then allocate sz bytes
+            int align = (sz >= 8) ? 8 : 4;
+            next_offset_ &= ~(align - 1);
+            next_offset_ -= sz;
             offsets_[var] = next_offset_;
-            next_offset_ -= 4;
         }
         return offsets_[var];
     }

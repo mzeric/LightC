@@ -61,8 +61,28 @@ BurgNode* BurgMatcher::build_dag(anode expr) {
         if (node->kids[0]) node->kids[0]->parent = node;
         if (node->kids[1]) node->kids[1]->parent = node;
         break;
-    default:
+    case MEM_REF:
+        // MEM_REF[base, offset] — kid 0 is the base address
+        node->kids[0] = build_dag(ANODE_OPERAND(expr, 0));
+        node->nkids = 1;
+        if (node->kids[0]) node->kids[0]->parent = node;
         break;
+    case ADDR_EXPR:
+        // &x — kid 0 is the operand
+        node->kids[0] = build_dag(ANODE_OPERAND(expr, 0));
+        node->nkids = 1;
+        if (node->kids[0]) node->kids[0]->parent = node;
+        break;
+    case NEGATE_EXPR:
+        // -x — kid 0 is the operand
+        node->kids[0] = build_dag(ANODE_OPERAND(expr, 0));
+        node->nkids = 1;
+        if (node->kids[0]) node->kids[0]->parent = node;
+        break;
+    default:
+        // Unsupported node type — let emit_direct handle it
+        delete node;
+        return NULL;
     }
 
     return node;

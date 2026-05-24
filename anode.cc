@@ -48,22 +48,22 @@ const char *anode_code_name(int code) { return _anode_code_name[(int)code]; }
 //anode integer_types[itk_none];
 void anode_check_failed(const anode node, int code, const char*file,
 		int line, const char* function){
-	      printf
-        ("tree check: expected %s, have %s in %s:%d\n",
+	      fprintf(stderr,
+        "tree check: expected %s, have %s in %s:%d\n",
                 anode_code_name(code), anode_code_name(anode_code(node)),
                 function, line);
 }
 void anode_class_check_failed(const anode node, int cl, const char *file,
                 int line, const char* function){
-        printf
-        ("tree check: expected class '%c', have '%c' (%s) in %s, at %s:%d\n",
+        fprintf(stderr,
+        "tree check: expected class '%c', have '%c' (%s) in %s, at %s:%d\n",
                 cl, anode_code_class(anode_code(node)),
                 anode_code_name(node->code), function, file, line);
 }
 void anode_operand_check_failed (int idx, int code, const char *file,
                                 int line, const char *function){
-        printf
-        ("tree check: accessed operand %d of %s with %d operands in %s, at %s:%d",
+        fprintf(stderr,
+        "tree check: accessed operand %d of %s with %d operands in %s, at %s:%d",
                 idx + 1, anode_code_name(code), anode_code_length (code), function,
                 file, line);
 }

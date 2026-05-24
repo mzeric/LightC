@@ -95,6 +95,8 @@ DEFTREECODE (INDIRECT_REF, "indirect_ref", 'r', 1)
 DEFTREECODE (MEM_REF, "mem_ref", 'r', 2)
 /* 数组的访问. Operand 0 是数组; operand 1 是下标 */
 DEFTREECODE (ARRAY_REF, "array_ref", 'r', 2)
+/* 结构体成员访问 s.field. Operand 0 是结构体; operand 1 是 field name */
+DEFTREECODE (COMPONENT_REF, "component_ref", 'r', 2)
 
 
 /* 表达式 */
@@ -184,6 +186,7 @@ DEFTREECODE (BIT_IOR_EXPR, "bit_ior_expr", '2', 2)
 DEFTREECODE (BIT_XOR_EXPR, "bit_xor_expr", '2', 2)
 DEFTREECODE (BIT_AND_EXPR, "bit_and_expr", '2', 2)
 DEFTREECODE (BIT_NOT_EXPR, "bit_not_expr", '1', 1)
+DEFTREECODE (NEGATE_EXPR, "negate_expr", '1', 1)
 
 /*  居然是在这里处理这种特性
 ANDIF and ORIF allow the second operand not to be computed if the
@@ -265,7 +268,7 @@ DEFTREECODE (SWITCH_EXPR, "switch_expr", 'e', 2)
 
 /* */
 DEFTREECODE (SIZEOF_EXPR, "sizeof_expr", '1', 1)
-DEFTREECODE (ARROW_EXPR, "arrow_expr", 'e', 1)
+DEFTREECODE (ARROW_EXPR, "arrow_expr", 'r', 2)
 DEFTREECODE (ALIGNOF_EXPR, "alignof_expr", '1', 1)
 
 /* Used to represent an expression statement.  Use `EXPR_STMT_EXPR' to

@@ -1,37 +1,46 @@
 #ifndef _LOWER_H
 #define _LOWER_H
 
+// Status codes
+enum lower_status {
+    LS_ERROR     = -2,
+    LS_UNHANDLED = -1,
+    LS_OK        = 0,
+    LS_DONE      = 1
+};
+
+// Entry point: lower all basic blocks
 void lower_bb(bb_t *b);
 
-enum lower_status{
-        LS_ERROR        = -2,
-        LS_UNHANDLED    = -1,
-        LS_OK           = 0,
-        LS_DONE         = 1
-};
-#define how_none 0
-#define how_l 1
-#define how_r 2
-#define how_e (how_l | how_r)
+// Core lowering functions
+anode lower_rvalue(anode expr, anode_seq *pre);
+void lower_statement(anode stmt, anode_seq *pre);
+void lower_assign(anode stmt, anode_seq *pre);
 
-enum gimple_rhs_class
-{
-  IR_INVALID_RHS,   /* The expression cannot be used on the RHS.  */
-  IR_TERNARY_RHS,   /* The expression is a ternary operation.  */
-  IR_BINARY_RHS,    /* The expression is a binary operation.  */
-  IR_UNARY_RHS,     /* The expression is a unary operation.  */
-  IR_SINGLE_RHS     /* The expression is a single object (an SSA
-                           name, a _DECL, a _REF, etc.  */
-};
-typedef union ir_stmt_d * superir;
+// Classification functions
+bool is_ir_atom(anode t);      // can be an operand without lowering
+bool is_ir_val(anode t);       // can be RHS of MODIFY_EXPR
+bool is_ir_lvalue(anode t);    // can be LHS of MODIFY_EXPR
+bool is_ir_stmt(anode t);      // is a complete statement
 
-typedef bool(*if_ir_t)(anode);
+// Legacy helpers (kept for compatibility)
+bool is_ir_variable(anode t);
+bool is_ir_id(anode t);
+bool is_ir_addressable(anode t);
+bool is_ir_constant(anode t);
+bool is_ins_rhs(anode t);
 
-anode create_tmp_var(anode var);/* name as T.xx */
-bool is_ins_rhs(anode t);/* suitable for the operand of one machine-ins */
+// Temporary variable creation
+anode create_tmp_var(anode var);
+anode create_tmp_var_raw(anode type, const char *prefix);
+anode create_tmp_var_name(const char *prefix);
 
-enum lower_status lower_expr(anode *expr, anode_seq *pre, anode_seq *post, if_ir_t, int how_);
-enum lower_status lower_and_add(anode expr_p, anode_seq *pre_p);
-enum lower_status lower_self_mod_expr(anode *expr_p, anode_seq *pre_p, anode_seq *post_p, int want);
-enum lower_status lower_cond_expr(anode *expr_p, anode_seq *pre_p, int how_);
+// Emit tmp = value; return tmp
+anode emit_tmp(anode value, anode_seq *pre);
+
+// Sequence operations
+void lower_seq_add(anode_seq *dst, anode_seq src);
+void lower_add_ir(anode_seq *dst, anode_seq src);
+enum lower_status lower_and_add(anode expr, anode_seq *pre_p);
+
 #endif

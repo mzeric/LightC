@@ -269,15 +269,25 @@ postfix_expression
 	: primary_expression {
 		$$ = $1;
 	}
-	| postfix_expression '[' expression ']'
+	| postfix_expression '[' expression ']'{
+		$$ = build_stmt(ARRAY_REF, $1, $3);
+	}
 	| postfix_expression '(' ')' {
 		$$ = build_stmt(CALL_EXPR, $1, NULL);
 	}
 	| postfix_expression '(' argument_expression_list ')' {
 		$$ = build_stmt(CALL_EXPR, $1, $3);
 	}
-	| postfix_expression '.' IDENTIFIER
-	| postfix_expression PTR_OP IDENTIFIER
+	| postfix_expression '.' IDENTIFIER{
+		anode field = new anode_identifier($3);
+		$$ = build_stmt(COMPONENT_REF, $1, field);
+		free($3);
+	}
+	| postfix_expression PTR_OP IDENTIFIER{
+		anode field = new anode_identifier($3);
+		$$ = build_stmt(ARROW_EXPR, $1, field);
+		free($3);
+	}
 	| postfix_expression INC_OP{
 		/* second operands should be the sizeof first operand */
 		$$ = build_stmt(POSTINCREMENT_EXPR, $1, TYPE_SIZE(ANODE_TYPE($1)));
@@ -308,22 +318,27 @@ unary_expression
 	| DEC_OP unary_expression{
 		$$ = build_stmt(PREDECREMENT_EXPR, $2, TYPE_SIZE(ANODE_TYPE($2)));
 	}
-	| unary_operator cast_expression { $$ = $2; }
+	| '&' cast_expression {
+		$$ = build_stmt(ADDR_EXPR, $2);
+	}
+	| '*' cast_expression {
+		$$ = build_stmt(INDIRECT_REF, $2);
+	}
+	| '-' cast_expression {
+		$$ = build_stmt(NEGATE_EXPR, $2);
+	}
+	| '~' cast_expression {
+		$$ = build_stmt(BIT_NOT_EXPR, $2);
+	}
+	| '!' cast_expression {
+		$$ = build_stmt(TRUTH_NOT_EXPR, $2);
+	}
 	| SIZEOF unary_expression{
 		$$ = TYPE_SIZE(ANODE_TYPE($2));
 	}
 	| SIZEOF '(' type_name ')'{
 		$$ = TYPE_SIZE(ANODE_TYPE($3));
 	}
-	;
-
-unary_operator
-	: '&'
-	| '*'
-	| '+'
-	| '-'
-	| '~'
-	| '!'
 	;
 
 cast_expression

@@ -29,38 +29,19 @@ public:
     void emit_function(basic_block_t *start) override {
         fprintf(stderr, "=== BURG DAG Code Generation ===\n");
 
-        // Phase 1: Allocate locations
-        for (basic_block_t *b = start; b && b != EXIT_BLOCK_PTR; b = b->next) {
-            for (anode s = b->entry; s; s = ANODE_CHAIN(s)) {
-                anode stmt = ANODE_VALUE(s);
-                if (!stmt) continue;
-
-                if (anode_code(stmt) == DECL_STMT) {
-                    anode decl_list = ANODE_OPERAND(stmt, 0);
-                    for (anode d = ANODE_VALUE(decl_list); d; d = ANODE_CHAIN(d)) {
-                        if (anode_code(d) == VAR_DECL) {
-                            locs_.alloc(d);
-                        }
-                    }
-                } else if (anode_code(stmt) == MODIFY_EXPR) {
-                    anode lhs = ANODE_OPERAND(stmt, 0);
-                    if (lhs && anode_code(lhs) == VAR_DECL) {
-                        locs_.alloc(lhs);
-                    }
-                }
-            }
-        }
-
-        // Phase 2: Emit prologue
+        // Phase 1: Emit each block using BURG DAG
+        // (variable allocation happens during emit_expr when VAR_DECL is encountered)
+        // Emit placeholder prologue first, patch stack size after all allocations
         MInsn prologue;
         prologue.op = MOP_PROLOGUE;
-        prologue.imm = locs_.stack_size();
         mf_->emit(prologue);
+        int prologue_idx = mf_->insns.size() - 1;
 
-        // Phase 3: Emit each block using BURG DAG
         map<string, string> label_map;
         for (basic_block_t *b = start; b && b != EXIT_BLOCK_PTR; b = b->next) {
-            for (anode s = b->entry; s; s = ANODE_CHAIN(s)) {
+            // Use lowered IR if available, otherwise fall back to original AST
+            anode seq = b->lower_ir ? b->lower_ir : b->entry;
+            for (anode s = seq; s; s = ANODE_CHAIN(s)) {
                 anode stmt = ANODE_VALUE(s);
                 if (!stmt) continue;
                 if (anode_code(stmt) == IR_LABEL) {
@@ -81,6 +62,11 @@ public:
                 }
             }
         }
+
+        // Patch prologue with actual stack size (aligned to 16)
+        int raw_size = locs_.stack_size();
+        int aligned_size = (raw_size + 15) & ~15;
+        mf_->insns[prologue_idx].imm = aligned_size;
 
         fprintf(stderr, "=== BURG DAG Code Generation done ===\n");
     }
@@ -131,8 +117,22 @@ private:
         case DECL_STMT: {
             anode decl_list = ANODE_OPERAND(stmt, 0);
             for (anode d = ANODE_VALUE(decl_list); d; d = ANODE_CHAIN(d)) {
-                if (anode_code(d) == VAR_DECL) {
-                    locs_.alloc(d);
+                anode var = d;
+                // Unwrap IR_SSA_NAME to get the underlying VAR_DECL
+                if (anode_code(d) == IR_SSA_NAME)
+                    var = ((anode_ssa_name*)d)->var;
+                if (anode_code(var) == VAR_DECL) {
+                    locs_.alloc(var);
+                    // Emit store for initializer if present
+                    anode_decl *vd = (anode_decl*)var;
+                    if (vd->initial) {
+                        int vr = emit_expr(vd->initial);
+                        MInsn store;
+                        store.op = MOP_STORE;
+                        store.vs[0] = vr;
+                        store.fp_offset = locs_.get_offset(var);
+                        mf_->emit(store);
+                    }
                 }
             }
             break;
@@ -145,6 +145,7 @@ private:
 
             int vr = emit_expr(rhs);
 
+            // LHS is already normalized by lower.cc: only VAR_DECL or MEM_REF
             if (anode_code(lhs) == VAR_DECL) {
                 locs_.alloc(lhs);
                 MInsn store;
@@ -152,6 +153,43 @@ private:
                 store.vs[0] = vr;
                 store.fp_offset = locs_.get_offset(lhs);
                 mf_->emit(store);
+            } else if (anode_code(lhs) == MEM_REF) {
+                // Store through pointer: *ptr = value
+                anode base = ANODE_OPERAND(lhs, 0);
+                anode offset_node = ANODE_OPERAND(lhs, 1);
+                int vbase = emit_expr(base);
+                int offset = 0;
+                if (offset_node && anode_code(offset_node) == INTEGER_CST)
+                    offset = (int)((anode_int_cst*)offset_node)->int_cst;
+
+                if (offset == 0) {
+                    MInsn store;
+                    store.op = MOP_STORE_IND;
+                    store.vs[0] = vbase;
+                    store.vs[1] = vr;
+                    mf_->emit(store);
+                } else {
+                    int voff = mf_->new_vreg();
+                    MInsn mov_off;
+                    mov_off.op = MOP_MOV_IMM;
+                    mov_off.vd = voff;
+                    mov_off.imm = offset;
+                    mf_->emit(mov_off);
+
+                    int vaddr = mf_->new_vreg();
+                    MInsn add;
+                    add.op = MOP_ADD;
+                    add.vd = vaddr;
+                    add.vs[0] = vbase;
+                    add.vs[1] = voff;
+                    mf_->emit(add);
+
+                    MInsn store;
+                    store.op = MOP_STORE_IND;
+                    store.vs[0] = vaddr;
+                    store.vs[1] = vr;
+                    mf_->emit(store);
+                }
             }
             break;
         }
@@ -406,6 +444,75 @@ private:
             mf_->emit(cmp);
             return vleft;
         }
+        case NEGATE_EXPR: {
+            if (node->kids[0]) vleft = emit_from_dag(node->kids[0]);
+            int vd = mf_->new_vreg();
+            MInsn insn;
+            insn.op = MOP_NEG;
+            insn.vd = vd;
+            insn.vs[0] = vleft;
+            mf_->emit(insn);
+            return vd;
+        }
+        case ADDR_EXPR: {
+            anode operand = node->ir_node ? ANODE_OPERAND(node->ir_node, 0) : nullptr;
+            if (operand && anode_code(operand) == VAR_DECL) {
+                locs_.alloc(operand);
+                int vd = mf_->new_vreg();
+                MInsn insn;
+                insn.op = MOP_LEA;
+                insn.vd = vd;
+                insn.fp_offset = locs_.get_offset(operand);
+                mf_->emit(insn);
+                return vd;
+            }
+            // Fallback: emit child and return
+            for (int k = 0; k < node->nkids; k++)
+                if (node->kids[k]) emit_from_dag(node->kids[k]);
+            return mf_->new_vreg();
+        }
+        case MEM_REF: {
+            // MEM_REF[base, offset] — indirect load
+            if (node->kids[0]) vleft = emit_from_dag(node->kids[0]);
+            int offset = 0;
+            if (node->ir_node) {
+                anode off_node = ANODE_OPERAND(node->ir_node, 1);
+                if (off_node && anode_code(off_node) == INTEGER_CST)
+                    offset = (int)((anode_int_cst*)off_node)->int_cst;
+            }
+            if (offset == 0) {
+                int vd = mf_->new_vreg();
+                MInsn insn;
+                insn.op = MOP_LOAD_IND;
+                insn.vd = vd;
+                insn.vs[0] = vleft;
+                mf_->emit(insn);
+                return vd;
+            } else {
+                int voff = mf_->new_vreg();
+                MInsn mov_off;
+                mov_off.op = MOP_MOV_IMM;
+                mov_off.vd = voff;
+                mov_off.imm = offset;
+                mf_->emit(mov_off);
+
+                int vaddr = mf_->new_vreg();
+                MInsn add;
+                add.op = MOP_ADD;
+                add.vd = vaddr;
+                add.vs[0] = vleft;
+                add.vs[1] = voff;
+                mf_->emit(add);
+
+                int vd = mf_->new_vreg();
+                MInsn load;
+                load.op = MOP_LOAD_IND;
+                load.vd = vd;
+                load.vs[0] = vaddr;
+                mf_->emit(load);
+                return vd;
+            }
+        }
         default:
             return mf_->new_vreg();
         }
@@ -483,6 +590,75 @@ private:
             insn.vs[1] = vb;
             mf_->emit(insn);
             return vd;
+        }
+        case NEGATE_EXPR: {
+            int va = emit_direct(ANODE_OPERAND(expr, 0));
+            int vd = mf_->new_vreg();
+            MInsn insn;
+            insn.op = MOP_NEG;
+            insn.vd = vd;
+            insn.vs[0] = va;
+            mf_->emit(insn);
+            return vd;
+        }
+        case ADDR_EXPR: {
+            // &x — compute address of variable (lea)
+            anode operand = ANODE_OPERAND(expr, 0);
+            if (operand && anode_code(operand) == VAR_DECL) {
+                locs_.alloc(operand);
+                int vd = mf_->new_vreg();
+                MInsn insn;
+                insn.op = MOP_LEA;
+                insn.vd = vd;
+                insn.fp_offset = locs_.get_offset(operand);
+                mf_->emit(insn);
+                return vd;
+            }
+            return mf_->new_vreg();
+        }
+        case MEM_REF: {
+            // MEM_REF[base, offset] — indirect load
+            anode base = ANODE_OPERAND(expr, 0);
+            anode offset_node = ANODE_OPERAND(expr, 1);
+            int vbase = emit_direct(base);
+            int offset = 0;
+            if (offset_node && anode_code(offset_node) == INTEGER_CST)
+                offset = (int)((anode_int_cst*)offset_node)->int_cst;
+
+            if (offset == 0) {
+                // Simple indirect load: vd = [base]
+                int vd = mf_->new_vreg();
+                MInsn insn;
+                insn.op = MOP_LOAD_IND;
+                insn.vd = vd;
+                insn.vs[0] = vbase;
+                mf_->emit(insn);
+                return vd;
+            } else {
+                // Load with offset: add offset to base, then indirect load
+                int voff = mf_->new_vreg();
+                MInsn mov_off;
+                mov_off.op = MOP_MOV_IMM;
+                mov_off.vd = voff;
+                mov_off.imm = offset;
+                mf_->emit(mov_off);
+
+                int vaddr = mf_->new_vreg();
+                MInsn add;
+                add.op = MOP_ADD;
+                add.vd = vaddr;
+                add.vs[0] = vbase;
+                add.vs[1] = voff;
+                mf_->emit(add);
+
+                int vd = mf_->new_vreg();
+                MInsn load;
+                load.op = MOP_LOAD_IND;
+                load.vd = vd;
+                load.vs[0] = vaddr;
+                mf_->emit(load);
+                return vd;
+            }
         }
         default:
             return mf_->new_vreg();

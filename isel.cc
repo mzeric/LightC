@@ -109,8 +109,109 @@ int ISelContext::emit_expr(anode expr) {
             store.vs[0] = vr;
             store.fp_offset = locs_.get_offset(lhs);
             mf_.emit(store);
+        } else if (lhs && anode_code(lhs) == MEM_REF) {
+            anode base = ANODE_OPERAND(lhs, 0);
+            anode offset_node = ANODE_OPERAND(lhs, 1);
+            int vbase = emit_expr(base);
+            int offset = 0;
+            if (offset_node && anode_code(offset_node) == INTEGER_CST)
+                offset = (int)((anode_int_cst*)offset_node)->int_cst;
+
+            if (offset == 0) {
+                MInsn store;
+                store.op = MOP_STORE_IND;
+                store.vs[0] = vbase;
+                store.vs[1] = vr;
+                mf_.emit(store);
+            } else {
+                int voff = mf_.new_vreg();
+                MInsn mov_off;
+                mov_off.op = MOP_MOV_IMM;
+                mov_off.vd = voff;
+                mov_off.imm = offset;
+                mf_.emit(mov_off);
+
+                int vaddr = mf_.new_vreg();
+                MInsn add;
+                add.op = MOP_ADD;
+                add.vd = vaddr;
+                add.vs[0] = vbase;
+                add.vs[1] = voff;
+                mf_.emit(add);
+
+                MInsn store;
+                store.op = MOP_STORE_IND;
+                store.vs[0] = vaddr;
+                store.vs[1] = vr;
+                mf_.emit(store);
+            }
         }
         return vr;
+    }
+    case NEGATE_EXPR: {
+        int va = emit_expr(ANODE_OPERAND(expr, 0));
+        int vd = mf_.new_vreg();
+        MInsn insn;
+        insn.op = MOP_NEG;
+        insn.vd = vd;
+        insn.vs[0] = va;
+        mf_.emit(insn);
+        return vd;
+    }
+    case ADDR_EXPR: {
+        anode operand = ANODE_OPERAND(expr, 0);
+        if (operand && anode_code(operand) == VAR_DECL) {
+            locs_.alloc(operand);
+            int vd = mf_.new_vreg();
+            MInsn insn;
+            insn.op = MOP_LEA;
+            insn.vd = vd;
+            insn.fp_offset = locs_.get_offset(operand);
+            mf_.emit(insn);
+            return vd;
+        }
+        return mf_.new_vreg();
+    }
+    case MEM_REF: {
+        anode base = ANODE_OPERAND(expr, 0);
+        anode offset_node = ANODE_OPERAND(expr, 1);
+        int vbase = emit_expr(base);
+        int offset = 0;
+        if (offset_node && anode_code(offset_node) == INTEGER_CST)
+            offset = (int)((anode_int_cst*)offset_node)->int_cst;
+
+        if (offset == 0) {
+            int vd = mf_.new_vreg();
+            MInsn insn;
+            insn.op = MOP_LOAD_IND;
+            insn.vd = vd;
+            insn.vs[0] = vbase;
+            mf_.emit(insn);
+            return vd;
+        } else {
+            int voff = mf_.new_vreg();
+            MInsn mov_off;
+            mov_off.op = MOP_MOV_IMM;
+            mov_off.vd = voff;
+            mov_off.imm = offset;
+            mf_.emit(mov_off);
+
+            int vaddr = mf_.new_vreg();
+            MInsn add;
+            add.op = MOP_ADD;
+            add.vd = vaddr;
+            add.vs[0] = vbase;
+            add.vs[1] = voff;
+            mf_.emit(add);
+
+            int vd = mf_.new_vreg();
+            MInsn load;
+            load.op = MOP_LOAD_IND;
+            load.vd = vd;
+            load.vs[0] = vaddr;
+            mf_.emit(load);
+            return vd;
+        }
     }
     case CALL_EXPR: {
         anode func = ANODE_OPERAND(expr, 0);
@@ -239,6 +340,16 @@ void ISelContext::emit_statement(anode stmt) {
         for (anode d = ANODE_VALUE(decl_list); d; d = ANODE_CHAIN(d)) {
             if (anode_code(d) == VAR_DECL) {
                 locs_.alloc(d);
+                // Emit store for initializer if present
+                anode_decl *vd = (anode_decl*)d;
+                if (vd->initial) {
+                    int vr = emit_expr(vd->initial);
+                    MInsn store;
+                    store.op = MOP_STORE;
+                    store.vs[0] = vr;
+                    store.fp_offset = locs_.get_offset(d);
+                    mf_.emit(store);
+                }
             }
         }
         break;
@@ -258,6 +369,43 @@ void ISelContext::emit_statement(anode stmt) {
             store.vs[0] = vr;
             store.fp_offset = locs_.get_offset(lhs);
             mf_.emit(store);
+        } else if (lhs && anode_code(lhs) == MEM_REF) {
+            // Store through pointer (already normalized by lower.cc)
+            anode base = ANODE_OPERAND(lhs, 0);
+            anode offset_node = ANODE_OPERAND(lhs, 1);
+            int vbase = emit_expr(base);
+            int offset = 0;
+            if (offset_node && anode_code(offset_node) == INTEGER_CST)
+                offset = (int)((anode_int_cst*)offset_node)->int_cst;
+
+            if (offset == 0) {
+                MInsn store;
+                store.op = MOP_STORE_IND;
+                store.vs[0] = vbase;
+                store.vs[1] = vr;
+                mf_.emit(store);
+            } else {
+                int voff = mf_.new_vreg();
+                MInsn mov_off;
+                mov_off.op = MOP_MOV_IMM;
+                mov_off.vd = voff;
+                mov_off.imm = offset;
+                mf_.emit(mov_off);
+
+                int vaddr = mf_.new_vreg();
+                MInsn add;
+                add.op = MOP_ADD;
+                add.vd = vaddr;
+                add.vs[0] = vbase;
+                add.vs[1] = voff;
+                mf_.emit(add);
+
+                MInsn store;
+                store.op = MOP_STORE_IND;
+                store.vs[0] = vaddr;
+                store.vs[1] = vr;
+                mf_.emit(store);
+            }
         }
         break;
     }
@@ -415,9 +563,10 @@ void select_instructions_mf(basic_block_t *start, LocationManager &locs, Machine
     prologue.imm = locs.stack_size();
     mf.emit(prologue);
 
-    // Phase 2: Emit each block
+    // Phase 2: Emit each block (use lowered IR if available)
     for (basic_block_t *b = start; b && b != EXIT_BLOCK_PTR; b = b->next) {
-        for (anode s = b->entry; s; s = ANODE_CHAIN(s)) {
+        anode seq = b->lower_ir ? b->lower_ir : b->entry;
+        for (anode s = seq; s; s = ANODE_CHAIN(s)) {
             anode stmt = ANODE_VALUE(s);
             if (!stmt) continue;
             if (anode_code(stmt) == IR_LABEL) {

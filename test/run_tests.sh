@@ -14,7 +14,7 @@ FAIL=0
 ERROR=0
 
 # Test cases: name=expected_exit_code
-TESTS="arith=8 div=5 sub=12 div_simple=14 div_test=16 for=45"
+TESTS="arith=8 div=5 sub=12 div_simple=14 div_test=16 for=45 ptr=42 ptr_simple=42 array=60 struct=7"
 
 for entry in $TESTS; do
     name=${entry%=*}
