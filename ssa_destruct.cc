@@ -190,14 +190,20 @@ void eliminate_phis(basic_block_t *start) {
 
             for (auto &c : copies) {
                 insert_copy_before_terminator(pred, c.lhs, c.rhs);
-                const char *lhs_name = "";
-                const char *rhs_name = "";
-                if (anode_code(c.lhs) == IR_SSA_NAME)
-                    lhs_name = IDENTIFIER_POINTER(decl_name(((anode_ssa_name*)c.lhs)->var));
-                if (anode_code(c.rhs) == IR_SSA_NAME)
-                    rhs_name = IDENTIFIER_POINTER(decl_name(((anode_ssa_name*)c.rhs)->var));
-                else if (anode_code(c.rhs) == VAR_DECL)
-                    rhs_name = IDENTIFIER_POINTER(decl_name(c.rhs));
+                const char *lhs_name = "?";
+                const char *rhs_name = "?";
+                if (anode_code(c.lhs) == IR_SSA_NAME) {
+                    anode dn = decl_name(((anode_ssa_name*)c.lhs)->var);
+                    if (dn) lhs_name = IDENTIFIER_POINTER(dn);
+                }
+                if (anode_code(c.rhs) == IR_SSA_NAME) {
+                    anode dn = decl_name(((anode_ssa_name*)c.rhs)->var);
+                    if (dn) rhs_name = IDENTIFIER_POINTER(dn);
+                }
+                else if (anode_code(c.rhs) == VAR_DECL) {
+                    anode dn = decl_name(c.rhs);
+                    if (dn) rhs_name = IDENTIFIER_POINTER(dn);
+                }
                 fprintf(stderr, "  insert copy in BB%d: %s = %s (from BB%d)\n",
                         pred->index, lhs_name, rhs_name, pred->index);
             }

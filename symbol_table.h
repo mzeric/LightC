@@ -33,12 +33,22 @@ public:
     bool is_typedef() const { return is_typedef_; }
     void set_typedef(bool v) { is_typedef_ = v; }
 
+    // Extern flag (set during declaration parsing)
+    bool is_extern() const { return is_extern_; }
+    void set_extern(bool v) { is_extern_ = v; }
+
+    // Static flag
+    bool is_static() const { return is_static_; }
+    void set_static(bool v) { is_static_ = v; }
+
 private:
     anode current_declspaces_;
     anode declspace_stack_;
 
     std::map<std::string, const lightc::Type*> typedef_map_;
     bool is_typedef_ = false;
+    bool is_extern_ = false;
+    bool is_static_ = false;
 
     // Helper: get identifier from a decl or identifier node
     static anode get_identifier(anode node);

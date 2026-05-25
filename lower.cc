@@ -322,6 +322,8 @@ anode normalize_lhs(anode lhs, anode_seq *pre) {
     }
 }
 
+void lower_self_mod_expr(anode expr, anode_seq *pre);
+
 // ── lower_rvalue: lower any expression to an atom ────────────────────
 
 anode lower_rvalue(anode expr, anode_seq *pre) {
@@ -474,9 +476,12 @@ void lower_statement(anode stmt, anode_seq *pre) {
     case EXPR_STMT: {
         anode inner = ANODE_OPERAND(stmt, 0);
         if (inner) {
-            if (ANODE_CODE(inner) == MODIFY_EXPR ||
-                ANODE_CODE(inner) == INIT_EXPR) {
+            int ic = ANODE_CODE(inner);
+            if (ic == MODIFY_EXPR || ic == INIT_EXPR) {
                 lower_assign(inner, pre);
+            } else if (ic == POSTINCREMENT_EXPR || ic == POSTDECREMENT_EXPR ||
+                       ic == PREINCREMENT_EXPR || ic == PREDECREMENT_EXPR) {
+                lower_self_mod_expr(inner, pre);
             } else {
                 lower_rvalue(inner, pre);
             }
@@ -504,6 +509,8 @@ void lower_statement(anode stmt, anode_seq *pre) {
     case LABEL_EXPR:
     case BREAK_STMT:
     case CONTINUE_STMT:
+    case SWITCH_STMT:
+    case CASE_LABEL:
         lower_and_add(stmt, pre);
         break;
     case COMPOUND_STMT: {

@@ -82,7 +82,7 @@ anode get_inner_declar(anode node){
         anode name, t;
         char c = anode_code_class(anode_code(node));
 
-        assert(c == 'd');
+        if (c != 'd') return node;
         t = node;
         while(anode_code(t) != VAR_DECL && anode_code(t) != CONST_DECL
               && anode_code(t) != PARM_DECL && anode_code(t) != FUNCTION_DECL
@@ -94,8 +94,12 @@ anode get_inner_declar(anode node){
 anode decl_name(anode node){
         if(anode_code(node) == IDENTIFIER_NODE)
                 return node;
+        char c = anode_code_class(anode_code(node));
+        if (c != 'd') return NULL;
         anode_decl *t = ANODE_(get_inner_declar(node), anode_decl);
-        return ANODE_CLASS_CHECK(t, 'd')->name;
+        c = anode_code_class(anode_code(t));
+        if (c != 'd') return NULL;
+        return t->name;
 }
 
 anode build_var_decl(const lightc::Type *speci, anode decl){
@@ -109,7 +113,14 @@ anode build_parm_decl(const lightc::Type *speci, anode parm){
         ANODE_CLASS_CHECK(parm, 'd');
         anode_decl *d = (anode_decl*)parm;
         d->code = PARM_DECL;
-        d->type = speci;
+        const lightc::Type *ty = speci;
+        if (ty) {
+                for (int i = 0; i < d->pointer_depth; i++)
+                        ty = g_type_ctx->get_pointer_type(ty);
+                if (d->array_length != 0)
+                        ty = g_type_ctx->get_array_type(ty, d->array_length);
+        }
+        d->type = ty;
         return parm;
 }
 anode build_func_decl(anode name, anode parms ){

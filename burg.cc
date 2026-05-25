@@ -33,6 +33,8 @@ BurgNode* BurgMatcher::build_dag(anode expr) {
 
     switch (code) {
     case INTEGER_CST:
+    case STRING_CST:
+    case REAL_CST:
     case VAR_DECL:
     case PARM_DECL:
         // Leaf nodes - no kids

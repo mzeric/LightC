@@ -301,20 +301,30 @@ void emit_final_assembly(MachineFunction &mf, MFRegisterAllocator *ra, TargetABI
 
             switch (insn.op) {
             case MOP_PROLOGUE: {
-                int total = var_stack + ra->stack_slots() * 8;
+                int frame = var_stack + ra->stack_slots() * 8;
                 const auto &cs_regs = abi ? abi->callee_saved_regs() : std::vector<int>();
                 int callee_save = (int)cs_regs.size() * 8;
-                total = total + callee_save;
-                total = (total + 15) & ~15;
+                int total_below_rbp = frame + callee_save;
+                total_below_rbp = (total_below_rbp + 15) & ~15;
+                int subq_amount = total_below_rbp - callee_save;
+                // Emit string pool in .rodata
+                if (!mf.string_pool.empty()) {
+                    printf("    .section .rodata\n");
+                    for (auto &sp : mf.string_pool) {
+                        printf("%s:\n", sp.first.c_str());
+                        printf("    .string \"%s\"\n", sp.second.c_str());
+                    }
+                }
                 printf("    .text\n");
-                printf("    .globl %s\n", mf.func_name.c_str());
+                if (!mf.is_static)
+                    printf("    .globl %s\n", mf.func_name.c_str());
                 printf("%s:\n", mf.func_name.c_str());
                 printf("    pushq %%rbp\n");
                 printf("    movq %%rsp, %%rbp\n");
                 for (int reg : cs_regs)
                     printf("    pushq %s\n", preg_name_64_by_id(reg));
-                if (total > 0)
-                    printf("    subq $%d, %%rsp\n", total);
+                if (subq_amount > 0)
+                    printf("    subq $%d, %%rsp\n", subq_amount);
                 break;
             }
 
@@ -700,6 +710,7 @@ void emit_final_assembly(MachineFunction &mf, MFRegisterAllocator *ra, TargetABI
                 break;
 
             case MOP_CALL:
+                printf("    xorl %%eax, %%eax\n");
                 printf("    call %s\n", insn.label ? insn.label : "?");
                 break;
 
@@ -811,6 +822,16 @@ void emit_final_assembly(MachineFunction &mf, MFRegisterAllocator *ra, TargetABI
                 // leaq offset(%rbp), %dst
                 const char *dst = preg_name_64(insn.pd >= 0 ? insn.pd : 0);
                 printf("    leaq %d(%%rbp), %s\n", insn.fp_offset, dst);
+                if (insn.vd >= 0 && ra->is_spilled(insn.vd)) {
+                    printf("    movq %s, %d(%%rbp)\n",
+                           dst, spill_offset(ra->get_spill_slot(insn.vd), var_stack));
+                }
+                break;
+            }
+
+            case MOP_LEA_LABEL: {
+                const char *dst = preg_name_64(insn.pd >= 0 ? insn.pd : 0);
+                printf("    leaq %s(%%rip), %s\n", insn.label ? insn.label : "?", dst);
                 if (insn.vd >= 0 && ra->is_spilled(insn.vd)) {
                     printf("    movq %s, %d(%%rbp)\n",
                            dst, spill_offset(ra->get_spill_slot(insn.vd), var_stack));
@@ -1259,20 +1280,30 @@ void emit_final_assembly(MachineFunction &mf, MFRegisterAllocator *ra, TargetABI
 
             switch (insn.op) {
             case MOP_PROLOGUE: {
-                int total = var_stack + vreg_stack;
+                int frame = var_stack + vreg_stack;
                 const auto &cs_regs = abi ? abi->callee_saved_regs() : std::vector<int>();
                 int callee_save = (int)cs_regs.size() * 8;
-                total = total + callee_save;
-                total = (total + 15) & ~15;
+                int total_below_rbp = frame + callee_save;
+                total_below_rbp = (total_below_rbp + 15) & ~15;
+                int subq_amount = total_below_rbp - callee_save;
+                // Emit string pool in .rodata
+                if (!mf.string_pool.empty()) {
+                    printf("    .section .rodata\n");
+                    for (auto &sp : mf.string_pool) {
+                        printf("%s:\n", sp.first.c_str());
+                        printf("    .string \"%s\"\n", sp.second.c_str());
+                    }
+                }
                 printf("    .text\n");
-                printf("    .globl %s\n", mf.func_name.c_str());
+                if (!mf.is_static)
+                    printf("    .globl %s\n", mf.func_name.c_str());
                 printf("%s:\n", mf.func_name.c_str());
                 printf("    pushq %%rbp\n");
                 printf("    movq %%rsp, %%rbp\n");
                 for (int reg : cs_regs)
                     printf("    pushq %s\n", preg_name_64_by_id(reg));
-                if (total > 0)
-                    printf("    subq $%d, %%rsp\n", total);
+                if (subq_amount > 0)
+                    printf("    subq $%d, %%rsp\n", subq_amount);
                 break;
             }
 
@@ -1482,6 +1513,7 @@ void emit_final_assembly(MachineFunction &mf, MFRegisterAllocator *ra, TargetABI
                 break;
 
             case MOP_CALL:
+                printf("    xorl %%eax, %%eax\n");
                 printf("    call %s\n", insn.label ? insn.label : "?");
                 break;
 
@@ -1554,6 +1586,13 @@ void emit_final_assembly(MachineFunction &mf, MFRegisterAllocator *ra, TargetABI
             case MOP_LEA: {
                 // leaq offset(%rbp), %rax
                 printf("    leaq %d(%%rbp), %%rax\n", insn.fp_offset);
+                if (insn.vd >= 0)
+                    printf("    movq %%rax, %d(%%rbp)\n", vreg_slot[insn.vd]);
+                break;
+            }
+
+            case MOP_LEA_LABEL: {
+                printf("    leaq %s(%%rip), %%rax\n", insn.label ? insn.label : "?");
                 if (insn.vd >= 0)
                     printf("    movq %%rax, %d(%%rbp)\n", vreg_slot[insn.vd]);
                 break;

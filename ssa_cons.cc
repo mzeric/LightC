@@ -6,6 +6,11 @@
 #include "dfa.h"
 #include "anode.h"
 
+static const char *safe_decl_name(anode node) {
+	anode dn = decl_name(node);
+	return dn ? IDENTIFIER_POINTER(dn) : "?";
+}
+
 using namespace std;
 struct basic_block_s entry_exit_blocks[2];
 
@@ -41,6 +46,7 @@ int is_branch(anode t){
             case IF_STMT:
             case WHILE_STMT:
 	    case FOR_STMT:
+	    case SWITCH_STMT:
 	    case COMPOUND_STMT:
             	return 1;
         }
@@ -337,6 +343,131 @@ basic_block_t *build_for_cfg(anode for_stmt, basic_block_t *list, basic_block_t 
 
 	return exit_bb;
 }
+
+basic_block_t *build_switch_cfg(anode switch_stmt, basic_block_t *list, basic_block_t *before) {
+	anode switch_expr = ANODE_OPERAND(switch_stmt, 0);
+	anode switch_body = ANODE_OPERAND(switch_stmt, 1);
+
+	struct case_info {
+		anode case_val;
+		std::vector<anode> stmts;
+	};
+	std::vector<case_info> cases;
+	int default_idx = -1;
+
+	anode body_stmts = NULL;
+	if (switch_body && ANODE_CODE(switch_body) == COMPOUND_STMT)
+		body_stmts = ANODE_OPERAND(switch_body, 0);
+	else
+		body_stmts = switch_body;
+
+	for (anode s = body_stmts; s; s = ANODE_CHAIN(s)) {
+		if (ANODE_CODE(s) == CASE_LABEL) {
+			case_info ci;
+			ci.case_val = ANODE_OPERAND(s, 0);
+			anode case_stmt = ANODE_OPERAND(s, 1);
+			if (case_stmt)
+				ci.stmts.push_back(case_stmt);
+			if (!ci.case_val)
+				default_idx = (int)cases.size();
+			cases.push_back(ci);
+		} else if (!cases.empty()) {
+			if (ANODE_CODE(s) != BREAK_STMT)
+				cases.back().stmts.push_back(s);
+		}
+	}
+
+	if (cases.empty())
+		return list;
+
+	// Build flat comparison chain + body blocks:
+	//
+	// [entry]
+	//    cmp1: if (x==c1) goto body1
+	//    cmp2: if (x==c2) goto body2
+	//    goto default_body (or exit)
+	//    body1: ...; goto exit
+	//    body2: ...; goto exit
+	//    default: ...; goto exit
+	//    exit:
+
+	anode_label *exit_label = new anode_label("switch_exit");
+
+	// Collect non-default case indices
+	std::vector<int> case_indices;
+	for (int i = 0; i < (int)cases.size(); i++) {
+		if (i != default_idx)
+			case_indices.push_back(i);
+	}
+
+	// Phase 1: Create comparison chain
+	basic_block_t *prev = list;
+	std::vector<anode_label*> body_labels(cases.size());
+
+	for (int idx : case_indices) {
+		char buf[32];
+		snprintf(buf, sizeof(buf), "sw_body_%d", idx);
+		body_labels[idx] = new anode_label(buf);
+
+		anode cmp = build_stmt(EQ_EXPR, switch_expr, cases[idx].case_val);
+		anode ir_jmp = build_stmt(IR_JUMP, cmp, body_labels[idx]);
+
+		basic_block_t *cmp_bb = new_basic_block(NULL, prev, buf);
+		bb_add_stmt(cmp_bb, ir_jmp);
+		make_edge(prev, cmp_bb, EDGE_PASSTHOUGH);
+		prev = cmp_bb;
+	}
+
+	// After all comparisons: goto default or exit
+	anode_label *fallthrough_label;
+	if (default_idx >= 0) {
+		char buf[32];
+		snprintf(buf, sizeof(buf), "sw_default");
+		body_labels[default_idx] = new anode_label(buf);
+		fallthrough_label = body_labels[default_idx];
+	} else {
+		fallthrough_label = exit_label;
+	}
+	anode ir_goto_fall = build_stmt(IR_GOTO, fallthrough_label);
+	bb_add_stmt(prev, ir_goto_fall);
+
+	// Phase 2: Create body blocks (in order)
+	std::vector<basic_block_t*> body_ends;
+	for (int i = 0; i < (int)cases.size(); i++) {
+		char buf[32];
+		snprintf(buf, sizeof(buf), "sw_case_%d", i);
+		basic_block_t *body_bb = new_basic_block(NULL, prev, buf);
+		bb_insert_first(body_bb, body_labels[i]);
+
+		// Find the comparison block that jumps to this body
+		// and add the TRUE edge
+		// (The cmp blocks are connected via PASSTHOUGH edges in the chain)
+
+		basic_block_t *body_end = body_bb;
+		for (anode s : cases[i].stmts) {
+			anode saved = ANODE_CHAIN(s);
+			ANODE_CHAIN(s) = NULL;
+			body_end = build_cfg(s, body_end, body_end, "case_body");
+			ANODE_CHAIN(s) = saved;
+		}
+
+		anode ir_goto_exit = build_stmt(IR_GOTO, exit_label);
+		bb_add_stmt(body_end, ir_goto_exit);
+		body_ends.push_back(body_end);
+		prev = body_end;
+	}
+
+	// Phase 3: Create exit block
+	basic_block_t *exit_bb = new_basic_block(NULL, prev, "switch_exit");
+	bb_add_stmt(exit_bb, exit_label);
+
+	for (auto *be : body_ends) {
+		make_edge(be, exit_bb, EDGE_PASSTHOUGH);
+	}
+
+	return exit_bb;
+}
+
 basic_block_t *build_cfg(anode start_stmt, basic_block_t *list, basic_block_t *before,
 			const char* comment){
 	
@@ -370,6 +501,9 @@ basic_block_t *build_cfg(anode start_stmt, basic_block_t *list, basic_block_t *b
 					break;
 				case FOR_STMT:
 					b = build_for_cfg(stmt, b, b);
+					break;
+				case SWITCH_STMT:
+					b = build_switch_cfg(stmt, b, b);
 					break;
 				case COMPOUND_STMT:
 					b = build_compound_cfg(stmt, b, b);
@@ -411,7 +545,7 @@ void dump_bb_var(basic_block_t *b){
 				continue;
 			}
 			printf("[%s](%p) %p\n",
-				IDENTIFIER_POINTER(decl_name(iter->first)),
+				safe_decl_name(iter->first),
 				iter->first,
 				iter->second);
 		}
@@ -440,10 +574,10 @@ void  print_ssa_var(anode_ssa_name *ssa) {
 	}
 
 	if (ssa->is_phi()){
-		printf ("%s.%d_phi %p",IDENTIFIER_POINTER(decl_name(ssa->var)),	ssa->version, ssa->var);
+		printf ("%s.%d_phi %p",safe_decl_name(ssa->var),	ssa->version, ssa->var);
 
 	}else{	
-		printf ("%s.%d %p",IDENTIFIER_POINTER(decl_name(ssa->var)), ssa->version, ssa->var);
+		printf ("%s.%d %p",safe_decl_name(ssa->var), ssa->version, ssa->var);
 	}
 
 }
@@ -466,7 +600,7 @@ void dump_bb(basic_block_t *start_bb){
 					continue;
 				}
 				printf("[%s](%p->%p:%d) ",
-					IDENTIFIER_POINTER(decl_name(iter->first->var)),
+					safe_decl_name(iter->first->var),
 					iter->first,
 					iter->first->var,iter->first->version);
 				print_var(iter->second);
@@ -599,6 +733,7 @@ anode _get_def(const char* name, bb b){
 	int i = 0;
 	for (anode t = b->decl_current; t; t = ANODE_CHAIN(t)){
 		anode d = decl_name(ANODE_VALUE(t));
+		if(!d) { i++; continue; }
 		if(strcmp(IDENTIFIER_POINTER(d), name) == 0)
 			return ANODE_VALUE(t);
 		i++;
@@ -623,7 +758,7 @@ anode_ssa_name* new_ssa_name(anode id){
 anode_ssa_name* write_variable(anode name, anode value, basic_block_t *b){
 	printf("write ssa table bb:%d, %s, %p, %s\n",
 		b->index, 
-		IDENTIFIER_POINTER(decl_name(name)),
+		safe_decl_name(name),
 		value, anode_code_name(anode_code(value)));
 	if(b->ssa_table == NULL)
 		b->ssa_table = new ssa_table_t();
@@ -709,7 +844,7 @@ anode_ssa_name *get_latest_variable(anode id, basic_block_t *b){
 anode read_variable(anode id, basic_block_t *b){
 
 	printf("read %s(%s:%p) in %d\n", anode_code_name(anode_code(id)),
-		IDENTIFIER_POINTER(decl_name(id)), id, b->index);
+		safe_decl_name(id), id, b->index);
 	if(!b)
 		return NULL;
 	if (id == &undefine_variable){
@@ -790,7 +925,7 @@ void rewrite_operand(anode &expr, basic_block_t*b){
 	if (anode_code_class(anode_code(expr)) == 'c')
 		return;
 	if (anode_code(expr) == IDENTIFIER_NODE){
-		printf("\t count id_node %s\n", IDENTIFIER_POINTER(decl_name(expr)));
+		printf("\t count id_node %s\n", safe_decl_name(expr));
 		printf("\t id: %p\n", get_def(expr, b));
 		expr = read_variable(get_def(expr, b), b);
 		printf("\t  %s\n", anode_code_name(anode_code(expr)));

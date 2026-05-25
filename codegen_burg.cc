@@ -24,11 +24,12 @@ class BurgCodegen : public Codegen {
     BurgMatcher matcher_;
     MachineFunction *mf_;
     int label_counter_;
+    int string_label_counter_;
     TargetABI *abi_;
 
 public:
     BurgCodegen(LocationManager &locs, TargetABI *abi = nullptr)
-        : locs_(locs), mf_(NULL), label_counter_(0), abi_(abi) {
+        : locs_(locs), mf_(NULL), label_counter_(0), string_label_counter_(0), abi_(abi) {
         init_burg_rules(matcher_);
     }
 
@@ -79,6 +80,7 @@ public:
                     mf_->emit(store);
                 } else if (loc.kind == ArgLoc::REG_GP) {
                     // Integer param: load from GP register to stack
+                    bool is_ptr = val->type && val->type->is_pointer();
                     int vreg = mf_->new_vreg();
                     MInsn mov;
                     mov.op = MOP_MOV_REG;
@@ -86,12 +88,14 @@ public:
                     mov.vs[0] = -1;
                     mov.abi_reg = ABI_GP_ARG;
                     mov.abi_index = loc.index;  // physical GP reg
+                    mov.ptr_sz = is_ptr;
                     mf_->emit(mov);
 
                     MInsn store;
                     store.op = MOP_STORE;
                     store.vs[0] = vreg;
                     store.fp_offset = locs_.get_offset(val);
+                    store.ptr_sz = is_ptr;
                     mf_->emit(store);
                 }
                 // TODO: ArgLoc::STACK — load from caller's stack area
@@ -134,6 +138,34 @@ public:
 
     // Set MachineFunction for MInsn output
     void set_mf(MachineFunction *mf) { mf_ = mf; }
+
+    int emit_string_cst(anode expr) {
+        if (anode_code(expr) != STRING_CST) {
+            return mf_->new_vreg();
+        }
+        anode_string_cst *sc = (anode_string_cst*)expr;
+        const char *raw = sc->pointer;
+
+        string content;
+        const char *s = raw;
+        if (s[0] == '"') s++;
+        const char *end = s + strlen(s);
+        if (end > s && *(end-1) == '"') end--;
+        content.assign(s, end);
+
+        char lbl[32];
+        snprintf(lbl, sizeof(lbl), ".LCS%d", string_label_counter_++);
+        mf_->string_pool.push_back(make_pair(string(lbl), content));
+
+        int vd = mf_->new_vreg();
+        MInsn insn;
+        insn.op = MOP_LEA_LABEL;
+        insn.vd = vd;
+        insn.label = strdup(lbl);
+        insn.ptr_sz = true;
+        mf_->emit(insn);
+        return vd;
+    }
 
 private:
     string new_label() {
@@ -717,6 +749,8 @@ private:
             mf_->emit(insn);
             return vd;
         }
+        case STRING_CST:
+            return emit_string_cst(node->ir_node);
         case VAR_DECL:
         case PARM_DECL: {
             bool is_fp = is_float_expr(node->ir_node);
@@ -1220,6 +1254,8 @@ private:
             mf_->emit(insn);
             return vd;
         }
+        case STRING_CST:
+            return emit_string_cst(expr);
         case VAR_DECL:
         case PARM_DECL: {
             bool is_fp = is_float_expr(expr);

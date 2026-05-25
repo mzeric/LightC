@@ -33,6 +33,7 @@ private:
     LocationManager &locs_;
     MachineFunction &mf_;
     int label_counter_;
+    int string_label_counter_;
     std::map<std::string, std::string> label_map_;
 
     int emit_binary_add(anode a, anode b);

@@ -25,13 +25,17 @@ extern void build_ssa_legacy(basic_block_t *p);
 std::set<anode> g_global_vars;
 
 void usage(const char* prog) {
-    fprintf(stderr, "Usage: %s [options] < input.c\n", prog);
+    fprintf(stderr, "Usage: %s [options] [input.c]\n", prog);
+    fprintf(stderr, "If no input file is given, reads from stdin.\n\n");
     fprintf(stderr, "Instruction selection:\n");
     fprintf(stderr, "  -burg       Use BURG-based instruction selection (default)\n");
     fprintf(stderr, "  -direct     Use direct instruction selection\n");
     fprintf(stderr, "Register allocation:\n");
     fprintf(stderr, "  -ra ira     Use IRA graph coloring (default)\n");
     fprintf(stderr, "  -ra linear  Use linear scan register allocation\n");
+    fprintf(stderr, "Output:\n");
+    fprintf(stderr, "  -o <file>   Write output to file (default: stdout)\n");
+    fprintf(stderr, "  -S          Compile only, generate assembly (.s)\n");
     fprintf(stderr, "Other:\n");
     fprintf(stderr, "  -h, --help  Show this help\n");
     exit(1);
@@ -41,6 +45,8 @@ int main(int argc, char** argv){
 	int i;
 	IselType isel_type = ISEL_BURG;
 	RaType ra_type = RA_IRA;
+	const char *input_file = NULL;
+	const char *output_file = NULL;
 
 	// Parse arguments
 	for (int j = 1; j < argc; j++) {
@@ -58,11 +64,36 @@ int main(int argc, char** argv){
 	            fprintf(stderr, "Unknown RA type: %s\n", argv[j]);
 	            usage(argv[0]);
 	        }
+	    } else if (strcmp(argv[j], "-o") == 0 && j + 1 < argc) {
+	        j++;
+	        output_file = argv[j];
+	    } else if (strcmp(argv[j], "-S") == 0) {
+	        // compile to assembly (default behavior)
 	    } else if (strcmp(argv[j], "-h") == 0 || strcmp(argv[j], "--help") == 0) {
 	        usage(argv[0]);
+	    } else if (argv[j][0] != '-') {
+	        input_file = argv[j];
 	    } else {
 	        fprintf(stderr, "Unknown option: %s\n", argv[j]);
 	        usage(argv[0]);
+	    }
+	}
+
+	// Redirect input from file if specified
+	if (input_file) {
+	    if (!freopen(input_file, "r", stdin)) {
+	        fprintf(stderr, "%s: cannot open '%s': ", argv[0], input_file);
+	        perror("");
+	        return 1;
+	    }
+	}
+
+	// Redirect output to file if specified
+	if (output_file) {
+	    if (!freopen(output_file, "w", stdout)) {
+	        fprintf(stderr, "%s: cannot open '%s' for writing: ", argv[0], output_file);
+	        perror("");
+	        return 1;
 	    }
 	}
 
@@ -78,6 +109,8 @@ int main(int argc, char** argv){
 
 	// Semantic analysis: type inference + type checking
 	semantic_analyze(top_ast_node, g_type_ctx);
+
+	printf("    .file \"-\"\n");
 
 	// ── Emit global variables (.data / .bss sections) ──────────────
 	{
@@ -194,6 +227,7 @@ int main(int argc, char** argv){
 		const char *func_name = ((anode_expr*)stmt)->func_name_;
 		if (!func_name) func_name = "main";
 		anode func_params = ((anode_expr*)stmt)->func_params_;
+		bool func_is_static = stmt->static_flag != 0;
 
 		// Reset per-function state
 		memset(entry_exit_blocks, 0, sizeof(entry_exit_blocks));
@@ -222,7 +256,7 @@ int main(int argc, char** argv){
 		remove_dead_copies(ENTRY_BLOCK_PTR->next);
 
 		// Backend pipeline: isel → RA → emit
-		pipeline.run(ENTRY_BLOCK_PTR->next, func_name, func_params);
+		pipeline.run(ENTRY_BLOCK_PTR->next, func_name, func_params, func_is_static);
 	}
 
 	delete isel;

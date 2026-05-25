@@ -35,6 +35,8 @@ int line_len = 0;
 "/*"                    { comment(); }
 "//"[^\n]*              { /* consume //-comment */ }
 
+"#"[^\n]*                { count(); /* skip preprocessor directives */ }
+
 
 "__asm"                 { count(); return(ASM); }
 "__asm__"               { count(); return(ASM); }
@@ -87,6 +89,12 @@ int line_len = 0;
 "void"                  { count(); return(VOID); }
 "volatile"              { count(); return(VOLATILE); }
 "__volatile__"          { count(); return(VOLATILE); }
+"_Noreturn"              { count(); return(NORETURN); }
+"_Static_assert"         { count(); return(STATIC_ASSERT); }
+"_Thread_local"          { count(); return(THREAD_LOCAL); }
+"_Atomic"                { count(); return(ATOMIC); }
+"__builtin_va_list"      { count(); return(VOID); }
+"__builtin_offsetof"     { count(); return(BUILTIN_OFFSETOF); }
 "while"                 { count(); return(WHILE); }
 
 {L}({L}|{D})*           { count();
@@ -102,7 +110,37 @@ int line_len = 0;
 				yylval.num = atoi(yytext);
                                 return(CONSTANT_INT);
                         }
-L?'(\\.|[^\\'\n])+'     { count(); return(CONSTANT); }
+L?'(\\.|[^\\'\n])+'     { count();
+                                /* Parse character constant value */
+                                const char *s = yytext;
+                                if (*s == 'L') s++;
+                                s++; /* skip opening quote */
+                                if (*s == '\\') {
+                                    s++;
+                                    switch (*s) {
+                                        case 'n':  yylval.num = '\n'; break;
+                                        case 't':  yylval.num = '\t'; break;
+                                        case 'r':  yylval.num = '\r'; break;
+                                        case '0':  yylval.num = 0; break;
+                                        case '\\': yylval.num = '\\'; break;
+                                        case '\'': yylval.num = '\''; break;
+                                        case 'a':  yylval.num = '\a'; break;
+                                        case 'b':  yylval.num = '\b'; break;
+                                        case 'f':  yylval.num = '\f'; break;
+                                        case 'v':  yylval.num = '\v'; break;
+                                        case 'x':  yylval.num = strtol(s+1, NULL, 16); break;
+                                        default:
+                                            if (*s >= '0' && *s <= '7')
+                                                yylval.num = strtol(s, NULL, 8);
+                                            else
+                                                yylval.num = *s;
+                                            break;
+                                    }
+                                } else {
+                                    yylval.num = *s;
+                                }
+                                return(CONSTANT_INT);
+                        }
 
 {D}+{E}[lL]              { count(); yylval.fnum = atof(yytext); _float_suffix = 0; return(CONSTANT_FLOAT); }
 {D}+{E}[fF]              { count(); yylval.fnum = atof(yytext); _float_suffix = 1; return(CONSTANT_FLOAT); }
@@ -186,11 +224,10 @@ L?\"(\\.|[^\\"\n])*\" 	{ count();
 extern int yyinput();
 extern "C" void yyerror(char const *s)
 {
-	fflush(stdout);
-	printf("Error: %s\n", s);
-	int c = printf("%d:%d: ", yylineno, column);
-	printf("%s\n", line_buf);
-	printf("%*s\n",column , "^");
+	fprintf(stderr, "Error: %s\n", s);
+	
+	fprintf(stderr, "%d:%d: %s\n", yylineno, column, line_buf);
+	fprintf(stderr, "%*s\n", column, "^");
 }
 int yywrap(){
         return 1;

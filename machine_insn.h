@@ -42,6 +42,7 @@ enum MOp {
     MOP_ADD_SCALED,   // vd = vs[0] + vs[1] * imm  scaled add for pointer arithmetic
     MOP_LOAD_GLOBAL,  // vd = [global_label]   movl x(%rip), %dst
     MOP_STORE_GLOBAL, // [global_label] = vs[0]  movl %src, x(%rip)
+    MOP_LEA_LABEL,    // vd = &label             leaq label(%rip), %dst
 
     // Floating-point (SSE) instructions
     MOP_FMOV_IMM,     // xmm = immediate (movss/movsd from constant pool)
@@ -161,9 +162,11 @@ public:
     int next_vreg;
     int stack_slots;
     std::string func_name;  // function name for assembly label
+    bool is_static;         // true if static linkage (no .globl)
     anode func_params;      // function parameters (PARM_DECL chain)
+    std::vector<std::pair<std::string, std::string>> string_pool; // label → string content
 
-    MachineFunction() : next_vreg(0), stack_slots(0), func_params(NULL) {}
+    MachineFunction() : next_vreg(0), stack_slots(0), is_static(false), func_params(NULL) {}
 
     int new_vreg() { return next_vreg++; }
 
@@ -327,6 +330,9 @@ public:
             break;
         case MOP_STORE_GLOBAL:
             fprintf(out, "STORE_GLOBAL [%s], v%d\n", insn.label ? insn.label : "?", insn.vs[0]);
+            break;
+        case MOP_LEA_LABEL:
+            fprintf(out, "v%d = LEA_LABEL [%s]\n", insn.vd, insn.label ? insn.label : "?");
             break;
         case MOP_FMOV_IMM:
             fprintf(out, "v%d = FMOV_IMM %g%s\n", insn.vd, insn.imm_as_double(), insn.is_double ? "" : "f");

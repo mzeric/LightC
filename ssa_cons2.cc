@@ -29,6 +29,7 @@ map<basic_block_t*, vector<basic_block_t*> > ssa_D_Tree;
 anode get_def2(anode id, anode decl){
 	for (anode t = decl; t; t = ANODE_CHAIN(t)){
 		anode d = decl_name(ANODE_VALUE(t));
+		if (!d) continue;
 		const char *name = IDENTIFIER_POINTER(id);
 
 		if (strcmp(IDENTIFIER_POINTER(d), name) == 0)
@@ -233,7 +234,10 @@ void rename(basic_block_t *start){
                                         S[*it].push(init_name);
                                 } else {
                                         fprintf(stderr, "ERROR: S stack empty for var %p in block %d\n", *it, start->index);
-                                        if(*it) fprintf(stderr, "  var name: %s\n", IDENTIFIER_POINTER(decl_name(*it)));
+                                        if(*it) {
+                                                anode dn = decl_name(*it);
+                                                if (dn) fprintf(stderr, "  var name: %s\n", IDENTIFIER_POINTER(dn));
+                                        }
                                         continue;
                                 }
                         }
@@ -268,7 +272,8 @@ void rename(basic_block_t *start){
 
                 for(anode p = succ_block->phi; p; p = ANODE_CHAIN(p)){
                         anode_phi *v = (anode_phi*)p;
-                        char *pname = IDENTIFIER_POINTER(decl_name(v->def_name->var));
+                        anode pname_node = decl_name(v->def_name->var);
+                        const char *pname = pname_node ? IDENTIFIER_POINTER(pname_node) : "?";
 
                         int j = which_pred_n(start, succ_block);
                         if(S[((anode_phi*)p)->def_name->var].empty()){

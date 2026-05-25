@@ -31,10 +31,6 @@ static int parameter_list_num = 0;
 static const char* current_func_name = "main";
 anode top_ast_node;
 extern "C" void yyerror(char const *s);
-//{
-//	fflush(stdout);
-//	printf("%d,\n%*s\n%*s\n",line, column, "^", column, s);
-//}
 extern "C" void check(const char *msg, ...){
 	return;
 	va_list vp;
@@ -84,6 +80,8 @@ extern "C" void check(const char *msg, ...){
 %token TYPEOF
 %token ATTRIBUTE
 %token ASM
+%token NORETURN STATIC_ASSERT THREAD_LOCAL ATOMIC
+%token BUILTIN_OFFSETOF
 
 %token CASE DEFAULT IF ELSE SWITCH WHILE DO FOR GOTO CONTINUE BREAK RETURN_ID
 %token ASSIGN
@@ -136,6 +134,7 @@ extern "C" void check(const char *msg, ...){
 
 %type <ast_node>    initializer
 %type <ast_node>    statement
+%type <ast_node>    labeled_statement
 %type <ast_node>    selection_statement
 %type <ast_node>    iteration_statement
 %type <ast_node>    expression_statement
@@ -157,7 +156,7 @@ extern "C" void check(const char *msg, ...){
 %type <ast_qual>	type_qualifier
 %type <ast_qual>	type_qualifier_list
 %type <type_ptr>	type_name
-%expect 32
+%expect 37
 %{
 
 /* something help parsing */
@@ -303,6 +302,14 @@ static void register_typedef(const char *name, const lightc::Type *ty) {
 }
 
 // Create an anode_int_cst representing the size of a lightc::Type
+static anode incr_step_node(const lightc::Type *ty) {
+	if (ty && ty->is_pointer()) {
+		auto *pt = static_cast<const lightc::PointerType*>(ty);
+		return new anode_int_cst(pt->pointee()->size());
+	}
+	return new anode_int_cst(1);
+}
+
 static anode type_size_node(const lightc::Type *ty) {
 	if (!ty) return new anode_int_cst(4);
 	return new anode_int_cst(ty->size());
@@ -323,10 +330,12 @@ primary_expression /* operand of a expression */
 		}
 		anode d = lookup_name($1);
 		if (d == NULL){
-			char *msg = NULL;
-			asprintf(&msg, "ref undefined var :%s\n", $1);
-			yyerror(msg);
-			exit(1);
+			anode_decl *fd = new anode_decl();
+			fd->name = new anode_identifier(strdup($1));
+			fd->code = FUNCTION_DECL;
+			fd->type = g_type_ctx->get_function_type(g_type_ctx->int_ty, {}, true);
+			g_symbol_table->declare(fd);
+			d = fd;
 		}
 		// Enum constants (CONST_DECL): substitute with their integer value
 		if (anode_code(d) == CONST_DECL) {
@@ -355,6 +364,24 @@ primary_expression /* operand of a expression */
 		check("括号");
 		$$ = $2;
 	}
+	| '(' compound_statement ')' {
+		$$ = $2;
+	}
+	| BUILTIN_OFFSETOF '(' type_name ',' IDENTIFIER ')' {
+		$$ = new anode_int_cst(0);
+		if ($3) {
+			auto *st = dynamic_cast<const lightc::StructType*>($3);
+			if (st) {
+				int off = 0;
+				for (auto &f : st->fields()) {
+					if (strcmp(f.name.c_str(), $5) == 0) { off = f.offset; break; }
+				}
+				delete $$;
+				$$ = new anode_int_cst(off);
+			}
+		}
+		free($5);
+	}
 	;
 
 postfix_expression
@@ -382,10 +409,10 @@ postfix_expression
 	}
 	| postfix_expression INC_OP{
 		/* second operands should be the sizeof first operand */
-		$$ = build_stmt(POSTINCREMENT_EXPR, $1, type_size_node($1->type));
+		$$ = build_stmt(POSTINCREMENT_EXPR, $1, incr_step_node($1->type));
 	}
 	| postfix_expression DEC_OP{
-		$$ = build_stmt(POSTDECREMENT_EXPR, $1, type_size_node($1->type));
+		$$ = build_stmt(POSTDECREMENT_EXPR, $1, incr_step_node($1->type));
 	}
 	| '(' type_name ')' LEFT_BRACE initializer_list RIGHT_BRACE { $$ = NULL; }
 	| '(' type_name ')' LEFT_BRACE initializer_list ',' RIGHT_BRACE { $$ = NULL; }
@@ -405,10 +432,10 @@ unary_expression
 		$$ = $1;
 	}
 	| INC_OP unary_expression{
-		$$ = build_stmt(PREINCREMENT_EXPR, $2, type_size_node($2->type));
+		$$ = build_stmt(PREINCREMENT_EXPR, $2, incr_step_node($2->type));
 	}
 	| DEC_OP unary_expression{
-		$$ = build_stmt(PREDECREMENT_EXPR, $2, type_size_node($2->type));
+		$$ = build_stmt(PREDECREMENT_EXPR, $2, incr_step_node($2->type));
 	}
 	| '&' cast_expression {
 		$$ = build_stmt(ADDR_EXPR, $2);
@@ -575,6 +602,9 @@ conditional_expression
 	| logical_or_expression '?' expression ':' conditional_expression{
 		$$ = build_stmt(COND_EXPR, $1, $3, $5);
 	}
+	| logical_or_expression '?' ':' conditional_expression{
+		$$ = build_stmt(COND_EXPR, $1, $1, $4);
+	}
 	;
 
 assignment_expression
@@ -639,12 +669,21 @@ constant_expression
 	;
 
 declaration
-	: declaration_specifiers ';' {
+	: STATIC_ASSERT '(' constant_expression ',' STRING_LITERAL ')' ';' {
+		free($5);
+		$$ = NULL;
+	}
+	| declaration_specifiers ';' {
+		g_symbol_table->set_typedef(false);
+		g_symbol_table->set_extern(false);
+		g_symbol_table->set_static(false);
 		reset_type_specifiers();
 		$$ = NULL;
 	}//声明前缀 类型 int 等
 	| declaration_specifiers  init_declarator_list ';' {
 		anode t;
+		bool is_typedef_decl = g_symbol_table->is_typedef();
+		bool is_extern_decl = g_symbol_table->is_extern();
 
 		anode p = ANODE_VALUE($2);
 		// $1 is now directly const lightc::Type*
@@ -677,12 +716,17 @@ declaration
 			p->type = ty;
 		}
 		// If typedef, register the name as a type alias
-		if (g_symbol_table->is_typedef() && p->type) {
+		if (is_typedef_decl && p->type) {
 			anode decl_name_node = decl_name(p);
 			if (decl_name_node)
 				register_typedef(IDENTIFIER_POINTER(decl_name_node), p->type);
 		}
-		push_decl(p);
+		// Mark extern declarations
+		if (is_extern_decl && ANODE_CODE(p) == VAR_DECL) {
+			((anode_decl*)p)->external_flag = 1;
+		}
+		if (!is_typedef_decl)
+			push_decl(p);
 
 		for (t = ANODE_CHAIN($2); t; t = ANODE_CHAIN(t)){
 			anode d = ANODE_VALUE(t);
@@ -698,23 +742,32 @@ declaration
 				d->type = ty;
 			}
 			// If typedef, register the name as a type alias
-			if (g_symbol_table->is_typedef() && d->type) {
+			if (is_typedef_decl && d->type) {
 				anode dname = decl_name(d);
 				if (dname)
 					register_typedef(IDENTIFIER_POINTER(dname), d->type);
 			}
-			push_decl(d);
+			if (is_extern_decl && ANODE_CODE(d) == VAR_DECL) {
+				((anode_decl*)d)->external_flag = 1;
+			}
+			if (!is_typedef_decl)
+				push_decl(d);
 			ANODE_CHAIN(p) = d;
 			p = d;
 
 		}
-		g_symbol_table->set_typedef(false); // Reset flag
+		g_symbol_table->set_typedef(false);
+		g_symbol_table->set_extern(false);
+		g_symbol_table->set_static(false);
 		reset_type_specifiers();
-		/* 从 decl_specifiers里提取type_specifier */
-		/* DECL_STMT may contain only one or many VAR_DECLs */
-		$$ = build_stmt(DECL_STMT, $2); /* ANODE_VALUE($2) == var_decl */
-		$$->decl_outer = g_symbol_table->current_context();
 
+		if (is_typedef_decl || is_extern_decl) {
+			// typedef and extern declarations don't produce code
+			$$ = NULL;
+		} else {
+			$$ = build_stmt(DECL_STMT, $2);
+			$$->decl_outer = g_symbol_table->current_context();
+		}
 
 	} //完整声明 包含变量名 或 初值 、类型
 	;
@@ -784,10 +837,11 @@ init_declarator
 
 storage_class_specifier
 	: TYPEDEF { g_symbol_table->set_typedef(true); }
-	| EXTERN
-	| STATIC
+	| EXTERN { g_symbol_table->set_extern(true); }
+	| STATIC { g_symbol_table->set_static(true); }
 	| AUTO
 	| REGISTER
+	| THREAD_LOCAL
 	;
 
 type_specifier
@@ -830,6 +884,7 @@ type_specifier
 	| TYPEOF '(' expression ')' {
 		$$ = $3 ? $3->type : g_type_ctx->int_ty;
 	}
+	| ATOMIC '(' type_name ')' { $$ = $3; }
 	;
 
 struct_or_union_specifier
@@ -898,12 +953,12 @@ struct_declarator
 	;
 
 enum_specifier
-	: ENUM LEFT_BRACE { g_type_builder->begin_enum(); } enumerator_list RIGHT_BRACE {
+	: ENUM LEFT_BRACE { g_type_builder->begin_enum(); } enumerator_list optional_comma RIGHT_BRACE {
 		const lightc::EnumType *et = g_type_ctx->get_enum_type("");
 		const_cast<lightc::EnumType*>(et)->set_values(g_type_builder->enum_values());
 		$$ = et;
 	}
-	| ENUM IDENTIFIER LEFT_BRACE { g_type_builder->begin_enum(); } enumerator_list RIGHT_BRACE {
+	| ENUM IDENTIFIER LEFT_BRACE { g_type_builder->begin_enum(); } enumerator_list optional_comma RIGHT_BRACE {
 		const char *name = $2;
 		const lightc::EnumType *et = g_type_ctx->get_enum_type(name);
 		const_cast<lightc::EnumType*>(et)->set_values(g_type_builder->enum_values());
@@ -916,6 +971,11 @@ enum_specifier
 		$$ = et;
 		free((void*)name);
 	}
+	;
+
+optional_comma
+	: /* empty */
+	| ','
 	;
 
 enumerator_list
@@ -961,10 +1021,12 @@ type_qualifier
 	| VOLATILE{
 		//$$ = new QualType(QualType::Qualifier_Volatile);
 	}
+	| ATOMIC { $$ = NULL; }
 	;
 
 function_specifier
 	: INLINE
+	| NORETURN
 	;
 
 attribute_specifier
@@ -1245,7 +1307,7 @@ designator
 	;
 
 statement
-	: labeled_statement  {check("块_标签");}
+	: labeled_statement  {check("块_标签"); $$ = $1;}
 	| compound_statement {
 		check("块_{");
 		$$ = $1;
@@ -1257,15 +1319,22 @@ statement
 		check("块_选择IF/SWITCH");
 		$$ = $1;
 	}
-	| iteration_statement  {check("块_循环");}
-	| jump_statement  {check("块_跳转");}
-	| asm_statement {check("块_asm");}
+	| iteration_statement  {check("块_循环"); $$ = $1;}
+	| jump_statement  {check("块_跳转"); $$ = $1;}
+	| asm_statement {check("块_asm"); $$ = $1;}
 	;
 
 labeled_statement
 	: IDENTIFIER ':' statement
+		{
+			anode label = (anode)new anode_label($1);
+			$$ = build_stmt(LABEL_EXPR, label);
+			ANODE_CHAIN($$) = $3;
+		}
 	| CASE constant_expression ':' statement
+		{ $$ = build_stmt(CASE_LABEL, $2, $4, NULL); }
 	| DEFAULT ':' statement
+		{ $$ = build_stmt(CASE_LABEL, NULL, $3, NULL); }
 	;
 
 compound_statement
@@ -1468,6 +1537,7 @@ function_definition
 				if (val->type) param_types.push_back(val->type);
 			}
 			fn->type = g_type_ctx->get_function_type(ret_ty, param_types, is_variadic);
+			fn->static_flag = g_symbol_table->is_static() ? 1 : 0;
 		}
 		push_decl(fn);
 		_pending_func_params = (fn && ANODE_CODE(fn) == FUNCTION_DECL)
@@ -1488,7 +1558,12 @@ function_definition
 				((anode_expr*)$4)->func_name_ = IDENTIFIER_POINTER(name_node);
 			}
 			((anode_expr*)$4)->func_params_ = ((anode_decl*)fn)->initial;
+			$4->static_flag = fn->static_flag;
 		}
+		g_symbol_table->set_typedef(false);
+		g_symbol_table->set_extern(false);
+		g_symbol_table->set_static(false);
+		reset_type_specifiers();
 		$$ = $4;
 	}
 	;

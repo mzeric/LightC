@@ -13,7 +13,7 @@ using namespace std;
 // ── ISelContext Implementation ───────────────────────────────
 
 ISelContext::ISelContext(LocationManager &locs, MachineFunction &mf)
-    : locs_(locs), mf_(mf), label_counter_(0) {}
+    : locs_(locs), mf_(mf), label_counter_(0), string_label_counter_(0) {}
 
 string ISelContext::new_label() {
     char buf[32];
@@ -245,6 +245,29 @@ int ISelContext::emit_expr(anode expr) {
         ret_vreg.vd = vd;
         ret_vreg.vs[0] = -2; // sentinel: "return from call"
         mf_.emit(ret_vreg);
+        return vd;
+    }
+    case STRING_CST: {
+        anode_string_cst *sc = (anode_string_cst*)expr;
+        const char *raw = sc->pointer;
+        std::string content;
+        const char *s = raw;
+        if (s[0] == '"') s++;
+        const char *end = s + strlen(s);
+        if (end > s && *(end-1) == '"') end--;
+        content.assign(s, end);
+
+        char lbl[32];
+        snprintf(lbl, sizeof(lbl), ".LCS%d", string_label_counter_++);
+        mf_.string_pool.push_back(std::make_pair(std::string(lbl), content));
+
+        int vd = mf_.new_vreg();
+        MInsn insn;
+        insn.op = MOP_LEA_LABEL;
+        insn.vd = vd;
+        insn.label = strdup(lbl);
+        insn.ptr_sz = true;
+        mf_.emit(insn);
         return vd;
     }
     default:
