@@ -67,6 +67,8 @@ int line_len = 0;
 "static"                { count(); return(STATIC); }
 "struct"                { count(); return(STRUCT); }
 "switch"                { count(); return(SWITCH); }
+"typeof"                { count(); return(TYPEOF); }
+"__typeof__"            { count(); return(TYPEOF); }
 "typedef"               { count(); return(TYPEDEF); }
 "union"                 { count(); return(UNION); }
 "unsigned"              { count(); return(UNSIGNED); }

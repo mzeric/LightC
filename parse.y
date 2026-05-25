@@ -81,6 +81,7 @@ extern "C" void check(const char *msg, ...){
 %token CHAR SHORT INT LONG SIGNED UNSIGNED FLOAT DOUBLE CONST VOLATILE VOID
 %token BOOL COMPLEX IMAGINARY
 %token STRUCT UNION ENUM ELLIPSIS
+%token TYPEOF
 
 %token CASE DEFAULT IF ELSE SWITCH WHILE DO FOR GOTO CONTINUE BREAK RETURN_ID
 %token ASSIGN
@@ -150,7 +151,7 @@ extern "C" void check(const char *msg, ...){
 %type <ast_qual>	type_qualifier
 %type <ast_qual>	type_qualifier_list
 %type <type_ptr>	type_name
-%expect 26
+%expect 27
 %{
 
 /* something help parsing */
@@ -714,6 +715,10 @@ type_specifier
 	| struct_or_union_specifier { $$ = $1; }
 	| enum_specifier { $$ = $1; }
 	| TYPE_NAME { $$ = g_symbol_table->lookup_typedef($1); free($1); }
+	| TYPEOF '(' type_name ')' { $$ = $3; }
+	| TYPEOF '(' expression ')' {
+		$$ = $3 ? $3->type : g_type_ctx->int_ty;
+	}
 	;
 
 struct_or_union_specifier
