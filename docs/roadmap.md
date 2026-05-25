@@ -7,6 +7,9 @@ Source → Lexer → Parser → AST → CFG → Simplify → Lower → SSA → D
          ✓        ✓       ✓     ✓      ✓        ✓     ✓    ✓           ✓                    ✓              ✓         ✓
 ```
 
+**C99 测试**: 119/135 通过 (88%) — `./test/run_c99_tests.sh`
+**回归测试**: 10/10 通过 — `./test/run_tests.sh`
+
 默认路径：**BURG 指令选择 + IRA 图着色寄存器分配**
 
 ---
@@ -118,39 +121,52 @@ main.cc
 
 ---
 
-## Phase 7: C99 语言特性 — 未开始
+## Phase 7: C99 语言特性 — 进行中 (119/135 tests, 88%)
 
 目标：逐步支持 C99 核心特性，向编译真实 C 项目靠拢。
+测试：`./test/run_c99_tests.sh` (135 个 GCC C99 测试)
 
-### P0 — 基础（编译 xv6 所需）
-
-| 特性 | 状态 | 说明 |
-|------|------|------|
-| 指针 + 数组 + 算术 | ❌ | `*p`, `p+1`, `a[i]` |
-| struct 成员访问 | ❌ | `s.field`, `p->field` |
-| 多参数函数调用 | ❌ | System V ABI: rdi,rsi,rdx,rcx,r8,r9 |
-| 函数返回值 | ❌ | 当前只有 main 返回 exit code |
-| 预处理器 | ❌ | 可用系统 `cpp` 前置处理绕过 |
-
-### P1 — 实用
+### P0 — 基础 — ✅ 完成
 
 | 特性 | 状态 | 说明 |
 |------|------|------|
-| 全局变量 / static / extern | ❌ | 需要 .data/.bss section |
-| 位段 (bit-field) | ❌ | kernel 寄存器结构 |
-| switch/goto/标签 | ❌ | 控制流 |
-| 枚举 / typedef | ❌ | 类型系统扩展 |
-| 字符串字面量拼接 | ❌ | 编译期 |
+| 指针 + 数组 + 算术 | ✅ | `*p`, `p+1`, `a[i]`, 指针算术 |
+| struct 成员访问 | ✅ | `s.field`, `p->field` |
+| 多参数函数调用 | ✅ | System V ABI: rdi,rsi,rdx,rcx,r8,r9 + XMM0-7 |
+| 函数返回值 | ✅ | 标量→%rax, 浮点→%xmm0 |
+| 预处理器 | — | 用系统 `gcc -E -P` 前置处理 |
 
-### P2 — 高级
+### P1 — 实用 — ✅ 大部分完成
 
 | 特性 | 状态 | 说明 |
 |------|------|------|
-| 内联汇编 `asm("")` | ❌ | kernel 必需 |
-| `__attribute__` | ❌ | kernel 的 __init, __section 等 |
-| 浮点 | ❌ | SSE/AVX 指令 |
-| 变长数组 (VLA) | ❌ | C99 |
-| 复合字面量 | ❌ | C99 |
+| 全局变量 / .data / .bss | ✅ | RIP-relative 寻址 |
+| 字符串字面量 / .rodata | ✅ | `char *p = "hello"` → .rodata + .data |
+| 枚举 / typedef | ✅ | 类型系统扩展 |
+| 浮点 (SSE) | ✅ | float/double, movss/movsd/addss 等 |
+| 复合字面量 | ✅ | `(struct S){1,2}` |
+| typeof / __typeof__ | ✅ | 类型和表达式两种形式 |
+| `__attribute__` | ✅ | 解析并忽略（不影响语义） |
+| 内联汇编 `asm("")` | ✅ | 基础模板输出，扩展 asm 操作数已解析 |
+| switch/goto/标签 | ✅ | 控制流 |
+| 位段 (bit-field) | ✅ | kernel 寄存器结构 |
+
+### P2 — 未实现 / 部分
+
+| 特性 | 状态 | 说明 |
+|------|------|------|
+| `_Alignof` / `_Alignas` | ❌ | c99-align-1 失败 |
+| `_Imaginary` | ❌ | c99-complex-3 失败 |
+| `__builtin_offsetof` | ❌ | c99-const-expr-9 失败 |
+| 柔性数组成员 | ❌ | c99-flex-array-1/5 失败 |
+| `restrict` 限定符 | ❌ | c99-restrict-1/3 失败 |
+| 隐式函数声明 | ❌ | c99-impl-decl-1 失败 |
+| VLA file scope | ❌ | c99-const-expr-6 失败 |
+| struct tag 前向引用 | ❌ | c99-tag-4/5/6 失败 |
+| _Bool 位域 | ❌ | c99-bool-2/3 SSA bug |
+| va_list / va_arg | ❌ | 变参函数 |
+| __extension__ | ❌ | GCC 扩展关键字 |
+| 扩展 asm 操作数替换 | ❌ | %0, %1 → 寄存器 |
 
 ---
 
@@ -158,6 +174,8 @@ main.cc
 
 | 项目 | 影响 | 优先级 |
 |------|------|--------|
-| Parser: 无大括号 if 解析失败 | b6.c crash | 中 |
+| _Bool 位域 SSA bug | c99-bool-2/3 失败 | 中 |
 | Braun v2 SSA 有 bug | 无法使用更高效的 SSA 算法 | 低 |
 | `rebuild()` 函数未启用 | 增量 SSA 更新不可用 | 低 |
+| restrict 限定符未实现 | c99-restrict-1/3 失败 | 低 |
+| 柔性数组成员未实现 | c99-flex-array-1/5 失败 | 低 |
