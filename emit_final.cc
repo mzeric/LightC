@@ -734,6 +734,26 @@ void emit_final_assembly(MachineFunction &mf, MFRegisterAllocator *ra, TargetABI
                 break;
             }
 
+            case MOP_LOAD_GLOBAL: {
+                // vd = [global_label] — RIP-relative load
+                const char *dst = preg_name(insn.pd >= 0 ? insn.pd : 0);
+                const char *name = insn.label ? insn.label : "unknown";
+                printf("    movl %s(%%rip), %s\n", name, dst);
+                if (insn.vd >= 0 && ra->is_spilled(insn.vd)) {
+                    printf("    movl %s, %d(%%rbp)\n", dst,
+                           spill_offset(ra->get_spill_slot(insn.vd), var_stack));
+                }
+                break;
+            }
+
+            case MOP_STORE_GLOBAL: {
+                // [global_label] = vs[0] — RIP-relative store
+                const char *src = preg_name(insn.ps[0] >= 0 ? insn.ps[0] : 0);
+                const char *name = insn.label ? insn.label : "unknown";
+                printf("    movl %s, %s(%%rip)\n", src, name);
+                break;
+            }
+
             // ── Floating-point (SSE) instructions ──────────────────────
 
             case MOP_FMOV_IMM: {
@@ -1383,6 +1403,22 @@ void emit_final_assembly(MachineFunction &mf, MFRegisterAllocator *ra, TargetABI
                 printf("    leaq %d(%%rbp), %%rax\n", insn.fp_offset);
                 if (insn.vd >= 0)
                     printf("    movq %%rax, %d(%%rbp)\n", vreg_slot[insn.vd]);
+                break;
+            }
+
+            case MOP_LOAD_GLOBAL: {
+                const char *name = insn.label ? insn.label : "unknown";
+                printf("    movl %s(%%rip), %%eax\n", name);
+                if (insn.vd >= 0)
+                    printf("    movl %%eax, %d(%%rbp)\n", vreg_slot[insn.vd]);
+                break;
+            }
+
+            case MOP_STORE_GLOBAL: {
+                const char *name = insn.label ? insn.label : "unknown";
+                if (insn.vs[0] >= 0)
+                    printf("    movl %d(%%rbp), %%eax\n", vreg_slot[insn.vs[0]]);
+                printf("    movl %%eax, %s(%%rip)\n", name);
                 break;
             }
 

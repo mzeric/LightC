@@ -40,6 +40,8 @@ enum MOp {
     MOP_STORE_IND,    // [vs[0]] = vs[1]    indirect store (movq %src, (%reg))
     MOP_LEA,          // vd = &stack[var]   leaq offset(%rbp), %dst
     MOP_ADD_SCALED,   // vd = vs[0] + vs[1] * imm  scaled add for pointer arithmetic
+    MOP_LOAD_GLOBAL,  // vd = [global_label]   movl x(%rip), %dst
+    MOP_STORE_GLOBAL, // [global_label] = vs[0]  movl %src, x(%rip)
 
     // Floating-point (SSE) instructions
     MOP_FMOV_IMM,     // xmm = immediate (movss/movsd from constant pool)
@@ -315,6 +317,12 @@ public:
             break;
         case MOP_ADD_SCALED:
             fprintf(out, "v%d = ADD_SCALED v%d, v%d, %d\n", insn.vd, insn.vs[0], insn.vs[1], insn.scale);
+            break;
+        case MOP_LOAD_GLOBAL:
+            fprintf(out, "v%d = LOAD_GLOBAL [%s]\n", insn.vd, insn.label ? insn.label : "?");
+            break;
+        case MOP_STORE_GLOBAL:
+            fprintf(out, "STORE_GLOBAL [%s], v%d\n", insn.label ? insn.label : "?", insn.vs[0]);
             break;
         case MOP_FMOV_IMM:
             fprintf(out, "v%d = FMOV_IMM %g%s\n", insn.vd, insn.imm_as_double(), insn.is_double ? "" : "f");

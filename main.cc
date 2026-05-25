@@ -3,6 +3,7 @@
 #include <iostream>
 #include <vector>
 #include <string>
+#include <set>
 #include "lexer.h"
 #include "anode.h"
 #include "parse.hh"
@@ -19,6 +20,9 @@ extern int yydebug;
 extern char *yytext;
 extern int yyleng;
 extern void build_ssa_legacy(basic_block_t *p);
+
+// Global variable tracking: set of VAR_DECL anodes that are at file scope
+std::set<anode> g_global_vars;
 
 void usage(const char* prog) {
     fprintf(stderr, "Usage: %s [options] < input.c\n", prog);
@@ -74,6 +78,75 @@ int main(int argc, char** argv){
 
 	// Semantic analysis: type inference + type checking
 	semantic_analyze(top_ast_node, g_type_ctx);
+
+	// ── Emit global variables (.data / .bss sections) ──────────────
+	{
+		bool has_data = false;
+		bool has_bss = false;
+		// First pass: collect globals and emit .data for initialized ones
+		for (anode stmt = top_ast_node; stmt; stmt = ANODE_CHAIN(stmt)) {
+			if (ANODE_CODE(stmt) != DECL_STMT) continue;
+			anode decl_list = ANODE_OPERAND(stmt, 0);
+			for (anode d = decl_list; d; d = ANODE_CHAIN(d)) {
+				anode var = ANODE_VALUE(d);
+				if (!var || ANODE_CODE(var) != VAR_DECL) continue;
+				if (ANODE_CODE(var) == FUNCTION_DECL) continue;
+				g_global_vars.insert(var);
+				anode init = decl_initial(var);
+				if (init) {
+					if (!has_data) { printf("    .data\n"); has_data = true; }
+					const char *name = IDENTIFIER_POINTER(decl_name(var));
+					printf("    .globl %s\n", name);
+					printf("    .align 4\n");
+					printf("%s:\n", name);
+					if (ANODE_CODE(init) == INTEGER_CST) {
+						int val = ((anode_int_cst*)init)->cst();
+						int sz = var->type ? var->type->size() : 4;
+						if (sz == 1) printf("    .byte %d\n", val);
+						else if (sz == 2) printf("    .word %d\n", val);
+						else if (sz == 8) printf("    .quad %d\n", val);
+						else printf("    .long %d\n", val);
+					} else if (ANODE_CODE(init) == STRING_CST) {
+						const char *s = ((anode_string_cst*)init)->pointer;
+						printf("    .string \"");
+						for (const char *p = s; *p; p++) {
+							if (*p == '\\') printf("\\\\");
+							else if (*p == '"') printf("\\\"");
+							else if (*p == '\n') printf("\\n");
+							else putchar(*p);
+						}
+						printf("\"\n");
+					} else {
+						// Fallback: emit as .long 0
+						printf("    .long 0\n");
+					}
+				}
+			}
+		}
+		// Second pass: emit .bss for uninitialized globals
+		for (anode stmt = top_ast_node; stmt; stmt = ANODE_CHAIN(stmt)) {
+			if (ANODE_CODE(stmt) != DECL_STMT) continue;
+			anode decl_list = ANODE_OPERAND(stmt, 0);
+			for (anode d = decl_list; d; d = ANODE_CHAIN(d)) {
+				anode var = ANODE_VALUE(d);
+				if (!var || ANODE_CODE(var) != VAR_DECL) continue;
+				if (ANODE_CODE(var) == FUNCTION_DECL) continue;
+				anode init = decl_initial(var);
+				if (!init) {
+					if (!has_bss) { printf("    .bss\n"); has_bss = true; }
+					const char *name = IDENTIFIER_POINTER(decl_name(var));
+					int sz = var->type ? var->type->size() : 4;
+					if (sz <= 0) sz = 4;
+					printf("    .globl %s\n", name);
+					printf("    .align 4\n");
+					printf("%s:\n", name);
+					printf("    .zero %d\n", sz);
+				}
+			}
+		}
+		if (has_data || has_bss)
+			printf("\n");
+	}
 
 	// Process each top-level function definition separately
 	auto *isel    = create_isel(isel_type);

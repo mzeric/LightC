@@ -8,10 +8,14 @@
 #include <cstring>
 #include <unistd.h>
 #include <map>
+#include <set>
 #include <string>
 #include <vector>
 
 using namespace std;
+
+// Global variable set (defined in main.cc)
+extern std::set<anode> g_global_vars;
 
 // ── BURG Codegen (MInsn-based) ───────────────────────────────────────
 
@@ -277,14 +281,23 @@ private:
 
             // LHS is already normalized by lower.cc: only VAR_DECL or MEM_REF
             if (anode_code(lhs) == VAR_DECL) {
-                locs_.alloc(lhs);
                 bool is_fp = is_float_expr(lhs);
                 // Fallback: if LHS has no type info, check RHS
                 if (!is_fp) is_fp = is_float_expr(rhs);
                 MInsn store;
-                store.op = is_fp ? MOP_FSTORE : MOP_STORE;
-                store.vs[0] = vr;
-                store.fp_offset = locs_.get_offset(lhs);
+                // Check if this is a global variable
+                if (g_global_vars.count(lhs)) {
+                    store.op = MOP_STORE_GLOBAL;
+                    store.vs[0] = vr;
+                    anode nm = decl_name(lhs);
+                    store.label = nm ? IDENTIFIER_POINTER(nm) : "unknown";
+                    store.ptr_sz = true;
+                } else {
+                    locs_.alloc(lhs);
+                    store.op = is_fp ? MOP_FSTORE : MOP_STORE;
+                    store.vs[0] = vr;
+                    store.fp_offset = locs_.get_offset(lhs);
+                }
                 store.is_fp = is_fp;
                 store.is_double = is_fp && is_double_expr(lhs);
                 mf_->emit(store);
@@ -552,13 +565,23 @@ private:
         }
         case VAR_DECL:
         case PARM_DECL: {
-            locs_.alloc(node->ir_node);
             bool is_fp = is_float_expr(node->ir_node);
             int vd = mf_->new_vreg();
             MInsn insn;
-            insn.op = is_fp ? MOP_FLOAD : MOP_LOAD;
-            insn.vd = vd;
-            insn.fp_offset = locs_.get_offset(node->ir_node);
+            // Check if this is a global variable
+            if (anode_code(node->ir_node) == VAR_DECL &&
+                g_global_vars.count(node->ir_node)) {
+                insn.op = MOP_LOAD_GLOBAL;
+                insn.vd = vd;
+                anode nm = decl_name(node->ir_node);
+                insn.label = nm ? IDENTIFIER_POINTER(nm) : "unknown";
+                insn.ptr_sz = true;  // Use 64-bit addressing
+            } else {
+                locs_.alloc(node->ir_node);
+                insn.op = is_fp ? MOP_FLOAD : MOP_LOAD;
+                insn.vd = vd;
+                insn.fp_offset = locs_.get_offset(node->ir_node);
+            }
             insn.is_fp = is_fp;
             insn.is_double = is_fp && is_double_expr(node->ir_node);
             mf_->emit(insn);
@@ -1029,13 +1052,21 @@ private:
         }
         case VAR_DECL:
         case PARM_DECL: {
-            locs_.alloc(expr);
             bool is_fp = is_float_expr(expr);
             int vd = mf_->new_vreg();
             MInsn insn;
-            insn.op = is_fp ? MOP_FLOAD : MOP_LOAD;
-            insn.vd = vd;
-            insn.fp_offset = locs_.get_offset(expr);
+            if (anode_code(expr) == VAR_DECL && g_global_vars.count(expr)) {
+                insn.op = MOP_LOAD_GLOBAL;
+                insn.vd = vd;
+                anode nm = decl_name(expr);
+                insn.label = nm ? IDENTIFIER_POINTER(nm) : "unknown";
+                insn.ptr_sz = true;
+            } else {
+                locs_.alloc(expr);
+                insn.op = is_fp ? MOP_FLOAD : MOP_LOAD;
+                insn.vd = vd;
+                insn.fp_offset = locs_.get_offset(expr);
+            }
             insn.is_fp = is_fp;
             insn.is_double = is_fp && is_double_expr(expr);
             mf_->emit(insn);
