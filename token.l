@@ -67,10 +67,15 @@ int line_len = 0;
 "long"                  { count(); return(LONG); }
 "register"              { count(); return(REGISTER); }
 "restrict"              { count(); return(RESTRICT); }
+"__restrict"            { count(); return(RESTRICT); }
+"__restrict__"          { count(); return(RESTRICT); }
 "return"                { count(); return(RETURN_ID); }
 "short"                 { count(); return(SHORT); }
 "signed"                { count(); return(SIGNED); }
 "sizeof"                { count(); return(SIZEOF); }
+"__alignof"             { count(); return(SIZEOF); }
+"__alignof__"           { count(); return(SIZEOF); }
+"_Alignof"              { count(); return(SIZEOF); }
 "static"                { count(); return(STATIC); }
 "struct"                { count(); return(STRUCT); }
 "switch"                { count(); return(SWITCH); }
@@ -91,8 +96,8 @@ int line_len = 0;
                                         return(TYPE_NAME);
                                 return(IDENTIFIER);
                         }
-0[xX]{H}+{IS}?          { count(); return(CONSTANT); }
-0{D}+{IS}?              { count(); return(CONSTANT); }
+0[xX]{H}+{IS}?          { count(); yylval.num = strtol(yytext, NULL, 16); return(CONSTANT_INT); }
+0{D}+{IS}?              { count(); yylval.num = strtol(yytext, NULL, 8); return(CONSTANT_INT); }
 {D}+{IS}?               { count();
 				yylval.num = atoi(yytext);
                                 return(CONSTANT_INT);

@@ -338,9 +338,12 @@ const lightc::Type *SemanticAnalyzer::analyze_call(anode expr) {
 
         int n_params = fty->num_params();
         if (!fty->is_variadic() && n_args != n_params) {
-            error("too %s arguments to function call "
-                  "(expected %d, have %d)",
-                  n_args < n_params ? "few" : "many", n_params, n_args);
+            // Allow calling functions declared with unknown params (builtins)
+            if (n_params > 0) {
+                error("too %s arguments to function call "
+                      "(expected %d, have %d)",
+                      n_args < n_params ? "few" : "many", n_params, n_args);
+            }
         }
 
         // Check argument types
@@ -377,9 +380,12 @@ const lightc::Type *SemanticAnalyzer::analyze_call(anode expr) {
 
             int n_params = fty->num_params();
             if (!fty->is_variadic() && n_args != n_params) {
-                error("too %s arguments to function call "
-                      "(expected %d, have %d)",
-                      n_args < n_params ? "few" : "many", n_params, n_args);
+                // Allow calling functions declared with unknown params (builtins)
+                if (n_params > 0) {
+                    error("too %s arguments to function call "
+                          "(expected %d, have %d)",
+                          n_args < n_params ? "few" : "many", n_params, n_args);
+                }
             }
 
             anode a = args;

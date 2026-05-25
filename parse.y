@@ -95,6 +95,9 @@ extern "C" void check(const char *msg, ...){
 %token <id> IDENTIFIER
 %token <id> STRING_LITERAL
 
+%type <id> asm_string
+%type <id> string_concat
+
 
 %type <num> assignment_operator
 %type <num> struct_or_union
@@ -154,7 +157,7 @@ extern "C" void check(const char *msg, ...){
 %type <ast_qual>	type_qualifier
 %type <ast_qual>	type_qualifier_list
 %type <type_ptr>	type_name
-%expect 28
+%expect 32
 %{
 
 /* something help parsing */
@@ -167,6 +170,18 @@ static anode lookup_name(const char *name){
 static anode lookup_name_current_bb(const char *name){
 	return g_symbol_table->lookup_current(name);
 }
+// Register a GCC built-in function in the symbol table
+static void register_builtin(const char *name, const lightc::Type *ret_ty) {
+	anode_decl *fn = new anode_decl();
+	fn->code = FUNCTION_DECL;
+	fn->name = new anode_identifier(name);
+	// Create a variadic function type (accepts any arguments)
+	std::vector<const lightc::Type*> no_params;
+	fn->type = g_type_ctx->get_function_type(ret_ty, no_params, true);
+	fn->initial = NULL;
+	g_symbol_table->declare((anode)fn);
+}
+
 void c_parse_init(void){
 
 	global_space = new anode_decl();
@@ -180,6 +195,97 @@ void c_parse_init(void){
 	g_symbol_table->register_typedef("__SIZE_TYPE__", g_type_ctx->ulong_ty);
 	g_symbol_table->register_typedef("__INTPTR_TYPE__", g_type_ctx->long_ty);
 	g_symbol_table->register_typedef("__UINTPTR_TYPE__", g_type_ctx->ulong_ty);
+
+	// GCC built-in functions
+	const lightc::Type *voidptr = g_type_ctx->get_pointer_type(g_type_ctx->void_ty);
+	register_builtin("__builtin_expect", g_type_ctx->long_ty);
+	register_builtin("__builtin_constant_p", g_type_ctx->int_ty);
+	register_builtin("__builtin_bswap16", g_type_ctx->ushort_ty);
+	register_builtin("__builtin_bswap32", g_type_ctx->uint_ty);
+	register_builtin("__builtin_bswap64", g_type_ctx->ulong_ty);
+	register_builtin("__builtin_popcount", g_type_ctx->uint_ty);
+	register_builtin("__builtin_popcountl", g_type_ctx->ulong_ty);
+	register_builtin("__builtin_popcountll", g_type_ctx->ulong_ty);
+	register_builtin("__builtin_clz", g_type_ctx->uint_ty);
+	register_builtin("__builtin_clzl", g_type_ctx->ulong_ty);
+	register_builtin("__builtin_clzll", g_type_ctx->ulong_ty);
+	register_builtin("__builtin_ctz", g_type_ctx->uint_ty);
+	register_builtin("__builtin_ctzl", g_type_ctx->ulong_ty);
+	register_builtin("__builtin_ctzll", g_type_ctx->ulong_ty);
+	register_builtin("__builtin_frame_address", voidptr);
+	register_builtin("__builtin_return_address", voidptr);
+	register_builtin("__builtin_unreachable", g_type_ctx->void_ty);
+	register_builtin("__builtin_trap", g_type_ctx->void_ty);
+	register_builtin("__builtin_abort", g_type_ctx->void_ty);
+	register_builtin("__builtin_abs", g_type_ctx->int_ty);
+	register_builtin("__builtin_malloc", voidptr);
+	register_builtin("__builtin_free", g_type_ctx->void_ty);
+	register_builtin("__builtin_memcpy", voidptr);
+	register_builtin("__builtin_memset", voidptr);
+	register_builtin("__builtin_strcmp", g_type_ctx->int_ty);
+	register_builtin("__builtin_strlen", g_type_ctx->ulong_ty);
+	register_builtin("__builtin_offsetof", g_type_ctx->ulong_ty);
+	register_builtin("__builtin_va_start", g_type_ctx->void_ty);
+	register_builtin("__builtin_va_end", g_type_ctx->void_ty);
+
+	// Standard C library functions (common subset)
+	register_builtin("strlen", g_type_ctx->ulong_ty);
+	register_builtin("strcmp", g_type_ctx->int_ty);
+	register_builtin("strncmp", g_type_ctx->int_ty);
+	register_builtin("strcpy", voidptr);
+	register_builtin("strncpy", voidptr);
+	register_builtin("strcat", voidptr);
+	register_builtin("strncat", voidptr);
+	register_builtin("strchr", voidptr);
+	register_builtin("strrchr", voidptr);
+	register_builtin("strstr", voidptr);
+	register_builtin("memcpy", voidptr);
+	register_builtin("memmove", voidptr);
+	register_builtin("memset", voidptr);
+	register_builtin("memcmp", g_type_ctx->int_ty);
+	register_builtin("malloc", voidptr);
+	register_builtin("calloc", voidptr);
+	register_builtin("realloc", voidptr);
+	register_builtin("free", g_type_ctx->void_ty);
+	register_builtin("printf", g_type_ctx->int_ty);
+	register_builtin("fprintf", g_type_ctx->int_ty);
+	register_builtin("sprintf", g_type_ctx->int_ty);
+	register_builtin("snprintf", g_type_ctx->int_ty);
+	register_builtin("scanf", g_type_ctx->int_ty);
+	register_builtin("fscanf", g_type_ctx->int_ty);
+	register_builtin("sscanf", g_type_ctx->int_ty);
+	register_builtin("fopen", voidptr);
+	register_builtin("fclose", g_type_ctx->int_ty);
+	register_builtin("fread", g_type_ctx->ulong_ty);
+	register_builtin("fwrite", g_type_ctx->ulong_ty);
+	register_builtin("fgets", voidptr);
+	register_builtin("fputs", g_type_ctx->int_ty);
+	register_builtin("puts", g_type_ctx->int_ty);
+	register_builtin("getchar", g_type_ctx->int_ty);
+	register_builtin("putchar", g_type_ctx->int_ty);
+	register_builtin("atoi", g_type_ctx->int_ty);
+	register_builtin("atol", g_type_ctx->long_ty);
+	register_builtin("strtol", g_type_ctx->long_ty);
+	register_builtin("strtoul", g_type_ctx->ulong_ty);
+	register_builtin("abort", g_type_ctx->void_ty);
+	register_builtin("exit", g_type_ctx->void_ty);
+	register_builtin("getenv", voidptr);
+	register_builtin("system", g_type_ctx->int_ty);
+	register_builtin("perror", g_type_ctx->void_ty);
+	register_builtin("mkdir", g_type_ctx->int_ty);
+	register_builtin("stat", g_type_ctx->int_ty);
+	register_builtin("lstat", g_type_ctx->int_ty);
+	register_builtin("open", g_type_ctx->int_ty);
+	register_builtin("close", g_type_ctx->int_ty);
+	register_builtin("read", g_type_ctx->long_ty);
+	register_builtin("write", g_type_ctx->long_ty);
+	register_builtin("unlink", g_type_ctx->int_ty);
+	register_builtin("rename", g_type_ctx->int_ty);
+	register_builtin("mkstemp", g_type_ctx->int_ty);
+	register_builtin("qsort", g_type_ctx->void_ty);
+	register_builtin("bsearch", voidptr);
+	register_builtin("abs", g_type_ctx->int_ty);
+	register_builtin("signal", voidptr);
 
 }
 anode get_def_parse(anode id){
@@ -889,7 +995,43 @@ attribute_arg
 	: CONSTANT_INT
 	| CONSTANT
 	| STRING_LITERAL { free($1); }
+	| string_concat { free($1); }
 	| IDENTIFIER { free($1); }
+	| SIZEOF
+	| CONSTANT_FLOAT
+	| SIZEOF '(' attribute_arg_list ')'
+	| '(' attribute_arg_list ')'
+	| type_keyword_list
+	;
+
+string_concat
+	: STRING_LITERAL STRING_LITERAL {
+		int len1 = strlen($1), len2 = strlen($2);
+		char *buf = (char*)malloc(len1 + len2 + 1);
+		memcpy(buf, $1, len1);
+		memcpy(buf + len1, $2, len2 + 1);
+		free($1); free($2);
+		$$ = buf;
+	}
+	| string_concat STRING_LITERAL {
+		int len1 = strlen($1), len2 = strlen($2);
+		char *buf = (char*)malloc(len1 + len2 + 1);
+		memcpy(buf, $1, len1);
+		memcpy(buf + len1, $2, len2 + 1);
+		free($1); free($2);
+		$$ = buf;
+	}
+	;
+
+type_keyword_list
+	: type_keyword
+	| type_keyword_list type_keyword
+	;
+
+type_keyword
+	: VOID | CHAR | SHORT | INT | LONG | FLOAT | DOUBLE | SIGNED | UNSIGNED
+	| STRUCT | UNION | ENUM
+	| CONST | VOLATILE | RESTRICT
 	;
 
 declarator
@@ -899,6 +1041,39 @@ declarator
 	}
 	| direct_declarator {
 		$$ = $1;
+	}
+	| pointer direct_declarator trailing_attributes {
+		$$ = $2;
+		((anode_decl*)$$)->pointer_depth = $1;
+	}
+	| direct_declarator trailing_attributes {
+		$$ = $1;
+	}
+	;
+
+trailing_attributes
+	: attribute_specifier
+	| trailing_attributes attribute_specifier
+	| asm_rename
+	| trailing_attributes asm_rename
+	;
+
+asm_rename
+	: ASM '(' asm_string ')' { free($3); }
+	;
+
+asm_string
+	: STRING_LITERAL
+	| asm_string STRING_LITERAL {
+		/* Concatenate adjacent string literals */
+		int len1 = strlen($1);
+		int len2 = strlen($2);
+		char *buf = (char*)malloc(len1 + len2 + 1);
+		memcpy(buf, $1, len1);
+		memcpy(buf + len1, $2, len2 + 1);
+		free($1);
+		free($2);
+		$$ = buf;
 	}
 	;
 
