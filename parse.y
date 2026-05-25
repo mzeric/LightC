@@ -316,9 +316,16 @@ unary_expression
 		$$ = build_stmt(TRUTH_NOT_EXPR, $2);
 	}
 	| SIZEOF unary_expression{
-		$$ = type_size_node($2->type);
+		$$ = type_size_node($2 ? $2->type : NULL);
 	}
 	| SIZEOF '(' type_name ')'{
+		$$ = type_size_node($3);
+	}
+	| SIZEOF '(' type_name ')' '{' initializer_list '}'{
+		// sizeof of compound literal: sizeof((type){init})
+		$$ = type_size_node($3);
+	}
+	| SIZEOF '(' type_name ')' '{' initializer_list ',' '}'{
 		$$ = type_size_node($3);
 	}
 	;
