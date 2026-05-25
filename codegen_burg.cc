@@ -191,6 +191,14 @@ private:
         return false;
     }
 
+    // Get operand size in bytes from expression type (1=byte, 2=word, 4=dword, 8=qword)
+    int get_op_size(anode expr) {
+        if (!expr || !expr->type) return 0; // 0 = default
+        int sz = expr->type->size();
+        if (sz == 1 || sz == 2 || sz == 4 || sz == 8) return sz;
+        return 0;
+    }
+
     bool is_double_expr(anode expr) {
         if (!expr) return false;
         if (expr->type && expr->type->is_float()) {
@@ -297,6 +305,7 @@ private:
                     store.op = is_fp ? MOP_FSTORE : MOP_STORE;
                     store.vs[0] = vr;
                     store.fp_offset = locs_.get_offset(lhs);
+                    store.op_size = get_op_size(lhs);
                 }
                 store.is_fp = is_fp;
                 store.is_double = is_fp && is_double_expr(lhs);
@@ -315,6 +324,7 @@ private:
                     store.op = MOP_STORE_IND;
                     store.vs[0] = vbase;
                     store.vs[1] = vr;
+                    store.op_size = get_op_size(lhs);
                     mf_->emit(store);
                 } else {
                     int voff = mf_->new_vreg();
@@ -605,6 +615,7 @@ private:
             insn.vs[1] = vright;
             insn.is_fp = is_fp;
             insn.is_double = is_fp && is_double_expr(node->ir_node);
+            insn.op_size = get_op_size(node->ir_node);
             mf_->emit(insn);
             return vd;
         }
@@ -618,6 +629,7 @@ private:
             insn.vs[1] = vright;
             insn.is_fp = is_fp;
             insn.is_double = is_fp && is_double_expr(node->ir_node);
+            insn.op_size = get_op_size(node->ir_node);
             mf_->emit(insn);
             return vd;
         }
@@ -631,6 +643,7 @@ private:
             insn.vs[1] = vright;
             insn.is_fp = is_fp;
             insn.is_double = is_fp && is_double_expr(node->ir_node);
+            insn.op_size = get_op_size(node->ir_node);
             mf_->emit(insn);
             return vd;
         }
@@ -644,6 +657,7 @@ private:
             insn.vs[1] = vright;
             insn.is_fp = is_fp;
             insn.is_double = is_fp && is_double_expr(node->ir_node);
+            insn.op_size = get_op_size(node->ir_node);
             mf_->emit(insn);
             return vd;
         }
@@ -654,6 +668,7 @@ private:
             insn.vd = vd;
             insn.vs[0] = vleft;
             insn.vs[1] = vright;
+            insn.op_size = get_op_size(node->ir_node);
             mf_->emit(insn);
             return vd;
         }
@@ -664,6 +679,7 @@ private:
             insn.vd = vd;
             insn.vs[0] = vleft;
             insn.vs[1] = vright;
+            insn.op_size = get_op_size(node->ir_node);
             mf_->emit(insn);
             return vd;
         }
@@ -674,6 +690,7 @@ private:
             insn.vd = vd;
             insn.vs[0] = vleft;
             insn.vs[1] = vright;
+            insn.op_size = get_op_size(node->ir_node);
             mf_->emit(insn);
             return vd;
         }
@@ -684,6 +701,7 @@ private:
             insn.vd = vd;
             insn.vs[0] = vleft;
             insn.vs[1] = vright;
+            insn.op_size = get_op_size(node->ir_node);
             mf_->emit(insn);
             return vd;
         }
@@ -694,6 +712,7 @@ private:
             insn.vd = vd;
             insn.vs[0] = vleft;
             insn.vs[1] = vright;
+            insn.op_size = get_op_size(node->ir_node);
             mf_->emit(insn);
             return vd;
         }
@@ -704,6 +723,7 @@ private:
             insn.vd = vd;
             insn.vs[0] = vleft;
             insn.vs[1] = vright;
+            insn.op_size = get_op_size(node->ir_node);
             mf_->emit(insn);
             return vd;
         }
@@ -714,6 +734,7 @@ private:
             insn.op = MOP_NOT;
             insn.vd = vd;
             insn.vs[0] = vleft;
+            insn.op_size = get_op_size(node->ir_node);
             mf_->emit(insn);
             return vd;
         }
@@ -731,6 +752,7 @@ private:
             cmp.vs[1] = vright;
             cmp.is_fp = is_fp;
             cmp.is_double = is_fp && is_double_expr(node->ir_node);
+            cmp.op_size = get_op_size(node->ir_node);
             mf_->emit(cmp);
             // Materialize comparison result into a vreg
             int vd = mf_->new_vreg();
@@ -1092,6 +1114,7 @@ private:
             insn.vs[1] = vb;
             insn.is_fp = is_fp;
             insn.is_double = is_fp && is_double_expr(expr);
+            insn.op_size = get_op_size(expr);
             mf_->emit(insn);
             return vd;
         }
@@ -1107,6 +1130,7 @@ private:
             insn.vs[1] = vb;
             insn.is_fp = is_fp;
             insn.is_double = is_fp && is_double_expr(expr);
+            insn.op_size = get_op_size(expr);
             mf_->emit(insn);
             return vd;
         }
@@ -1122,6 +1146,7 @@ private:
             insn.vs[1] = vb;
             insn.is_fp = is_fp;
             insn.is_double = is_fp && is_double_expr(expr);
+            insn.op_size = get_op_size(expr);
             mf_->emit(insn);
             return vd;
         }
@@ -1137,6 +1162,7 @@ private:
             insn.vs[1] = vb;
             insn.is_fp = is_fp;
             insn.is_double = is_fp && is_double_expr(expr);
+            insn.op_size = get_op_size(expr);
             mf_->emit(insn);
             return vd;
         }
@@ -1150,6 +1176,7 @@ private:
             insn.vs[0] = va;
             insn.is_fp = is_fp;
             insn.is_double = is_fp && is_double_expr(expr);
+            insn.op_size = get_op_size(expr);
             mf_->emit(insn);
             return vd;
         }
@@ -1206,6 +1233,7 @@ private:
             insn.op = (code == BIT_AND_EXPR) ? MOP_AND :
                       (code == BIT_IOR_EXPR) ? MOP_OR : MOP_XOR;
             insn.vd = vd; insn.vs[0] = va; insn.vs[1] = vb;
+            insn.op_size = get_op_size(expr);
             mf_->emit(insn);
             return vd;
         }
@@ -1217,6 +1245,7 @@ private:
             MInsn insn;
             insn.op = (code == LSHIFT_EXPR) ? MOP_SHL : MOP_SHR;
             insn.vd = vd; insn.vs[0] = va; insn.vs[1] = vb;
+            insn.op_size = get_op_size(expr);
             mf_->emit(insn);
             return vd;
         }
@@ -1226,6 +1255,7 @@ private:
             MInsn insn;
             insn.op = MOP_NOT;
             insn.vd = vd; insn.vs[0] = va;
+            insn.op_size = get_op_size(expr);
             mf_->emit(insn);
             return vd;
         }
@@ -1236,6 +1266,7 @@ private:
             MInsn insn;
             insn.op = MOP_DIV; // DIV produces remainder in edx
             insn.vd = vd; insn.vs[0] = va; insn.vs[1] = vb;
+            insn.op_size = get_op_size(expr);
             mf_->emit(insn);
             return vd;
         }

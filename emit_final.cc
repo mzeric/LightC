@@ -93,6 +93,70 @@ static const char* preg_name_64(int r) {
     return "?";
 }
 
+// 8-bit register names (al, bl, cl, dl, sil, dil, r8b, ...)
+static const char* preg_name_8(int r) {
+    if (r < 0) return "?";
+    static const char* names[] = {
+        "%al", "%bl", "%cl", "%dl",
+        "%sil", "%dil", "%r8b", "%r9b", "%r10b", "%r11b",
+        "%r12b", "%r13b", "%r14b", "%r15b"
+    };
+    if (r < 14) return names[r];
+    return "?";
+}
+
+// 16-bit register names (ax, bx, cx, dx, si, di, r8w, ...)
+static const char* preg_name_16(int r) {
+    if (r < 0) return "?";
+    static const char* names[] = {
+        "%ax", "%bx", "%cx", "%dx",
+        "%si", "%di", "%r8w", "%r9w", "%r10w", "%r11w",
+        "%r12w", "%r13w", "%r14w", "%r15w"
+    };
+    if (r < 14) return names[r];
+    return "?";
+}
+
+// Get register name by operand size
+static const char* preg_name_by_size(int r, int size) {
+    switch (size) {
+    case 1: return preg_name_8(r);
+    case 2: return preg_name_16(r);
+    case 4: return preg_name(r);
+    case 8: return preg_name_64(r);
+    default: return preg_name(r);
+    }
+}
+
+// Get mov mnemonic by operand size
+static const char* mov_mnemonic(int size) {
+    switch (size) {
+    case 1: return "movb";
+    case 2: return "movw";
+    case 4: return "movl";
+    case 8: return "movq";
+    default: return "movl";
+    }
+}
+
+// Get sign/zero extension mov mnemonic: src_size → dst_size (both registers)
+static const char* movsx_mnemonic(int src_size, int dst_size) {
+    if (src_size == 1 && dst_size == 8) return "movsbq";
+    if (src_size == 1 && dst_size == 4) return "movsbl";
+    if (src_size == 2 && dst_size == 8) return "movswq";
+    if (src_size == 2 && dst_size == 4) return "movswl";
+    if (src_size == 4 && dst_size == 8) return "movslq";
+    return "movl"; // fallback
+}
+
+static const char* movzx_mnemonic(int src_size, int dst_size) {
+    if (src_size == 1 && dst_size == 8) return "movzbq";
+    if (src_size == 1 && dst_size == 4) return "movzbl";
+    if (src_size == 2 && dst_size == 8) return "movzwq";
+    if (src_size == 2 && dst_size == 4) return "movzwl";
+    return "movl"; // fallback
+}
+
 static const char* xmm_name(int r) {
     // XMM registers are at indices 14-29
     static const char* names[] = {
@@ -254,24 +318,26 @@ void emit_final_assembly(MachineFunction &mf, MFRegisterAllocator *ra, TargetABI
                 break;
             }
 
-            case MOP_MOV_IMM:
-                printf("    movl $%lld, %s\n", (long long)insn.imm,
-                       preg_name(insn.pd >= 0 ? insn.pd : 0));
+            case MOP_MOV_IMM: {
+                int sz = insn.op_size > 0 ? insn.op_size : 4;
+                const char *mn = mov_mnemonic(sz);
+                const char *dst = preg_name_by_size(insn.pd >= 0 ? insn.pd : 0, sz);
+                printf("    %s $%lld, %s\n", mn, (long long)insn.imm, dst);
                 // Spill if needed
                 if (insn.vd >= 0 && ra->is_spilled(insn.vd)) {
-                    printf("    movl %s, %d(%%rbp)\n",
-                           preg_name(insn.pd >= 0 ? insn.pd : 0),
+                    printf("    %s %s, %d(%%rbp)\n", mn, dst,
                            spill_offset(ra->get_spill_slot(insn.vd), var_stack));
                 }
                 break;
+            }
 
             case MOP_MOV_REG: {
-                bool sz64 = insn.ptr_sz;
-                const char* mn = sz64 ? "movq" : "movl";
-                auto pn = [&](int r) -> const char* { return sz64 ? preg_name_64(r) : preg_name(r); };
+                int sz = insn.op_size > 0 ? insn.op_size : (insn.ptr_sz ? 8 : 4);
+                const char* mn = mov_mnemonic(sz);
+                auto pn = [&](int r) -> const char* { return preg_name_by_size(r, sz); };
                 if (insn.abi_reg == ABI_GP_ARG) {
                     // Callee loads param from ABI GP register to vreg
-                    const char* src = sz64 ? preg_name_64_by_id(insn.abi_index)
+                    const char* src = (sz == 8) ? preg_name_64_by_id(insn.abi_index)
                                            : preg_name_32_by_id(insn.abi_index);
                     const char* dst = pn(insn.pd >= 0 ? insn.pd : 0);
                     printf("    %s %s, %s\n", mn, src, dst);
@@ -318,17 +384,17 @@ void emit_final_assembly(MachineFunction &mf, MFRegisterAllocator *ra, TargetABI
             }
 
             case MOP_LOAD: {
-                bool sz64 = insn.ptr_sz;
-                const char* mn = sz64 ? "movq" : "movl";
+                int sz = insn.op_size > 0 ? insn.op_size : (insn.ptr_sz ? 8 : 4);
+                const char* mn = mov_mnemonic(sz);
                 if (insn.pd >= 0) {
-                    const char* dst = sz64 ? preg_name_64(insn.pd) : preg_name(insn.pd);
+                    const char* dst = preg_name_by_size(insn.pd, sz);
                     printf("    %s %d(%%rbp), %s\n", mn, insn.fp_offset, dst);
                     if (insn.vd >= 0 && ra->is_spilled(insn.vd)) {
                         printf("    %s %s, %d(%%rbp)\n", mn, dst,
                                spill_offset(ra->get_spill_slot(insn.vd), var_stack));
                     }
                 } else {
-                    const char* dst = sz64 ? "%rax" : "%eax";
+                    const char* dst = preg_name_by_size(0, sz);
                     printf("    %s %d(%%rbp), %s\n", mn, insn.fp_offset, dst);
                     if (insn.vd >= 0 && ra->is_spilled(insn.vd)) {
                         printf("    %s %s, %d(%%rbp)\n", mn, dst,
@@ -339,15 +405,15 @@ void emit_final_assembly(MachineFunction &mf, MFRegisterAllocator *ra, TargetABI
             }
 
             case MOP_STORE: {
-                bool sz64 = insn.ptr_sz;
-                const char* mn = sz64 ? "movq" : "movl";
-                const char* eax = sz64 ? "%rax" : "%eax";
+                int sz = insn.op_size > 0 ? insn.op_size : (insn.ptr_sz ? 8 : 4);
+                const char* mn = mov_mnemonic(sz);
+                const char* eax = preg_name_by_size(0, sz);
                 if (insn.vs[0] >= 0 && ra->is_spilled(insn.vs[0])) {
                     printf("    %s %d(%%rbp), %s\n", mn,
                            spill_offset(ra->get_spill_slot(insn.vs[0]), var_stack), eax);
                     printf("    %s %s, %d(%%rbp)\n", mn, eax, insn.fp_offset);
                 } else if (insn.ps[0] >= 0) {
-                    const char* src = sz64 ? preg_name_64(insn.ps[0]) : preg_name(insn.ps[0]);
+                    const char* src = preg_name_by_size(insn.ps[0], sz);
                     printf("    %s %s, %d(%%rbp)\n", mn, src, insn.fp_offset);
                 } else {
                     printf("    %s %s, %d(%%rbp)\n", mn, eax, insn.fp_offset);
@@ -356,115 +422,117 @@ void emit_final_assembly(MachineFunction &mf, MFRegisterAllocator *ra, TargetABI
             }
 
             case MOP_ADD: {
-                bool sz64 = insn.ptr_sz;
-                const char* mn = sz64 ? "addq" : "addl";
-                const char* dst = sz64 ? preg_name_64(insn.pd >= 0 ? insn.pd : 0)
-                                       : preg_name(insn.pd >= 0 ? insn.pd : 0);
-                auto pn = [&](int r) -> const char* {
-                    return sz64 ? preg_name_64(r) : preg_name(r);
-                };
-                // Load vs[0] into dst
+                int sz = insn.op_size > 0 ? insn.op_size : (insn.ptr_sz ? 8 : 4);
+                const char* add_mn = sz == 8 ? "addq" : sz == 2 ? "addw" : sz == 1 ? "addb" : "addl";
+                const char* mov_mn = mov_mnemonic(sz);
+                const char* dst = preg_name_by_size(insn.pd >= 0 ? insn.pd : 0, sz);
+                auto pn = [&](int r) -> const char* { return preg_name_by_size(r, sz); };
                 if (insn.vs[0] >= 0 && ra->is_spilled(insn.vs[0])) {
-                    printf("    %s %d(%%rbp), %s\n", sz64 ? "movq" : "movl",
+                    printf("    %s %d(%%rbp), %s\n", mov_mn,
                            spill_offset(ra->get_spill_slot(insn.vs[0]), var_stack), dst);
                 } else if (insn.ps[0] >= 0 && insn.ps[0] != insn.pd) {
-                    printf("    %s %s, %s\n", sz64 ? "movq" : "movl", pn(insn.ps[0]), dst);
+                    printf("    %s %s, %s\n", mov_mn, pn(insn.ps[0]), dst);
                 }
-                // Add vs[1]
                 if (insn.vs[1] >= 0 && ra->is_spilled(insn.vs[1])) {
-                    printf("    %s %d(%%rbp), %s\n", mn,
+                    printf("    %s %d(%%rbp), %s\n", add_mn,
                            spill_offset(ra->get_spill_slot(insn.vs[1]), var_stack), dst);
-                } else if (insn.ps[1] >= 0 && insn.ps[1] != insn.pd) {
-                    printf("    %s %s, %s\n", mn, pn(insn.ps[1]), dst);
-                } else if (insn.ps[1] >= 0 && insn.ps[1] == insn.pd) {
-                    printf("    %s %s, %s\n", mn, pn(insn.ps[1]), dst);
+                } else if (insn.ps[1] >= 0) {
+                    printf("    %s %s, %s\n", add_mn, pn(insn.ps[1]), dst);
                 }
-                // Spill result if needed
                 if (insn.vd >= 0 && ra->is_spilled(insn.vd)) {
-                    printf("    %s %s, %d(%%rbp)\n", sz64 ? "movq" : "movl", dst,
+                    printf("    %s %s, %d(%%rbp)\n", mov_mn, dst,
                            spill_offset(ra->get_spill_slot(insn.vd), var_stack));
                 }
                 break;
             }
 
             case MOP_SUB: {
-                bool sz64 = insn.ptr_sz;
-                const char* mn = sz64 ? "subq" : "subl";
-                const char* dst = sz64 ? preg_name_64(insn.pd >= 0 ? insn.pd : 0)
-                                       : preg_name(insn.pd >= 0 ? insn.pd : 0);
-                auto pn = [&](int r) -> const char* {
-                    return sz64 ? preg_name_64(r) : preg_name(r);
-                };
+                int sz = insn.op_size > 0 ? insn.op_size : (insn.ptr_sz ? 8 : 4);
+                const char* sub_mn = sz == 8 ? "subq" : sz == 2 ? "subw" : sz == 1 ? "subb" : "subl";
+                const char* mov_mn = mov_mnemonic(sz);
+                const char* dst = preg_name_by_size(insn.pd >= 0 ? insn.pd : 0, sz);
+                auto pn = [&](int r) -> const char* { return preg_name_by_size(r, sz); };
                 if (insn.vs[0] >= 0 && ra->is_spilled(insn.vs[0])) {
-                    printf("    %s %d(%%rbp), %s\n", sz64 ? "movq" : "movl",
+                    printf("    %s %d(%%rbp), %s\n", mov_mn,
                            spill_offset(ra->get_spill_slot(insn.vs[0]), var_stack), dst);
                 } else if (insn.ps[0] >= 0 && insn.ps[0] != insn.pd) {
-                    printf("    %s %s, %s\n", sz64 ? "movq" : "movl", pn(insn.ps[0]), dst);
+                    printf("    %s %s, %s\n", mov_mn, pn(insn.ps[0]), dst);
                 }
                 if (insn.vs[1] >= 0 && ra->is_spilled(insn.vs[1])) {
-                    printf("    %s %d(%%rbp), %s\n", mn,
+                    printf("    %s %d(%%rbp), %s\n", sub_mn,
                            spill_offset(ra->get_spill_slot(insn.vs[1]), var_stack), dst);
                 } else if (insn.ps[1] >= 0) {
-                    printf("    %s %s, %s\n", mn, pn(insn.ps[1]), dst);
+                    printf("    %s %s, %s\n", sub_mn, pn(insn.ps[1]), dst);
                 }
                 if (insn.vd >= 0 && ra->is_spilled(insn.vd)) {
-                    printf("    %s %s, %d(%%rbp)\n", sz64 ? "movq" : "movl", dst,
+                    printf("    %s %s, %d(%%rbp)\n", mov_mn, dst,
                            spill_offset(ra->get_spill_slot(insn.vd), var_stack));
                 }
                 break;
             }
 
             case MOP_MUL: {
-                bool sz64 = insn.ptr_sz;
-                const char* mn = sz64 ? "imulq" : "imull";
-                const char* dst = sz64 ? preg_name_64(insn.pd >= 0 ? insn.pd : 0)
-                                       : preg_name(insn.pd >= 0 ? insn.pd : 0);
-                auto pn = [&](int r) -> const char* {
-                    return sz64 ? preg_name_64(r) : preg_name(r);
-                };
+                int sz = insn.op_size > 0 ? insn.op_size : (insn.ptr_sz ? 8 : 4);
+                const char* mul_mn = sz == 8 ? "imulq" : "imull";
+                const char* mov_mn = mov_mnemonic(sz);
+                const char* dst = preg_name_by_size(insn.pd >= 0 ? insn.pd : 0, sz);
+                auto pn = [&](int r) -> const char* { return preg_name_by_size(r, sz); };
                 if (insn.vs[0] >= 0 && ra->is_spilled(insn.vs[0])) {
-                    printf("    %s %d(%%rbp), %s\n", sz64 ? "movq" : "movl",
+                    printf("    %s %d(%%rbp), %s\n", mov_mn,
                            spill_offset(ra->get_spill_slot(insn.vs[0]), var_stack), dst);
                 } else if (insn.ps[0] >= 0 && insn.ps[0] != insn.pd) {
-                    printf("    %s %s, %s\n", sz64 ? "movq" : "movl", pn(insn.ps[0]), dst);
+                    printf("    %s %s, %s\n", mov_mn, pn(insn.ps[0]), dst);
                 }
                 if (insn.vs[1] >= 0 && ra->is_spilled(insn.vs[1])) {
-                    printf("    %s %d(%%rbp), %s\n", mn,
+                    printf("    %s %d(%%rbp), %s\n", mul_mn,
                            spill_offset(ra->get_spill_slot(insn.vs[1]), var_stack), dst);
                 } else if (insn.ps[1] >= 0) {
-                    printf("    %s %s, %s\n", mn, pn(insn.ps[1]), dst);
+                    printf("    %s %s, %s\n", mul_mn, pn(insn.ps[1]), dst);
                 }
                 if (insn.vd >= 0 && ra->is_spilled(insn.vd)) {
-                    printf("    %s %s, %d(%%rbp)\n", sz64 ? "movq" : "movl", dst,
+                    printf("    %s %s, %d(%%rbp)\n", mov_mn, dst,
                            spill_offset(ra->get_spill_slot(insn.vd), var_stack));
                 }
                 break;
             }
 
             case MOP_DIV: {
-                // idivl always uses %eax/%edx/%ecx
-                // Load dividend (vs[0]) into %eax
+                // idivl/idivq uses %eax/%edx (32-bit) or %rax/%rdx (64-bit)
+                bool sz64 = insn.ptr_sz || (insn.op_size == 8);
+                int sz = insn.op_size > 0 ? insn.op_size : (insn.ptr_sz ? 8 : 4);
+                const char* mov_mn = mov_mnemonic(sz);
+                const char* eax = preg_name_by_size(0, sz); // %al/%ax/%eax/%rax
+                const char* edx = preg_name_by_size(2, sz); // %dl/%dx/%edx/%rdx
+                const char* ecx = preg_name_by_size(1, sz); // %cl/%cx/%ecx/%rcx
+                const char* cdq_mn = sz64 ? "cqo" : "cdq";
+                const char* idiv_mn = sz64 ? "idivq" : "idivl";
+                // Load dividend into %eax/%rax
+                // Load dividend into %eax/%rax
                 if (insn.vs[0] >= 0 && ra->is_spilled(insn.vs[0])) {
-                    printf("    movl %d(%%rbp), %%eax\n",
-                           spill_offset(ra->get_spill_slot(insn.vs[0]), var_stack));
+                    printf("    %s %d(%%rbp), %s\n", mov_mn,
+                           spill_offset(ra->get_spill_slot(insn.vs[0]), var_stack), eax);
                 } else if (insn.ps[0] >= 0 && insn.ps[0] != 0) {
-                    printf("    movl %s, %%eax\n", preg_name(insn.ps[0]));
+                    printf("    %s %s, %s\n", mov_mn,
+                           preg_name_by_size(insn.ps[0], sz), eax);
                 }
-                printf("    cdq\n");
-                // Load divisor (vs[1]) into %ecx
+                // Sign-extend %eax → %edx:%eax (or %rax → %rdx:%rax)
+                printf("    %s\n", cdq_mn);
+                // Load divisor into %ecx/%rcx
                 if (insn.vs[1] >= 0 && ra->is_spilled(insn.vs[1])) {
-                    printf("    movl %d(%%rbp), %%ecx\n",
-                           spill_offset(ra->get_spill_slot(insn.vs[1]), var_stack));
-                } else if (insn.ps[1] >= 0 && insn.ps[1] != 2) { // 2=%ecx
-                    printf("    movl %s, %%ecx\n", preg_name(insn.ps[1]));
+                    printf("    %s %d(%%rbp), %s\n", mov_mn,
+                           spill_offset(ra->get_spill_slot(insn.vs[1]), var_stack), ecx);
+                } else if (insn.ps[1] >= 0 && insn.ps[1] != 1) { // 1=%ecx
+                    printf("    %s %s, %s\n", mov_mn,
+                           preg_name_by_size(insn.ps[1], sz), ecx);
                 }
-                printf("    idivl %%ecx\n");
-                // Result in %eax, move to assigned reg
+                printf("    %s %s\n", idiv_mn, ecx);
+                // Result in %eax/%rax, move to assigned reg
                 if (insn.pd >= 0 && insn.pd != 0) {
-                    printf("    movl %%eax, %s\n", preg_name(insn.pd));
+                    printf("    %s %s, %s\n", mov_mn, eax,
+                           preg_name_by_size(insn.pd, sz));
                 }
                 if (insn.vd >= 0 && ra->is_spilled(insn.vd)) {
-                    printf("    movl %%eax, %d(%%rbp)\n",
+                    printf("    %s %s, %d(%%rbp)\n", mov_mn, eax,
                            spill_offset(ra->get_spill_slot(insn.vd), var_stack));
                 }
                 break;
@@ -473,17 +541,22 @@ void emit_final_assembly(MachineFunction &mf, MFRegisterAllocator *ra, TargetABI
             case MOP_AND:
             case MOP_OR:
             case MOP_XOR: {
-                const char *op_mn = (insn.op == MOP_AND) ? "andl" :
-                                    (insn.op == MOP_OR) ? "orl" : "xorl";
-                const char *dst = preg_name(insn.pd >= 0 ? insn.pd : 0);
-                const char *src0 = preg_name(insn.ps[0] >= 0 ? insn.ps[0] : 0);
-                const char *src1 = preg_name(insn.ps[1] >= 0 ? insn.ps[1] : 0);
+                int sz = insn.op_size > 0 ? insn.op_size : 4;
+                const char *op_base = (insn.op == MOP_AND) ? "and" :
+                                      (insn.op == MOP_OR) ? "or" : "xor";
+                char op_buf[16]; snprintf(op_buf, sizeof(op_buf), "%s%s",
+                    op_base, sz == 8 ? "q" : sz == 2 ? "w" : sz == 1 ? "b" : "l");
+                const char *op_mn = op_buf;
+                const char *mov_mn = mov_mnemonic(sz);
+                const char *dst = preg_name_by_size(insn.pd >= 0 ? insn.pd : 0, sz);
+                const char *src0 = preg_name_by_size(insn.ps[0] >= 0 ? insn.ps[0] : 0, sz);
+                const char *src1 = preg_name_by_size(insn.ps[1] >= 0 ? insn.ps[1] : 0, sz);
                 if (insn.vs[0] >= 0 && ra->is_spilled(insn.vs[0])) {
-                    printf("    movl %d(%%rbp), %s\n",
+                    printf("    %s %d(%%rbp), %s\n", mov_mn,
                            spill_offset(ra->get_spill_slot(insn.vs[0]), var_stack), dst);
                 } else if (insn.ps[0] >= 0) {
                     if (strcmp(src0, dst) != 0)
-                        printf("    movl %s, %s\n", src0, dst);
+                        printf("    %s %s, %s\n", mov_mn, src0, dst);
                 }
                 if (insn.vs[1] >= 0 && ra->is_spilled(insn.vs[1])) {
                     printf("    %s %d(%%rbp), %s\n", op_mn,
@@ -492,7 +565,7 @@ void emit_final_assembly(MachineFunction &mf, MFRegisterAllocator *ra, TargetABI
                     printf("    %s %s, %s\n", op_mn, src1, dst);
                 }
                 if (insn.vd >= 0 && ra->is_spilled(insn.vd)) {
-                    printf("    movl %s, %d(%%rbp)\n", dst,
+                    printf("    %s %s, %d(%%rbp)\n", mov_mn, dst,
                            spill_offset(ra->get_spill_slot(insn.vd), var_stack));
                 }
                 break;
@@ -500,16 +573,21 @@ void emit_final_assembly(MachineFunction &mf, MFRegisterAllocator *ra, TargetABI
 
             case MOP_SHL:
             case MOP_SHR: {
-                const char *op_mn = (insn.op == MOP_SHL) ? "shll" : "shrl";
+                int sz = insn.op_size > 0 ? insn.op_size : 4;
+                const char *op_mn = (insn.op == MOP_SHL) ?
+                    (sz == 8 ? "shlq" : "shll") :
+                    (sz == 8 ? "shrq" : "shrl");
+                const char *mov_mn = mov_mnemonic(sz);
                 int dst_preg = insn.pd >= 0 ? insn.pd : 0;
                 // When dst is %ecx, use %eax as temp to avoid clobbering shift amount
                 if (dst_preg == 2) {
                     // Load value into %eax
                     if (insn.vs[0] >= 0 && ra->is_spilled(insn.vs[0])) {
-                        printf("    movl %d(%%rbp), %%eax\n",
+                        printf("    %s %d(%%rbp), %%eax\n", mov_mn,
                                spill_offset(ra->get_spill_slot(insn.vs[0]), var_stack));
                     } else if (insn.ps[0] >= 0 && insn.ps[0] != 0) {
-                        printf("    movl %s, %%eax\n", preg_name(insn.ps[0]));
+                        printf("    %s %s, %%eax\n", mov_mn,
+                               preg_name_by_size(insn.ps[0], sz));
                     }
                     // Load shift amount into %ecx
                     if (insn.vs[1] >= 0 && ra->is_spilled(insn.vs[1])) {
@@ -521,7 +599,7 @@ void emit_final_assembly(MachineFunction &mf, MFRegisterAllocator *ra, TargetABI
                     // Shift %eax by %cl
                     printf("    %s %%cl, %%eax\n", op_mn);
                     // Move result to %ecx (destination)
-                    printf("    movl %%eax, %%ecx\n");
+                    printf("    %s %%eax, %%ecx\n", mov_mn);
                 } else {
                     // Load shift amount into %ecx FIRST
                     if (insn.vs[1] >= 0 && ra->is_spilled(insn.vs[1])) {
@@ -531,44 +609,51 @@ void emit_final_assembly(MachineFunction &mf, MFRegisterAllocator *ra, TargetABI
                         printf("    movl %s, %%ecx\n", preg_name(insn.ps[1]));
                     }
                     // Then load value into destination
-                    const char *dst = preg_name(dst_preg);
+                    const char *dst = preg_name_by_size(dst_preg, sz);
                     if (insn.vs[0] >= 0 && ra->is_spilled(insn.vs[0])) {
-                        printf("    movl %d(%%rbp), %s\n",
+                        printf("    %s %d(%%rbp), %s\n", mov_mn,
                                spill_offset(ra->get_spill_slot(insn.vs[0]), var_stack), dst);
                     } else if (insn.ps[0] >= 0 && insn.ps[0] != insn.pd) {
-                        printf("    movl %s, %s\n", preg_name(insn.ps[0]), dst);
+                        printf("    %s %s, %s\n", mov_mn,
+                               preg_name_by_size(insn.ps[0], sz), dst);
                     }
                     printf("    %s %%cl, %s\n", op_mn, dst);
                 }
                 if (insn.vd >= 0 && ra->is_spilled(insn.vd)) {
-                    printf("    movl %s, %d(%%rbp)\n", preg_name(dst_preg),
+                    printf("    %s %s, %d(%%rbp)\n", mov_mn,
+                           preg_name_by_size(dst_preg, sz),
                            spill_offset(ra->get_spill_slot(insn.vd), var_stack));
                 }
                 break;
             }
 
             case MOP_NOT: {
-                const char *dst = preg_name(insn.pd >= 0 ? insn.pd : 0);
+                int sz = insn.op_size > 0 ? insn.op_size : 4;
+                const char *mov_mn = mov_mnemonic(sz);
+                char not_buf[16]; snprintf(not_buf, sizeof(not_buf), "not%s",
+                    sz == 8 ? "q" : sz == 2 ? "w" : sz == 1 ? "b" : "l");
+                const char *dst = preg_name_by_size(insn.pd >= 0 ? insn.pd : 0, sz);
                 if (insn.vs[0] >= 0 && ra->is_spilled(insn.vs[0])) {
-                    printf("    movl %d(%%rbp), %s\n",
+                    printf("    %s %d(%%rbp), %s\n", mov_mn,
                            spill_offset(ra->get_spill_slot(insn.vs[0]), var_stack), dst);
                 } else if (insn.ps[0] >= 0 && insn.ps[0] != insn.pd) {
-                    printf("    movl %s, %s\n", preg_name(insn.ps[0]), dst);
+                    printf("    %s %s, %s\n", mov_mn,
+                           preg_name_by_size(insn.ps[0], sz), dst);
                 }
-                printf("    notl %s\n", dst);
+                printf("    %s %s\n", not_buf, dst);
                 if (insn.vd >= 0 && ra->is_spilled(insn.vd)) {
-                    printf("    movl %s, %d(%%rbp)\n", dst,
+                    printf("    %s %s, %d(%%rbp)\n", mov_mn, dst,
                            spill_offset(ra->get_spill_slot(insn.vd), var_stack));
                 }
                 break;
             }
 
             case MOP_CMP: {
-                bool sz64 = insn.ptr_sz;
-                const char* mn = sz64 ? "movq" : "movl";
-                auto pn = [&](int r) -> const char* {
-                    return sz64 ? preg_name_64(r) : preg_name(r);
-                };
+                int sz = insn.op_size > 0 ? insn.op_size : (insn.ptr_sz ? 8 : 4);
+                const char* mn = mov_mnemonic(sz);
+                char cmp_buf[16]; snprintf(cmp_buf, sizeof(cmp_buf), "cmp%s",
+                    sz == 8 ? "q" : sz == 2 ? "w" : sz == 1 ? "b" : "l");
+                auto pn = [&](int r) -> const char* { return preg_name_by_size(r, sz); };
                 if (insn.vs[0] >= 0 && ra->is_spilled(insn.vs[0])) {
                     printf("    %s %d(%%rbp), %s\n", mn,
                            spill_offset(ra->get_spill_slot(insn.vs[0]), var_stack), pn(2));
@@ -581,7 +666,7 @@ void emit_final_assembly(MachineFunction &mf, MFRegisterAllocator *ra, TargetABI
                 } else if (insn.ps[1] >= 0) {
                     printf("    %s %s, %s\n", mn, pn(insn.ps[1]), pn(0));
                 }
-                printf("    %s %s, %s\n", sz64 ? "cmpq" : "cmpl", pn(0), pn(2));
+                printf("    %s %s, %s\n", cmp_buf, pn(0), pn(2));
                 break;
             }
 
@@ -1191,19 +1276,23 @@ void emit_final_assembly(MachineFunction &mf, MFRegisterAllocator *ra, TargetABI
                 break;
             }
 
-            case MOP_MOV_IMM:
-                printf("    movl $%lld, %%eax\n", (long long)insn.imm);
+            case MOP_MOV_IMM: {
+                int sz = insn.op_size > 0 ? insn.op_size : 4;
+                const char *mn = mov_mnemonic(sz);
+                const char *r0 = preg_name_by_size(0, sz);
+                printf("    %s $%lld, %s\n", mn, (long long)insn.imm, r0);
                 if (insn.vd >= 0)
-                    printf("    movl %%eax, %d(%%rbp)\n", vreg_slot[insn.vd]);
+                    printf("    %s %s, %d(%%rbp)\n", mn, r0, vreg_slot[insn.vd]);
                 break;
+            }
 
             case MOP_MOV_REG: {
-                bool sz64 = insn.ptr_sz;
-                const char* mn = sz64 ? "movq" : "movl";
-                const char* r0 = sz64 ? "%rax" : "%eax";
+                int sz = insn.op_size > 0 ? insn.op_size : (insn.ptr_sz ? 8 : 4);
+                const char* mn = mov_mnemonic(sz);
+                const char* r0 = preg_name_by_size(0, sz);
                 if (insn.abi_reg == ABI_GP_ARG) {
                     // Callee loads param from ABI GP register
-                    const char* src = sz64 ? preg_name_64_by_id(insn.abi_index)
+                    const char* src = (sz == 8) ? preg_name_64_by_id(insn.abi_index)
                                            : preg_name_32_by_id(insn.abi_index);
                     printf("    %s %s, %d(%%rbp)\n", mn, src, vreg_slot[insn.vd]);
                 } else if (insn.abi_reg == ABI_RETURN_GP) {
@@ -1228,9 +1317,9 @@ void emit_final_assembly(MachineFunction &mf, MFRegisterAllocator *ra, TargetABI
             }
 
             case MOP_LOAD: {
-                bool sz64 = insn.ptr_sz;
-                const char* mn = sz64 ? "movq" : "movl";
-                const char* r0 = sz64 ? "%rax" : "%eax";
+                int sz = insn.op_size > 0 ? insn.op_size : (insn.ptr_sz ? 8 : 4);
+                const char* mn = mov_mnemonic(sz);
+                const char* r0 = preg_name_by_size(0, sz);
                 printf("    %s %d(%%rbp), %s\n", mn, insn.fp_offset, r0);
                 if (insn.vd >= 0)
                     printf("    %s %s, %d(%%rbp)\n", mn, r0, vreg_slot[insn.vd]);
@@ -1238,9 +1327,9 @@ void emit_final_assembly(MachineFunction &mf, MFRegisterAllocator *ra, TargetABI
             }
 
             case MOP_STORE: {
-                bool sz64 = insn.ptr_sz;
-                const char* mn = sz64 ? "movq" : "movl";
-                const char* r0 = sz64 ? "%rax" : "%eax";
+                int sz = insn.op_size > 0 ? insn.op_size : (insn.ptr_sz ? 8 : 4);
+                const char* mn = mov_mnemonic(sz);
+                const char* r0 = preg_name_by_size(0, sz);
                 if (insn.vs[0] >= 0)
                     printf("    %s %d(%%rbp), %s\n", mn, vreg_slot[insn.vs[0]], r0);
                 printf("    %s %s, %d(%%rbp)\n", mn, r0, insn.fp_offset);
@@ -1248,85 +1337,119 @@ void emit_final_assembly(MachineFunction &mf, MFRegisterAllocator *ra, TargetABI
             }
 
             case MOP_ADD: {
-                bool sz64 = insn.ptr_sz;
-                const char* mn = sz64 ? "addq" : "addl";
-                const char* r0 = sz64 ? "%rax" : "%eax";
-                const char* ld = sz64 ? "movq" : "movl";
+                int sz = insn.op_size > 0 ? insn.op_size : (insn.ptr_sz ? 8 : 4);
+                const char* add_mn = sz == 8 ? "addq" : sz == 2 ? "addw" : sz == 1 ? "addb" : "addl";
+                const char* r0 = preg_name_by_size(0, sz);
+                const char* ld = mov_mnemonic(sz);
                 printf("    %s %d(%%rbp), %s\n", ld, vreg_slot[insn.vs[0]], r0);
-                printf("    %s %d(%%rbp), %s\n", mn, vreg_slot[insn.vs[1]], r0);
+                printf("    %s %d(%%rbp), %s\n", add_mn, vreg_slot[insn.vs[1]], r0);
                 printf("    %s %s, %d(%%rbp)\n", ld, r0, vreg_slot[insn.vd]);
                 break;
             }
 
             case MOP_SUB: {
-                bool sz64 = insn.ptr_sz;
-                const char* mn = sz64 ? "subq" : "subl";
-                const char* r0 = sz64 ? "%rax" : "%eax";
-                const char* ld = sz64 ? "movq" : "movl";
+                int sz = insn.op_size > 0 ? insn.op_size : (insn.ptr_sz ? 8 : 4);
+                const char* sub_mn = sz == 8 ? "subq" : sz == 2 ? "subw" : sz == 1 ? "subb" : "subl";
+                const char* r0 = preg_name_by_size(0, sz);
+                const char* ld = mov_mnemonic(sz);
                 printf("    %s %d(%%rbp), %s\n", ld, vreg_slot[insn.vs[0]], r0);
-                printf("    %s %d(%%rbp), %s\n", mn, vreg_slot[insn.vs[1]], r0);
+                printf("    %s %d(%%rbp), %s\n", sub_mn, vreg_slot[insn.vs[1]], r0);
                 printf("    %s %s, %d(%%rbp)\n", ld, r0, vreg_slot[insn.vd]);
                 break;
             }
 
             case MOP_MUL: {
-                bool sz64 = insn.ptr_sz;
-                const char* mn = sz64 ? "imulq" : "imull";
-                const char* r0 = sz64 ? "%rax" : "%eax";
-                const char* ld = sz64 ? "movq" : "movl";
+                int sz = insn.op_size > 0 ? insn.op_size : (insn.ptr_sz ? 8 : 4);
+                const char* mul_mn = sz == 8 ? "imulq" : "imull";
+                const char* r0 = preg_name_by_size(0, sz);
+                const char* ld = mov_mnemonic(sz);
                 printf("    %s %d(%%rbp), %s\n", ld, vreg_slot[insn.vs[0]], r0);
-                printf("    %s %d(%%rbp), %s\n", mn, vreg_slot[insn.vs[1]], r0);
+                printf("    %s %d(%%rbp), %s\n", mul_mn, vreg_slot[insn.vs[1]], r0);
                 printf("    %s %s, %d(%%rbp)\n", ld, r0, vreg_slot[insn.vd]);
                 break;
             }
 
-            case MOP_DIV:
-                printf("    movl %d(%%rbp), %%eax\n", vreg_slot[insn.vs[0]]);
-                printf("    cdq\n");
-                printf("    movl %d(%%rbp), %%ecx\n", vreg_slot[insn.vs[1]]);
-                printf("    idivl %%ecx\n");
-                printf("    movl %%eax, %d(%%rbp)\n", vreg_slot[insn.vd]);
+            case MOP_DIV: {
+                int sz = insn.op_size > 0 ? insn.op_size : (insn.ptr_sz ? 8 : 4);
+                const char* mn = mov_mnemonic(sz);
+                const char* eax = preg_name_by_size(0, sz);
+                const char* ecx = preg_name_by_size(1, sz);
+                const char* cdq_mn = (sz == 8) ? "cqo" : "cdq";
+                const char* idiv_mn = (sz == 8) ? "idivq" : "idivl";
+                printf("    %s %d(%%rbp), %s\n", mn, vreg_slot[insn.vs[0]], eax);
+                printf("    %s\n", cdq_mn);
+                printf("    %s %d(%%rbp), %s\n", mn, vreg_slot[insn.vs[1]], ecx);
+                printf("    %s %s\n", idiv_mn, ecx);
+                printf("    %s %s, %d(%%rbp)\n", mn, eax, vreg_slot[insn.vd]);
                 break;
+            }
 
             case MOP_AND:
             case MOP_OR:
             case MOP_XOR: {
-                const char *op_mn = (insn.op == MOP_AND) ? "andl" :
-                                    (insn.op == MOP_OR) ? "orl" : "xorl";
-                printf("    movl %d(%%rbp), %%eax\n", vreg_slot[insn.vs[0]]);
-                printf("    %s %d(%%rbp), %%eax\n", op_mn, vreg_slot[insn.vs[1]]);
-                printf("    movl %%eax, %d(%%rbp)\n", vreg_slot[insn.vd]);
+                int sz = insn.op_size > 0 ? insn.op_size : 4;
+                const char *op_base = (insn.op == MOP_AND) ? "and" :
+                                      (insn.op == MOP_OR) ? "or" : "xor";
+                char op_buf[16]; snprintf(op_buf, sizeof(op_buf), "%s%s",
+                    op_base, sz == 8 ? "q" : sz == 2 ? "w" : sz == 1 ? "b" : "l");
+                const char *mov_mn = mov_mnemonic(sz);
+                const char *r0 = preg_name_by_size(0, sz);
+                printf("    %s %d(%%rbp), %s\n", mov_mn, vreg_slot[insn.vs[0]], r0);
+                printf("    %s %d(%%rbp), %s\n", op_buf, vreg_slot[insn.vs[1]], r0);
+                printf("    %s %s, %d(%%rbp)\n", mov_mn, r0, vreg_slot[insn.vd]);
                 break;
             }
 
             case MOP_SHL:
             case MOP_SHR: {
-                const char *op_mn = (insn.op == MOP_SHL) ? "shll" : "shrl";
+                int sz = insn.op_size > 0 ? insn.op_size : 4;
+                const char *op_mn = (insn.op == MOP_SHL) ?
+                    (sz == 8 ? "shlq" : "shll") :
+                    (sz == 8 ? "shrq" : "shrl");
+                const char *mov_mn = mov_mnemonic(sz);
+                const char *r0 = preg_name_by_size(0, sz);
                 // Load shift amount into %ecx FIRST, then value into %eax
                 printf("    movl %d(%%rbp), %%ecx\n", vreg_slot[insn.vs[1]]);
-                printf("    movl %d(%%rbp), %%eax\n", vreg_slot[insn.vs[0]]);
-                printf("    %s %%cl, %%eax\n", op_mn);
-                printf("    movl %%eax, %d(%%rbp)\n", vreg_slot[insn.vd]);
+                printf("    %s %d(%%rbp), %s\n", mov_mn, vreg_slot[insn.vs[0]], r0);
+                printf("    %s %%cl, %s\n", op_mn, r0);
+                printf("    %s %s, %d(%%rbp)\n", mov_mn, r0, vreg_slot[insn.vd]);
                 break;
             }
 
-            case MOP_NOT:
-                printf("    movl %d(%%rbp), %%eax\n", vreg_slot[insn.vs[0]]);
-                printf("    notl %%eax\n");
-                printf("    movl %%eax, %d(%%rbp)\n", vreg_slot[insn.vd]);
+            case MOP_NOT: {
+                int sz = insn.op_size > 0 ? insn.op_size : 4;
+                const char *mov_mn = mov_mnemonic(sz);
+                char not_buf[16]; snprintf(not_buf, sizeof(not_buf), "not%s",
+                    sz == 8 ? "q" : sz == 2 ? "w" : sz == 1 ? "b" : "l");
+                const char *r0 = preg_name_by_size(0, sz);
+                printf("    %s %d(%%rbp), %s\n", mov_mn, vreg_slot[insn.vs[0]], r0);
+                printf("    %s %s\n", not_buf, r0);
+                printf("    %s %s, %d(%%rbp)\n", mov_mn, r0, vreg_slot[insn.vd]);
                 break;
+            }
 
-            case MOP_NEG:
-                printf("    movl %d(%%rbp), %%eax\n", vreg_slot[insn.vs[0]]);
-                printf("    negl %%eax\n");
-                printf("    movl %%eax, %d(%%rbp)\n", vreg_slot[insn.vd]);
+            case MOP_NEG: {
+                int sz = insn.op_size > 0 ? insn.op_size : 4;
+                const char *mov_mn = mov_mnemonic(sz);
+                char neg_buf[16]; snprintf(neg_buf, sizeof(neg_buf), "neg%s",
+                    sz == 8 ? "q" : sz == 2 ? "w" : sz == 1 ? "b" : "l");
+                const char *r0 = preg_name_by_size(0, sz);
+                printf("    %s %d(%%rbp), %s\n", mov_mn, vreg_slot[insn.vs[0]], r0);
+                printf("    %s %s\n", neg_buf, r0);
+                printf("    %s %s, %d(%%rbp)\n", mov_mn, r0, vreg_slot[insn.vd]);
                 break;
+            }
 
-            case MOP_CMP:
-                printf("    movl %d(%%rbp), %%ecx\n", vreg_slot[insn.vs[0]]);
-                printf("    movl %d(%%rbp), %%eax\n", vreg_slot[insn.vs[1]]);
-                printf("    cmpl %%eax, %%ecx\n");
+            case MOP_CMP: {
+                int sz = insn.op_size > 0 ? insn.op_size : 4;
+                const char *mov_mn = mov_mnemonic(sz);
+                char cmp_buf[16]; snprintf(cmp_buf, sizeof(cmp_buf), "cmp%s",
+                    sz == 8 ? "q" : sz == 2 ? "w" : sz == 1 ? "b" : "l");
+                printf("    %s %d(%%rbp), %%ecx\n", mov_mn, vreg_slot[insn.vs[0]]);
+                printf("    %s %d(%%rbp), %%eax\n", mov_mn, vreg_slot[insn.vs[1]]);
+                printf("    %s %%eax, %%ecx\n", cmp_buf);
                 break;
+            }
 
             case MOP_SETCC:
                 printf("    %s %%al\n", setcc_name(insn.cc));

@@ -105,12 +105,13 @@ struct MInsn {
     bool         ptr_sz;       // true if this insn moves/loads/stores a 64-bit pointer
     bool         is_fp;        // true if this insn operates on float/double (SSE register)
     bool         is_double;    // true = 64-bit double, false = 32-bit float
+    int          op_size;      // operand size in bytes: 1(byte), 2(word), 4(dword), 8(qword). 0 = default
 
     MInsn()
         : op(MOP_NOP), vd(-1), imm(0), fp_offset(0), scale(1), cc(CC_EQ),
           label(nullptr), abi_reg(ABI_NONE), abi_index(0),
           pd(-1), is_spilled(false), ptr_sz(false),
-          is_fp(false), is_double(false) {
+          is_fp(false), is_double(false), op_size(0) {
         vs[0] = vs[1] = -1;
         ps[0] = ps[1] = -1;
     }
