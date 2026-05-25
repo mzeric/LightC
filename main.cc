@@ -83,6 +83,7 @@ int main(int argc, char** argv){
 	{
 		bool has_data = false;
 		bool has_bss = false;
+		int str_label = 0;
 		// First pass: collect globals and emit .data for initialized ones
 		for (anode stmt = top_ast_node; stmt; stmt = ANODE_CHAIN(stmt)) {
 			if (ANODE_CODE(stmt) != DECL_STMT) continue;
@@ -94,31 +95,60 @@ int main(int argc, char** argv){
 				g_global_vars.insert(var);
 				anode init = decl_initial(var);
 				if (init) {
-					if (!has_data) { printf("    .data\n"); has_data = true; }
 					const char *name = IDENTIFIER_POINTER(decl_name(var));
-					printf("    .globl %s\n", name);
-					printf("    .align 4\n");
-					printf("%s:\n", name);
-					if (ANODE_CODE(init) == INTEGER_CST) {
-						int val = ((anode_int_cst*)init)->cst();
-						int sz = var->type ? var->type->size() : 4;
-						if (sz == 1) printf("    .byte %d\n", val);
-						else if (sz == 2) printf("    .word %d\n", val);
-						else if (sz == 8) printf("    .quad %d\n", val);
-						else printf("    .long %d\n", val);
-					} else if (ANODE_CODE(init) == STRING_CST) {
+					bool is_ptr = var->type && var->type->is_pointer();
+					if (ANODE_CODE(init) == STRING_CST && is_ptr) {
+						// Pointer to string: emit string in .rodata, pointer in .data
+						printf("    .section .rodata\n");
+						printf("    .align 4\n");
+						printf(".LC%d:\n", str_label);
 						const char *s = ((anode_string_cst*)init)->pointer;
+						// Strip surrounding quotes from yytext
+						if (s[0] == '"') s++;
+						const char *end = s + strlen(s) - 1;
+						if (end > s && *end == '"') { /* strip trailing quote */ }
 						printf("    .string \"");
-						for (const char *p = s; *p; p++) {
+						for (const char *p = s; p < end; p++) {
 							if (*p == '\\') printf("\\\\");
 							else if (*p == '"') printf("\\\"");
 							else if (*p == '\n') printf("\\n");
 							else putchar(*p);
 						}
 						printf("\"\n");
+						if (!has_data) { printf("    .data\n"); has_data = true; }
+						printf("    .globl %s\n", name);
+						printf("    .align 8\n");
+						printf("%s:\n", name);
+						printf("    .quad .LC%d\n", str_label);
+						str_label++;
 					} else {
-						// Fallback: emit as .long 0
-						printf("    .long 0\n");
+						if (!has_data) { printf("    .data\n"); has_data = true; }
+						printf("    .globl %s\n", name);
+						printf("    .align 4\n");
+						printf("%s:\n", name);
+						if (ANODE_CODE(init) == INTEGER_CST) {
+							int val = ((anode_int_cst*)init)->cst();
+							int sz = var->type ? var->type->size() : 4;
+							if (sz == 1) printf("    .byte %d\n", val);
+							else if (sz == 2) printf("    .word %d\n", val);
+							else if (sz == 8) printf("    .quad %d\n", val);
+							else printf("    .long %d\n", val);
+						} else if (ANODE_CODE(init) == STRING_CST) {
+							const char *s = ((anode_string_cst*)init)->pointer;
+							if (s[0] == '"') s++;
+							const char *end = s + strlen(s) - 1;
+							if (end > s && *end == '"') { /* strip trailing quote */ }
+							printf("    .string \"");
+							for (const char *p = s; p < end; p++) {
+								if (*p == '\\') printf("\\\\");
+								else if (*p == '"') printf("\\\"");
+								else if (*p == '\n') printf("\\n");
+								else putchar(*p);
+							}
+							printf("\"\n");
+						} else {
+							printf("    .long 0\n");
+						}
 					}
 				}
 			}

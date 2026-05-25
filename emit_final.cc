@@ -736,11 +736,13 @@ void emit_final_assembly(MachineFunction &mf, MFRegisterAllocator *ra, TargetABI
 
             case MOP_LOAD_GLOBAL: {
                 // vd = [global_label] — RIP-relative load
-                const char *dst = preg_name(insn.pd >= 0 ? insn.pd : 0);
+                bool sz64 = insn.ptr_sz;
+                const char *dst = sz64 ? preg_name_64(insn.pd >= 0 ? insn.pd : 0)
+                                       : preg_name(insn.pd >= 0 ? insn.pd : 0);
                 const char *name = insn.label ? insn.label : "unknown";
-                printf("    movl %s(%%rip), %s\n", name, dst);
+                printf("    %s %s(%%rip), %s\n", sz64 ? "movq" : "movl", name, dst);
                 if (insn.vd >= 0 && ra->is_spilled(insn.vd)) {
-                    printf("    movl %s, %d(%%rbp)\n", dst,
+                    printf("    %s %s, %d(%%rbp)\n", sz64 ? "movq" : "movl", dst,
                            spill_offset(ra->get_spill_slot(insn.vd), var_stack));
                 }
                 break;
@@ -748,9 +750,11 @@ void emit_final_assembly(MachineFunction &mf, MFRegisterAllocator *ra, TargetABI
 
             case MOP_STORE_GLOBAL: {
                 // [global_label] = vs[0] — RIP-relative store
-                const char *src = preg_name(insn.ps[0] >= 0 ? insn.ps[0] : 0);
+                bool sz64 = insn.ptr_sz;
+                const char *src = sz64 ? preg_name_64(insn.ps[0] >= 0 ? insn.ps[0] : 0)
+                                       : preg_name(insn.ps[0] >= 0 ? insn.ps[0] : 0);
                 const char *name = insn.label ? insn.label : "unknown";
-                printf("    movl %s, %s(%%rip)\n", src, name);
+                printf("    %s %s, %s(%%rip)\n", sz64 ? "movq" : "movl", src, name);
                 break;
             }
 
@@ -1407,18 +1411,22 @@ void emit_final_assembly(MachineFunction &mf, MFRegisterAllocator *ra, TargetABI
             }
 
             case MOP_LOAD_GLOBAL: {
+                bool sz64 = insn.ptr_sz;
                 const char *name = insn.label ? insn.label : "unknown";
-                printf("    movl %s(%%rip), %%eax\n", name);
+                const char *tmp = sz64 ? "%rax" : "%eax";
+                printf("    %s %s(%%rip), %s\n", sz64 ? "movq" : "movl", name, tmp);
                 if (insn.vd >= 0)
-                    printf("    movl %%eax, %d(%%rbp)\n", vreg_slot[insn.vd]);
+                    printf("    %s %s, %d(%%rbp)\n", sz64 ? "movq" : "movl", tmp, vreg_slot[insn.vd]);
                 break;
             }
 
             case MOP_STORE_GLOBAL: {
+                bool sz64 = insn.ptr_sz;
                 const char *name = insn.label ? insn.label : "unknown";
+                const char *tmp = sz64 ? "%rax" : "%eax";
                 if (insn.vs[0] >= 0)
-                    printf("    movl %d(%%rbp), %%eax\n", vreg_slot[insn.vs[0]]);
-                printf("    movl %%eax, %s(%%rip)\n", name);
+                    printf("    %s %d(%%rbp), %s\n", sz64 ? "movq" : "movl", vreg_slot[insn.vs[0]], tmp);
+                printf("    %s %s, %s(%%rip)\n", sz64 ? "movq" : "movl", tmp, name);
                 break;
             }
 
