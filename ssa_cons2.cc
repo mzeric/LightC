@@ -55,7 +55,9 @@ void get_stmt_use_def(anode &expr, anode decl, live_set_p_t &r_use, live_set_p_t
         if(c == 'c')
                 return;
         if(c == 'd'){
-                r_use.insert(&expr);
+                int dc = anode_code(expr);
+                if(dc == VAR_DECL || dc == PARM_DECL)
+                        r_use.insert(&expr);
                 return;
         }
         int len = anode_code_length(anode_code(expr));
