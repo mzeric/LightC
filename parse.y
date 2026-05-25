@@ -82,6 +82,7 @@ extern "C" void check(const char *msg, ...){
 %token BOOL COMPLEX IMAGINARY
 %token STRUCT UNION ENUM ELLIPSIS
 %token TYPEOF
+%token ATTRIBUTE
 
 %token CASE DEFAULT IF ELSE SWITCH WHILE DO FOR GOTO CONTINUE BREAK RETURN_ID
 %token ASSIGN
@@ -151,7 +152,7 @@ extern "C" void check(const char *msg, ...){
 %type <ast_qual>	type_qualifier
 %type <ast_qual>	type_qualifier_list
 %type <type_ptr>	type_name
-%expect 27
+%expect 28
 %{
 
 /* something help parsing */
@@ -638,6 +639,8 @@ declaration_specifiers   // 各种声明类型
 	}
 	| function_specifier { $$ = NULL; }
 	| function_specifier declaration_specifiers { $$ = $2; }
+	| attribute_specifier { $$ = NULL; }
+	| attribute_specifier declaration_specifiers { $$ = $2; }
 	;
 
 init_declarator_list	
@@ -854,6 +857,37 @@ type_qualifier
 
 function_specifier
 	: INLINE
+	;
+
+attribute_specifier
+	: ATTRIBUTE '(' '(' attribute_list ')' ')'
+	;
+
+attribute_list
+	: attribute
+	| attribute_list ',' attribute
+	;
+
+attribute
+	: IDENTIFIER { free($1); }
+	| IDENTIFIER '(' attribute_args ')' { free($1); }
+	;
+
+attribute_args
+	: /* empty */
+	| attribute_arg_list
+	;
+
+attribute_arg_list
+	: attribute_arg
+	| attribute_arg_list ',' attribute_arg
+	;
+
+attribute_arg
+	: CONSTANT_INT
+	| CONSTANT
+	| STRING_LITERAL { free($1); }
+	| IDENTIFIER { free($1); }
 	;
 
 declarator

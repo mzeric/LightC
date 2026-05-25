@@ -36,6 +36,7 @@ int line_len = 0;
 "//"[^\n]*              { /* consume //-comment */ }
 
 
+"__attribute__"         { count(); return(ATTRIBUTE); }
 "auto"                  { count(); return(AUTO); }
 "_Bool"                 { count(); return(BOOL); }
 "break"                 { count(); return(BREAK); }
