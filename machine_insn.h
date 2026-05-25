@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <vector>
 #include <set>
 #include <map>
@@ -18,6 +19,12 @@ enum MOp {
     MOP_SUB,          // vd = vs[0] - vs[1]
     MOP_MUL,          // vd = vs[0] * vs[1]
     MOP_DIV,          // vd = vs[0] / vs[1]  (uses eax/edx implicitly)
+    MOP_AND,          // vd = vs[0] & vs[1]
+    MOP_OR,           // vd = vs[0] | vs[1]
+    MOP_XOR,          // vd = vs[0] ^ vs[1]
+    MOP_SHL,          // vd = vs[0] << vs[1]
+    MOP_SHR,          // vd = vs[0] >> vs[1]
+    MOP_NOT,          // vd = ~vs[0]
     MOP_NEG,          // vd = -vs[0]
     MOP_CMP,          // flags = vs[0] cmp vs[1]
     MOP_JCC,          // j<cc> label
@@ -33,11 +40,43 @@ enum MOp {
     MOP_STORE_IND,    // [vs[0]] = vs[1]    indirect store (movq %src, (%reg))
     MOP_LEA,          // vd = &stack[var]   leaq offset(%rbp), %dst
     MOP_ADD_SCALED,   // vd = vs[0] + vs[1] * imm  scaled add for pointer arithmetic
+
+    // Floating-point (SSE) instructions
+    MOP_FMOV_IMM,     // xmm = immediate (movss/movsd from constant pool)
+    MOP_FMOV_REG,     // xmm_dst = xmm_src
+    MOP_FADD,         // xmm_dst = xmm_src0 + xmm_src1
+    MOP_FSUB,         // xmm_dst = xmm_src0 - xmm_src1
+    MOP_FMUL,         // xmm_dst = xmm_src0 * xmm_src1
+    MOP_FDIV,         // xmm_dst = xmm_src0 / xmm_src1
+    MOP_FNEG,         // xmm_dst = -xmm_src
+    MOP_FLOAD,        // xmm = [rbp + fp_offset]
+    MOP_FSTORE,       // [rbp + fp_offset] = xmm
+    MOP_FLOAD_IND,    // xmm = [reg]
+    MOP_FSTORE_IND,   // [reg] = xmm
+    MOP_I2F,          // xmm = (float)int_reg  cvtsi2ss/cvtsi2sd
+    MOP_F2I,          // int_reg = (int)xmm    cvttss2si/cvttsd2si
+    MOP_F2F,          // xmm_dst = (double)xmm_src or (float)xmm_src
+    MOP_FCMP,         // compare float (ucomiss/ucomisd)
+    MOP_SETCC,        // vd = (flags.cc ? 1 : 0)  set byte on condition
+
     MOP_NOP,          // no-op
+
+    // Calling convention
+    MOP_SET_ARG,      // move vs[0] to integer arg register (imm = arg index 0-5)
+    MOP_SET_FARG,     // move vs[0] to float arg register (imm = arg index 0-7)
 };
 
 // Condition codes for CMP/JCC
 enum CC { CC_LT, CC_LE, CC_GT, CC_GE, CC_EQ, CC_NE };
+
+// ABI register reference kind (replaces magic fp_offset markers)
+enum ABIRegKind {
+    ABI_NONE = 0,   // normal instruction, no ABI reference
+    ABI_GP_ARG,     // source is n-th GP argument register
+    ABI_SSE_ARG,    // source is n-th SSE argument register
+    ABI_RETURN_GP,  // result from call in GP return register
+    ABI_RETURN_SSE  // result from call in SSE return register
+};
 
 // One machine instruction (virtual registers before RA, physical after)
 struct MInsn {
@@ -50,17 +89,43 @@ struct MInsn {
     CC           cc;           // condition code (CMP/JCC)
     const char*  label;        // label / function name string
 
+    // ABI register reference (for param loading and return values)
+    ABIRegKind   abi_reg;      // kind of ABI register reference
+    int          abi_index;    // register index (e.g. 0=first GP arg, 1=second, ...)
+
     // RA fills these in:
     int          pd;           // physical dest register (-1 = unassigned)
     int          ps[2];        // physical source registers
     bool         is_spilled;
     bool         ptr_sz;       // true if this insn moves/loads/stores a 64-bit pointer
+    bool         is_fp;        // true if this insn operates on float/double (SSE register)
+    bool         is_double;    // true = 64-bit double, false = 32-bit float
 
     MInsn()
         : op(MOP_NOP), vd(-1), imm(0), fp_offset(0), scale(1), cc(CC_EQ),
-          label(nullptr), pd(-1), is_spilled(false), ptr_sz(false) {
+          label(nullptr), abi_reg(ABI_NONE), abi_index(0),
+          pd(-1), is_spilled(false), ptr_sz(false),
+          is_fp(false), is_double(false) {
         vs[0] = vs[1] = -1;
         ps[0] = ps[1] = -1;
+    }
+
+    // Reinterpret imm bits as double (for FMOV_IMM dump)
+    double imm_as_double() const {
+        double d;
+        memcpy(&d, &imm, sizeof(double));
+        return d;
+    }
+
+    // Store a double into imm bits
+    void set_imm_double(double d) {
+        memcpy(&imm, &d, sizeof(double));
+    }
+
+    // Store a float into imm bits
+    void set_imm_float(float f) {
+        double d = (double)f;
+        memcpy(&imm, &d, sizeof(double));
     }
 };
 
@@ -80,14 +145,19 @@ struct LiveInterval {
     }
 };
 
+// Forward declaration for anode
+typedef struct anode_node *anode;
+
 // Whole-function machine instruction sequence
 class MachineFunction {
 public:
     std::vector<MInsn> insns;
     int next_vreg;
     int stack_slots;
+    std::string func_name;  // function name for assembly label
+    anode func_params;      // function parameters (PARM_DECL chain)
 
-    MachineFunction() : next_vreg(0), stack_slots(0) {}
+    MachineFunction() : next_vreg(0), stack_slots(0), func_params(NULL) {}
 
     int new_vreg() { return next_vreg++; }
 
@@ -180,6 +250,24 @@ public:
         case MOP_DIV:
             fprintf(out, "v%d = DIV v%d, v%d\n", insn.vd, insn.vs[0], insn.vs[1]);
             break;
+        case MOP_AND:
+            fprintf(out, "v%d = AND v%d, v%d\n", insn.vd, insn.vs[0], insn.vs[1]);
+            break;
+        case MOP_OR:
+            fprintf(out, "v%d = OR v%d, v%d\n", insn.vd, insn.vs[0], insn.vs[1]);
+            break;
+        case MOP_XOR:
+            fprintf(out, "v%d = XOR v%d, v%d\n", insn.vd, insn.vs[0], insn.vs[1]);
+            break;
+        case MOP_SHL:
+            fprintf(out, "v%d = SHL v%d, v%d\n", insn.vd, insn.vs[0], insn.vs[1]);
+            break;
+        case MOP_SHR:
+            fprintf(out, "v%d = SHR v%d, v%d\n", insn.vd, insn.vs[0], insn.vs[1]);
+            break;
+        case MOP_NOT:
+            fprintf(out, "v%d = NOT v%d\n", insn.vd, insn.vs[0]);
+            break;
         case MOP_NEG:
             fprintf(out, "v%d = NEG v%d\n", insn.vd, insn.vs[0]);
             break;
@@ -215,6 +303,72 @@ public:
             break;
         case MOP_NOP:
             fprintf(out, "NOP\n");
+            break;
+        case MOP_LEA:
+            fprintf(out, "v%d = LEA [%d(rbp)]\n", insn.vd, insn.fp_offset);
+            break;
+        case MOP_LOAD_IND:
+            fprintf(out, "v%d = LOAD_IND v%d\n", insn.vd, insn.vs[0]);
+            break;
+        case MOP_STORE_IND:
+            fprintf(out, "STORE_IND v%d, v%d\n", insn.vs[0], insn.vs[1]);
+            break;
+        case MOP_ADD_SCALED:
+            fprintf(out, "v%d = ADD_SCALED v%d, v%d, %d\n", insn.vd, insn.vs[0], insn.vs[1], insn.scale);
+            break;
+        case MOP_FMOV_IMM:
+            fprintf(out, "v%d = FMOV_IMM %g%s\n", insn.vd, insn.imm_as_double(), insn.is_double ? "" : "f");
+            break;
+        case MOP_FMOV_REG:
+            fprintf(out, "v%d = FMOV_REG v%d\n", insn.vd, insn.vs[0]);
+            break;
+        case MOP_FADD:
+            fprintf(out, "v%d = FADD v%d, v%d\n", insn.vd, insn.vs[0], insn.vs[1]);
+            break;
+        case MOP_FSUB:
+            fprintf(out, "v%d = FSUB v%d, v%d\n", insn.vd, insn.vs[0], insn.vs[1]);
+            break;
+        case MOP_FMUL:
+            fprintf(out, "v%d = FMUL v%d, v%d\n", insn.vd, insn.vs[0], insn.vs[1]);
+            break;
+        case MOP_FDIV:
+            fprintf(out, "v%d = FDIV v%d, v%d\n", insn.vd, insn.vs[0], insn.vs[1]);
+            break;
+        case MOP_FNEG:
+            fprintf(out, "v%d = FNEG v%d\n", insn.vd, insn.vs[0]);
+            break;
+        case MOP_FLOAD:
+            fprintf(out, "v%d = FLOAD [%d(rbp)]\n", insn.vd, insn.fp_offset);
+            break;
+        case MOP_FSTORE:
+            fprintf(out, "FSTORE [%d(rbp)] v%d\n", insn.fp_offset, insn.vs[0]);
+            break;
+        case MOP_FLOAD_IND:
+            fprintf(out, "v%d = FLOAD_IND v%d\n", insn.vd, insn.vs[0]);
+            break;
+        case MOP_FSTORE_IND:
+            fprintf(out, "FSTORE_IND v%d, v%d\n", insn.vs[0], insn.vs[1]);
+            break;
+        case MOP_I2F:
+            fprintf(out, "v%d = I2F v%d\n", insn.vd, insn.vs[0]);
+            break;
+        case MOP_F2I:
+            fprintf(out, "v%d = F2I v%d\n", insn.vd, insn.vs[0]);
+            break;
+        case MOP_F2F:
+            fprintf(out, "v%d = F2F v%d\n", insn.vd, insn.vs[0]);
+            break;
+        case MOP_FCMP:
+            fprintf(out, "FCMP v%d, v%d\n", insn.vs[0], insn.vs[1]);
+            break;
+        case MOP_SETCC:
+            fprintf(out, "SETCC v%d, cc=%d\n", insn.vd, insn.cc);
+            break;
+        case MOP_SET_ARG:
+            fprintf(out, "SET_ARG v%d -> arg%lld\n", insn.vs[0], (long long)insn.imm);
+            break;
+        case MOP_SET_FARG:
+            fprintf(out, "SET_FARG v%d -> farg%lld\n", insn.vs[0], (long long)insn.imm);
             break;
         }
     }

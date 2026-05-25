@@ -7,6 +7,7 @@
 extern "C" int yylex(void);
 extern int yyparse(void);
 extern int column;
+extern "C" int get_float_suffix();  // lexer float suffix accessor
 //char *yytext;
 //size_t yyleng;
 //extern "C" FILE *yyin, *yyout;

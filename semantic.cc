@@ -114,8 +114,8 @@ void SemanticAnalyzer::analyze_decl(anode stmt) {
         if (!decl) continue;
 
         const lightc::Type *decl_type = get_type(decl);
-        if (decl_type && !decl->type_info)
-            decl->type_info = decl_type;
+        if (decl_type && !decl->type)
+            decl->type = decl_type;
 
         // Analyze initializer if present
         if (anode_code(decl) == VAR_DECL || anode_code(decl) == PARM_DECL) {
@@ -145,7 +145,7 @@ const lightc::Type *SemanticAnalyzer::analyze_expr(anode expr) {
     if (!expr) return nullptr;
 
     // Already analyzed — return cached type
-    if (expr->type_info) return expr->type_info;
+    if (expr->type) return expr->type;
 
     switch (ANODE_CODE(expr)) {
     case INTEGER_CST:
@@ -153,15 +153,22 @@ const lightc::Type *SemanticAnalyzer::analyze_expr(anode expr) {
         set_type(expr, ctx_->int_ty);
         return ctx_->int_ty;
 
+    case REAL_CST: {
+        anode_real_cst *rc = (anode_real_cst *)expr;
+        const lightc::Type *ft = rc->is_double_ ? ctx_->double_ty : ctx_->float_ty;
+        set_type(expr, ft);
+        return ft;
+    }
+
     case STRING_CST:
         // String literal → char*
         set_type(expr, ctx_->get_pointer_type(ctx_->char_ty));
-        return expr->type_info;
+        return expr->type;
 
     case VAR_DECL:
     case PARM_DECL: {
         const lightc::Type *t2 = get_type(expr);
-        if (t2 && !expr->type_info) set_type(expr, t2);
+        if (t2 && !expr->type) set_type(expr, t2);
         return t2;
     }
 
@@ -210,8 +217,8 @@ const lightc::Type *SemanticAnalyzer::analyze_expr(anode expr) {
     case NOP_EXPR:
     case NON_LVALUE_EXPR: {
         const lightc::Type *inner = analyze_expr(ANODE_OPERAND(expr, 0));
-        // Preserve explicitly set type_info (from insert_conversion)
-        if (expr->type_info) return expr->type_info;
+        // Preserve explicitly set type (from insert_conversion)
+        if (expr->type) return expr->type;
         return inner;
     }
 
@@ -570,16 +577,16 @@ const lightc::Type *SemanticAnalyzer::analyze_mem_ref(anode expr) {
 
 const lightc::Type *SemanticAnalyzer::get_type(anode node) const {
     if (!node) return nullptr;
-    if (node->type_info) return node->type_info;
-
-    // Bridge from legacy type system
-    if (node->type && node->type->type_info)
-        return node->type->type_info;
+    if (node->type) return node->type;
 
     // Infer types for constants
     switch (ANODE_CODE(node)) {
     case INTEGER_CST:
         return ctx_->int_ty;
+    case REAL_CST: {
+        anode_real_cst *rc = (anode_real_cst *)node;
+        return rc->is_double_ ? ctx_->double_ty : ctx_->float_ty;
+    }
     case STRING_CST:
         return ctx_->get_pointer_type(ctx_->char_ty);
     default:
@@ -589,7 +596,7 @@ const lightc::Type *SemanticAnalyzer::get_type(anode node) const {
 }
 
 void SemanticAnalyzer::set_type(anode node, const lightc::Type *t) {
-    if (node) node->type_info = t;
+    if (node) node->type = t;
 }
 
 void SemanticAnalyzer::insert_conversion(anode *slot,
@@ -603,7 +610,7 @@ void SemanticAnalyzer::insert_conversion(anode *slot,
 
     // Create a CONVERT_EXPR wrapping the original expression
     anode conv = build1(CONVERT_EXPR, expr->type, expr);
-    conv->type_info = target;
+    conv->type = target;
     *slot = conv;
 }
 

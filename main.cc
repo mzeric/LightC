@@ -12,6 +12,7 @@
 #include "emit.h"
 #include "ra.h"
 #include "backend_pipeline.h"
+#include "abi.h"
 #include "types.h"
 #include "semantic.h"
 extern int yydebug;
@@ -74,27 +75,52 @@ int main(int argc, char** argv){
 	// Semantic analysis: type inference + type checking
 	semantic_analyze(top_ast_node, g_type_ctx);
 
-	build_func_cfg(top_ast_node);
-	simplify_bb(ENTRY_BLOCK_PTR->next);
-	lower_bb(ENTRY_BLOCK_PTR->next);
-
-	compute_dominance(ENTRY_BLOCK_PTR->next);
-	compute_dominance_frontier(ENTRY_BLOCK_PTR->next);
-	build_ssa_legacy(ENTRY_BLOCK_PTR->next);
-	populate_ssa_table(ENTRY_BLOCK_PTR->next);
-
-	// SSA deconstruction
-	eliminate_phis(ENTRY_BLOCK_PTR->next);
-	resolve_ssa_names(ENTRY_BLOCK_PTR->next);
-	remove_dead_copies(ENTRY_BLOCK_PTR->next);
-
-	// Backend pipeline: isel → RA → emit
+	// Process each top-level function definition separately
 	auto *isel    = create_isel(isel_type);
 	auto *ra      = create_mf_ra(ra_type);
 	auto *emitter = create_emitter(EMITTER_X86_64);
+	auto *abi     = TargetABI::create_x86_64();
+	BackendPipeline pipeline(isel, ra, emitter, abi);
 
-	BackendPipeline pipeline(isel, ra, emitter);
-	pipeline.run(ENTRY_BLOCK_PTR->next);
+	for (anode stmt = top_ast_node; stmt; stmt = ANODE_CHAIN(stmt)) {
+		// Each function_definition produces a COMPOUND_STMT at top level
+		if (ANODE_CODE(stmt) != COMPOUND_STMT)
+			continue;
+
+		// Get function name and params from parser metadata
+		const char *func_name = ((anode_expr*)stmt)->func_name_;
+		if (!func_name) func_name = "main";
+		anode func_params = ((anode_expr*)stmt)->func_params_;
+
+		// Reset per-function state
+		memset(entry_exit_blocks, 0, sizeof(entry_exit_blocks));
+		ENTRY_BLOCK_PTR->index = 0;
+		EXIT_BLOCK_PTR->index = 1;
+		ENTRY_BLOCK_PTR->comment = (char*)"entry";
+		EXIT_BLOCK_PTR->comment = (char*)"exit";
+		ENTRY_BLOCK_PTR->next = EXIT_BLOCK_PTR;
+		EXIT_BLOCK_PTR->prev = ENTRY_BLOCK_PTR;
+
+		build_func_cfg(stmt);
+		simplify_bb(ENTRY_BLOCK_PTR->next);
+		lower_bb(ENTRY_BLOCK_PTR->next);
+
+		compute_dominance(ENTRY_BLOCK_PTR->next);
+		compute_dominance_frontier(ENTRY_BLOCK_PTR->next);
+		build_ssa_legacy(ENTRY_BLOCK_PTR->next);
+		populate_ssa_table(ENTRY_BLOCK_PTR->next);
+
+		// lower-a: structural normalization (ARRAY_REF→MEM_REF, etc.)
+		lower_normalize(ENTRY_BLOCK_PTR->next);
+
+		// SSA deconstruction
+		eliminate_phis(ENTRY_BLOCK_PTR->next);
+		resolve_ssa_names(ENTRY_BLOCK_PTR->next);
+		remove_dead_copies(ENTRY_BLOCK_PTR->next);
+
+		// Backend pipeline: isel → RA → emit
+		pipeline.run(ENTRY_BLOCK_PTR->next, func_name, func_params);
+	}
 
 	delete isel;
 	delete ra;

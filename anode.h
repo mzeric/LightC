@@ -37,8 +37,6 @@ extern int anode_code_class(int code);
 extern const char* anode_code_name(int code);
 
 extern anode global_space;
-extern anode current_declspaces;
-extern anode declspace_stack;
 
 void anode_class_check_failed(const anode node, int cl, const char *file,
                 int line, const char* function);
@@ -101,8 +99,7 @@ class anode_node{
 public:
         anode           chain;
         unsigned        code;
-        anode           type; /* each has a type info (legacy anode_type) */
-        const lightc::Type *type_info; /* new type system (nullable) */
+        const lightc::Type *type; /* unified type — lightc::Type* is the single source of truth */
         unsigned short  stack_index;
         struct basic_block_s *basic_block;
 
@@ -141,8 +138,8 @@ public:
 	}
     anode_node(){
         chain = NULL;
-        type  = NULL;
-        type_info = nullptr;
+        type  = nullptr;
+        decl_outer = NULL;
         version = 0;
         stack_index = 0;
         users = new std::set<anode*>;
@@ -210,6 +207,15 @@ public:
         int length;
         const char *pointer;
 };
+class anode_real_cst : public anode_node {
+public:
+	anode_real_cst(double val, bool is_double = false)
+		: real_cst(val), is_double_(is_double) {
+		code = REAL_CST;
+	}
+	double real_cst;
+	bool is_double_;
+};
 class anode_list : public anode_node{
 public:
     anode_list():value(NULL),purpose(NULL){
@@ -221,59 +227,10 @@ public:
         anode value;
 };
 /*
-    MUST SINGLTON
+    MUST SINGLTON — DEPRECATED: use lightc::Type* directly
 */
-class anode_type : public anode_node {
-public:
-    //static type_table[]
-public:
-	anode_type(int c){
-		code = c;
-	}
-
-public:
-        anode values;
-        anode size;
-        anode size_unit;
-        anode attributes;
-        unsigned int uid; 
-
-        unsigned int precision : 9; 
-        unsigned int mode : 7; 
-
-        unsigned string_flag : 1; 
-        unsigned no_force_blk_flag : 1; 
-        unsigned needs_constructing_flag : 1; 
-        unsigned transparent_union_flag : 1; 
-        unsigned packed_flag : 1; 
-        unsigned restrict_flag : 1; 
-        unsigned spare : 2; 
-
-        unsigned lang_flag_0 : 1; 
-        unsigned lang_flag_1 : 1; 
-        unsigned lang_flag_2 : 1; 
-        unsigned lang_flag_3 : 1; 
-        unsigned lang_flag_4 : 1; 
-        unsigned lang_flag_5 : 1; 
-        unsigned lang_flag_6 : 1; 
-        unsigned user_align  : 1;
-        unsigned int align;
-        anode pointer_to;
-        anode reference_to;
-        union anode_type_symtab {
-                int address;
-                char *pointer;
-               // struct die_struct *die;
-        } symtab;
-        anode name;
-        anode minval;
-        anode maxval;
-        anode next_variant;
-        anode main_variant;
-        anode binfo;
-        anode context;
-        int alias_set;
-};
+// anode_type removed — type information is now stored as const lightc::Type*
+// in anode_node::type. See types.h for the Type class hierarchy.
 //
 class anode_decl : public anode_node{
 public:
@@ -368,6 +325,8 @@ public:
 
             code = c;
             //compound_decl_list = NULL;
+            func_name_ = NULL;
+            func_params_ = NULL;
         }
         ~anode_expr(){
             free(operands);
@@ -377,6 +336,8 @@ public:
         anode *operands;
         anode compound_decl_list_inter;
         anode compound_decl_list_outer;
+        const char *func_name_;  // function name for COMPOUND_STMT (function body)
+        anode func_params_;      // function parameters (PARM_DECL chain) for COMPOUND_STMT
 
 };
 class anode_block : public anode_node {
@@ -451,9 +412,8 @@ typedef std::map<anode_ssa_name*, anode, ssa_name_comparator> ssa_table_t;
 #define ANODE_LIST_CHECK
 #define ANODE_VALUE(Node)       ANODE_(ANODE_CHECK((Node), ANODE_LIST),anode_list)->value
 #define ANODE_PURPOSE(Node)       ANODE_(ANODE_CHECK((Node), ANODE_LIST),anode_list)->purpose
-/* Every node has one type */
+/* Every node has one type (const lightc::Type*) */
 #define ANODE_TYPE(Node)        ((Node)->type)
-#define TYPE_SIZE(t)           ANODE_(ANODE_CLASS_CHECK((t), 't'), anode_type)->size
 #define ANODE_DECL_TYPE(Node)   (ANODE_CLASS_CHECK((Node),'d')->type)
 #define ANODE_DECL_NAME(Node)   (ANODE_CLASS_CHECK((Node),'d')->name)
 
@@ -486,17 +446,12 @@ inline anode decl_initial(anode node){
 anode build_list(anode root, anode node);
 anode chain_cat(anode a, anode b);
 anode chain_last(anode a);
-anode build_var_decl(anode specifier, anode declarator);
+anode build_var_decl(const lightc::Type *type, anode declarator);
 anode anode_cons(anode purpose, anode node, anode chain);
 void c_parse_init(void);
 anode build_stmt(int code, ...);
 anode build_ir_len(int code, int len, ...);
-void    push_namespace (void);
-void    pop_namespace (void);
 void    push_decl(anode decl);
-
-#define FOR_EACH_DECL(T)        \
-    for (anode T = current_declspaces; T; T = ANODE_CHAIN(T))
 
 int     is_branch(anode t);
 
@@ -622,7 +577,6 @@ edge get_edge(bb src, bb dst);
 edge replace_edge(bb_t *src, bb_t *dst, edge n);
 
 void remove_edge(edge e);
-anode lookup_name_current_bb(const char *name);
 
 void push_ssa_decl(anode id, anode value);
 anode chain_last(anode l);
@@ -631,10 +585,11 @@ extern struct basic_block_s *current_bb;
 void dump_block_list(anode l, int le);
 void print_decl(anode l);
 anode build_func_decl(anode declar, anode params);
-anode build_decl(enum anode_code, anode speci, anode declar);
-anode build_parm_decl(anode a, anode b);
+anode build_decl(enum anode_code, anode name, const lightc::Type *type);
+anode build_parm_decl(const lightc::Type *type, anode parm);
 anode build_addr_expr(anode expr);
-anode build1(int code, anode type, anode expr);
+anode build1(int code, const lightc::Type *type, anode expr);
+const lightc::Type* build_pointer_type(const lightc::Type *type);
 
 
 

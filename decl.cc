@@ -1,4 +1,5 @@
 #include "decl.h"
+#include "symbol_table.h"
 
 anode bb_node = NULL;
 
@@ -11,8 +12,10 @@ void print_decl(anode node){
                         IDENTIFIER_POINTER(node));
 
         }else{
+                const char *type_str = "unknown";
+                if (node->type) type_str = node->type->to_string().c_str();
                 printf("type: %s\t%s\tname: %s\n",
-                        anode_code_name(anode_code(ANODE_DECL_TYPE(node))),
+                        type_str,
                         anode_code_name(anode_code(node)),
                         IDENTIFIER_POINTER(decl_name(node)));
 
@@ -50,29 +53,25 @@ void dump_stmt(anode stmt){
 
 }
 
-void push_namespace(void){
-        declspace_stack = anode_cons(NULL, current_declspaces, declspace_stack);
-}
-void pop_namespace(void){
-        current_declspaces = ANODE_VALUE(declspace_stack);
-        declspace_stack = ANODE_CHAIN(declspace_stack);
-
-}
 void push_decl(anode decl){
         /* only need to move the current_decl */
         anode_decl *d = ANODE_(ANODE_CLASS_CHECK(decl, 'd'), anode_decl);
-        current_declspaces = anode_cons(NULL, d, current_declspaces);
+        g_symbol_table->declare(d);
 }
 void push_block_note(){
         anode_list *l = new anode_list();
         ANODE_VALUE(l) = bb_node;
-        current_declspaces = anode_cons(NULL, l, current_declspaces);
+        g_symbol_table->declare((anode)l);
 }
 void push_ssa_decl(anode id, anode value){
 
       ANODE_CHECK(id, IDENTIFIER_NODE);
-      current_declspaces = anode_cons(value, id, current_declspaces);
-
+      // Note: this prepends (value, id) differently from normal declare
+      // Use raw cons to preserve the value-id pairing
+      anode ctx = g_symbol_table->current_context();
+      anode new_ctx = anode_cons(value, id, ctx);
+      // Directly update symbol table's internal state
+      g_symbol_table->set_context(new_ctx);
 
 }
 
@@ -82,10 +81,12 @@ anode decl_declar(anode node){
 anode get_inner_declar(anode node){
         anode name, t;
         char c = anode_code_class(anode_code(node));
-        
+
         assert(c == 'd');
         t = node;
-        while(anode_code(t) != VAR_DECL){
+        while(anode_code(t) != VAR_DECL && anode_code(t) != CONST_DECL
+              && anode_code(t) != PARM_DECL && anode_code(t) != FUNCTION_DECL
+              && anode_code(t) != FIELD_DECL && anode_code(t) != RESULT_DECL){
             t = decl_declar(t);
         }
         return t;
@@ -97,22 +98,31 @@ anode decl_name(anode node){
         return ANODE_CLASS_CHECK(t, 'd')->name;
 }
 
-anode build_var_decl(anode speci, anode decl){
+anode build_var_decl(const lightc::Type *speci, anode decl){
 
         ANODE_CLASS_CHECK(decl, 'd');
-        ANODE_TYPE(decl) = speci;
+        decl->type = speci;
         return decl;
 }
-anode build_parm_decl(anode speci, anode parm){
-        anode t = new anode_decl();
-        t->code = PARM_DECL;
-        ANODE_TYPE(t) = speci;
-        return t;
+anode build_parm_decl(const lightc::Type *speci, anode parm){
+        // parm is a VAR_DECL from direct_declarator with name set
+        ANODE_CLASS_CHECK(parm, 'd');
+        anode_decl *d = (anode_decl*)parm;
+        d->code = PARM_DECL;
+        d->type = speci;
+        return parm;
 }
 anode build_func_decl(anode name, anode parms ){
         anode_decl *t = new anode_decl();
         t->code = FUNCTION_DECL;
-        t->name = name;
+        // Extract the IDENTIFIER_NODE from the declarator
+        anode id = decl_name(name);
+        if (id && anode_code(id) == IDENTIFIER_NODE)
+                t->name = id;
+        else
+                t->name = name;
+        // Store parms list for later FunctionType construction in declaration rule
+        t->initial = parms;
         return t;
 }
 anode build_if_else(anode cond, anode if_true, anode if_else){
@@ -132,7 +142,7 @@ anode build_stmt(int code, ...){
         }
 
         va_end(vp);
-	t->decl_outer = current_declspaces;
+	t->decl_outer = g_symbol_table->current_context();
         return t;
 }
 /*
@@ -166,3 +176,4 @@ anode add_stmt(anode *dst, anode src){
     ANODE_CHAIN(last) = src;
       return NULL;
 }
+

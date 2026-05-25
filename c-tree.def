@@ -32,6 +32,7 @@ DEFTREECODE (INTEGER_TYPE, "integer_type", 't', 0)
 DEFTREECODE (ENUMERAL_TYPE, "enumeral_type", 't', 0)
 DEFTREECODE (BOOLEAN_TYPE, "boolean_type", 't', 0)
 DEFTREECODE (CHAR_TYPE, "char_type", 't', 0)
+DEFTREECODE (FLOAT_TYPE, "float_type", 't', 0)
 DEFTREECODE (POINTER_TYPE, "pointer_type", 't', 0)
 DEFTREECODE (OFFSET_TYPE, "offset_type", 't', 0)
 DEFTREECODE (REFERENCE_TYPE, "reference_type", 't', 0)
@@ -51,6 +52,7 @@ DEFTREECODE (FUNCTION_TYPE, "function_type", 't', 0)
    First define the constant
 */
 DEFTREECODE (INTEGER_CST, "integer_cst", 'c', 0)
+DEFTREECODE (REAL_CST, "real_cst", 'c', 0)
 DEFTREECODE (VECTOR_CST, "vector_cst", 'c', 0)
 DEFTREECODE (STRING_CST, "string_cst", 'c', 0)
 

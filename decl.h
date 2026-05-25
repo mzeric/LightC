@@ -48,5 +48,4 @@ struct c_scope{
 
 void pushlevel (int dummy);
 
-
 #endif

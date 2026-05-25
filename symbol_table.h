@@ -1,0 +1,49 @@
+#pragma once
+
+#include "anode.h"
+#include "types.h"
+#include <map>
+#include <string>
+
+// Encapsulates scope management and symbol lookup for the parser.
+// Replaces the global current_declspaces / declspace_stack / push_namespace / pop_namespace.
+class SymbolTable {
+public:
+    SymbolTable();
+
+    // Scope management
+    void push_scope();
+    void pop_scope();
+
+    // Declaration management
+    void declare(anode decl);
+    anode lookup(const char *name) const;
+    anode lookup_current(const char *name) const;
+
+    // Typedef support
+    void register_typedef(const char *name, const lightc::Type *ty);
+    bool is_typedef_name(const char *name) const;
+    const lightc::Type* lookup_typedef(const char *name) const;
+
+    // Access the current decl context (for AST node storage)
+    anode current_context() const { return current_declspaces_; }
+    void set_context(anode ctx) { current_declspaces_ = ctx; }
+
+    // Typedef flag (set during declaration parsing)
+    bool is_typedef() const { return is_typedef_; }
+    void set_typedef(bool v) { is_typedef_ = v; }
+
+private:
+    anode current_declspaces_;
+    anode declspace_stack_;
+
+    std::map<std::string, const lightc::Type*> typedef_map_;
+    bool is_typedef_ = false;
+
+    // Helper: get identifier from a decl or identifier node
+    static anode get_identifier(anode node);
+    static int compare_name(anode node, const char *name);
+};
+
+// Global symbol table instance (replaces global variables)
+extern SymbolTable *g_symbol_table;

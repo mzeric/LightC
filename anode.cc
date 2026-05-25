@@ -35,7 +35,6 @@ const unsigned char _anode_code_length[] = {
         #include "c-tree.def"
 };
 #undef DEFTREECODE
-//int anode_type(anode node){ return node->type; }
 int anode_code(anode node){ return node->code; }
 
 int anode_code_length(int code) { return _anode_code_length[(int)code]; }
@@ -129,27 +128,18 @@ anode build_list(anode p, anode v){
         l->purpose = p;
         return l;
 }
-anode build_decl(enum anode_code code, anode name, anode type){
+anode build_decl(enum anode_code code, anode name, const lightc::Type *type){
         anode_decl *t = new anode_decl();
         ANODE_CODE(t) = code;
         ANODE_DECL_NAME(t) = name;
-        ANODE_TYPE(t) = type;
-        // Bridge to new type system
-        if (type && type->type_info) {
-            t->type_info = type->type_info;
-        }
-
+        t->type = type;
         return t;
 }
-anode build_pointer_type(anode type)
+const lightc::Type* build_pointer_type(const lightc::Type *type)
 {
-	anode_type *t = new anode_type(POINTER_TYPE);
-	ANODE_TYPE(t) = type;
-	// Bridge to new type system
-	if (g_type_ctx && type && type->type_info) {
-		t->type_info = g_type_ctx->get_pointer_type(type->type_info);
-	}
-	return t;
+	if (g_type_ctx && type)
+		return g_type_ctx->get_pointer_type(type);
+	return nullptr;
 }
 anode build_addr_expr(anode expr)
 {
@@ -162,13 +152,13 @@ anode build_addr_expr(anode expr)
 
 	}
 	anode t = build_stmt(ADDR_EXPR, expr);
-	ANODE_TYPE(t) = build_pointer_type(ANODE_TYPE(expr));
+	t->type = build_pointer_type(expr->type);
 	return t;
 }
-anode build1(int code, anode type, anode expr)
+anode build1(int code, const lightc::Type *type, anode expr)
 {
 	anode t = build_stmt(code, expr);
-	ANODE_TYPE(t) = type;
+	t->type = type;
 	return t;
 }
 anode chain_cat(anode a, anode b){

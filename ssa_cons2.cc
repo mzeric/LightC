@@ -65,7 +65,7 @@ void get_stmt_use_def(anode &expr, anode decl, live_set_p_t &r_use, live_set_p_t
                         r_def.insert(t);
                 }
 
-        }else if(anode_code(expr) == MODIFY_EXPR){
+        }else if(anode_code(expr) == MODIFY_EXPR || anode_code(expr) == INIT_EXPR){
                 r_def.insert(&ANODE_OPERAND(expr, 0));
 
                 get_stmt_use_def(ANODE_OPERAND(expr, 1), decl, r_use, r_def);
@@ -81,6 +81,7 @@ void fill_the_defsite(basic_block_t *start){
         for(basic_block_t *t = start; t != EXIT_BLOCK_PTR; t = t->next){
                 for(anode stmt_list = t->entry; stmt_list; stmt_list = ANODE_CHAIN(stmt_list)){
                         anode stmt = ANODE_VALUE(stmt_list);
+                        if(!stmt) continue;
 
                         live_set_p_t use, def;
                         get_stmt_use_def(stmt, stmt->decl_outer, use, def);
@@ -219,14 +220,22 @@ void rename(basic_block_t *start){
         }
 
 	for(anode stmt = start->entry; stmt; stmt = ANODE_CHAIN(stmt)){
+                if(!ANODE_VALUE(stmt)) continue;
                 live_set_p_t s_use, s_def;
                 get_stmt_use_def(ANODE_VALUE(stmt), stmt->decl_outer, s_use, s_def);
                 /* for normal(no-phi) use */
                 for(auto it : s_use){
                         if(S[*it].empty()){
-                                fprintf(stderr, "ERROR: S stack empty for var %p in block %d\n", *it, start->index);
-                                if(*it) fprintf(stderr, "  var name: %s\n", IDENTIFIER_POINTER(decl_name(*it)));
-                                continue;
+                                // For PARM_DECL in entry block, create initial SSA version
+                                if(*it && anode_code(*it) == PARM_DECL && start == ENTRY_BLOCK_PTR->next){
+                                        anode_ssa_name *init_name = new anode_ssa_name(*it);
+                                        init_name->version = 0;
+                                        S[*it].push(init_name);
+                                } else {
+                                        fprintf(stderr, "ERROR: S stack empty for var %p in block %d\n", *it, start->index);
+                                        if(*it) fprintf(stderr, "  var name: %s\n", IDENTIFIER_POINTER(decl_name(*it)));
+                                        continue;
+                                }
                         }
                         anode_ssa_name *tname = S[*it].top();
                         *it = tname;
@@ -311,6 +320,7 @@ anode_ssa_name *find_last_def(basic_block_t *block, anode use_stmt, anode_ssa_na
         /* search defs in all stmt */
 
         for(anode stmt = block->entry; stmt; stmt = ANODE_CHAIN(stmt)){
+            if(!ANODE_VALUE(stmt)) continue;
             if(ANODE_VALUE(stmt) == use_stmt)
                 break;
             live_set_p_t s_use, s_def;

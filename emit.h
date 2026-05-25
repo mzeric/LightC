@@ -14,22 +14,19 @@ class LocationManager {
     RegisterAllocator* ra_;
     static const char* const reg_names[4];
 public:
+    // Start below callee-saved register area (rbx, r12-r15 = 5 * 8 = 40 bytes)
     LocationManager(RegisterAllocator* ra = NULL)
-        : next_offset_(-4), ra_(ra) {}
+        : next_offset_(-40), ra_(ra) {}
 
     void set_ra(RegisterAllocator* ra) { ra_ = ra; }
 
     int alloc(anode var) {
         if (offsets_.find(var) == offsets_.end()) {
-            // Determine size from type_info
+            // Determine size from type
             int sz = 4; // default: int
-            if (var->type_info) {
-                int tsz = var->type_info->size();
+            if (var->type) {
+                int tsz = var->type->size();
                 if (tsz > 0) sz = tsz;
-            } else if (var->type && TYPE_SIZE(var->type)) {
-                anode sz_node = TYPE_SIZE(var->type);
-                if (ANODE_CODE(sz_node) == INTEGER_CST)
-                    sz = (int)((anode_int_cst*)sz_node)->int_cst;
             }
             if (sz <= 0) sz = 4;
             // Align current offset down, then allocate sz bytes

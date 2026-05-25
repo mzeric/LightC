@@ -1,16 +1,26 @@
 #include "backend_pipeline.h"
+#include "abi.h"
 #include <cstdio>
 
 BackendPipeline::BackendPipeline(InstructionSelector *isel,
                                  MFRegisterAllocator *ra,
-                                 CodeEmitter *emitter)
-    : isel_(isel), ra_(ra), emitter_(emitter), locs_(NULL) {}
+                                 CodeEmitter *emitter,
+                                 TargetABI *abi)
+    : isel_(isel), ra_(ra), emitter_(emitter), abi_(abi), locs_(NULL) {
+    // Pass ABI to isel and emitter
+    if (isel_) isel_->set_abi(abi_);
+    if (emitter_) emitter_->set_abi(abi_);
+}
 
-void BackendPipeline::run(basic_block_t *start) {
+void BackendPipeline::run(basic_block_t *start, const char *func_name,
+                          anode func_params) {
     MachineFunction mf;
+    mf.func_name = func_name ? func_name : "main";
+    mf.func_params = func_params;
 
-    fprintf(stderr, "=== BackendPipeline isel=%s ra=%s emit=%s ===\n",
-            isel_->name(), ra_->name(), emitter_->name());
+    fprintf(stderr, "=== BackendPipeline isel=%s ra=%s emit=%s abi=%s func=%s ===\n",
+            isel_->name(), ra_->name(), emitter_->name(),
+            abi_ ? abi_->name() : "none", mf.func_name.c_str());
 
     // 1. Instruction selection
     isel_->select(start, locs_, mf);

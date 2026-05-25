@@ -7,7 +7,7 @@
 //
 // Runs after parsing, before CFG construction.
 // Walks the AST and:
-//   1. Infers types for expression nodes (sets type_info)
+//   1. Infers types for expression nodes (sets type)
 //   2. Checks type compatibility
 //   3. Inserts implicit conversions (CONVERT_EXPR)
 //   4. Reports type errors

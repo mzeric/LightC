@@ -34,12 +34,23 @@ BurgNode* BurgMatcher::build_dag(anode expr) {
     switch (code) {
     case INTEGER_CST:
     case VAR_DECL:
+    case PARM_DECL:
         // Leaf nodes - no kids
         break;
     case PLUS_EXPR:
     case MINUS_EXPR:
     case MULT_EXPR:
     case TRUNC_DIV_EXPR:
+    case TRUNC_MOD_EXPR:
+    case BIT_AND_EXPR:
+    case BIT_IOR_EXPR:
+    case BIT_XOR_EXPR:
+    case LSHIFT_EXPR:
+    case RSHIFT_EXPR:
+    case TRUTH_AND_EXPR:
+    case TRUTH_OR_EXPR:
+    case TRUTH_ANDIF_EXPR:
+    case TRUTH_ORIF_EXPR:
     case LT_EXPR:
     case LE_EXPR:
     case GT_EXPR:
@@ -74,7 +85,17 @@ BurgNode* BurgMatcher::build_dag(anode expr) {
         if (node->kids[0]) node->kids[0]->parent = node;
         break;
     case NEGATE_EXPR:
-        // -x — kid 0 is the operand
+    case TRUTH_NOT_EXPR:
+    case BIT_NOT_EXPR:
+        // Unary ops — kid 0 is the operand
+        node->kids[0] = build_dag(ANODE_OPERAND(expr, 0));
+        node->nkids = 1;
+        if (node->kids[0]) node->kids[0]->parent = node;
+        break;
+    case CONVERT_EXPR:
+    case NOP_EXPR:
+    case NON_LVALUE_EXPR:
+        // Type conversion — kid 0 is the operand
         node->kids[0] = build_dag(ANODE_OPERAND(expr, 0));
         node->nkids = 1;
         if (node->kids[0]) node->kids[0]->parent = node;

@@ -369,22 +369,45 @@ RegisterAllocator* create_ra(RaType type) {
 
 // ── MachineFunction-based RA ─────────────────────────────────────────
 
-const char* MFRegisterAllocator::preg_names[4] = {"%eax", "%ebx", "%ecx", "%edx"};
+const char* MFRegisterAllocator::preg_names[30] = {
+    // GPR registers (0-13)
+    "%eax", "%ebx", "%ecx", "%edx",
+    "%esi", "%edi", "%r8d", "%r9d", "%r10d", "%r11d",
+    "%r12d", "%r13d", "%r14d", "%r15d",
+    // XMM registers (14-29)
+    "%xmm0", "%xmm1", "%xmm2", "%xmm3",
+    "%xmm4", "%xmm5", "%xmm6", "%xmm7",
+    "%xmm8", "%xmm9", "%xmm10", "%xmm11",
+    "%xmm12", "%xmm13", "%xmm14", "%xmm15"
+};
 
 // Linear Scan on MachineFunction vregs
 class MFLinearScanRA : public MFRegisterAllocator {
     std::map<int, LiveInterval> intervals_;
     std::map<int, int> vreg_to_preg_;
     std::map<int, int> vreg_to_spill_;
+    std::set<int> fp_vregs_;  // vregs that use XMM registers
 
 public:
     const char* name() const override { return "MF-LinearScan"; }
+
+    bool is_fp_vreg(int vreg) const override {
+        return fp_vregs_.count(vreg) > 0;
+    }
 
     void allocate(MachineFunction& mf) override {
         intervals_.clear();
         vreg_to_preg_.clear();
         vreg_to_spill_.clear();
+        fp_vregs_.clear();
         num_spill_slots_ = 0;
+
+        // 0. Detect FP vregs from MInsn flags
+        for (size_t i = 0; i < mf.insns.size(); i++) {
+            MInsn& insn = mf.insns[i];
+            if (insn.is_fp && insn.vd >= 0)
+                fp_vregs_.insert(insn.vd);
+        }
 
         // 1. Collect live intervals from MInsn
         std::map<int, int> first_def;
@@ -434,6 +457,10 @@ public:
 
         // 4. Linear scan
         for (LiveInterval* iv : sorted) {
+            bool is_fp = fp_vregs_.count(iv->vreg) > 0;
+            int reg_start = is_fp ? XMM_BASE : 0;
+            int reg_end = is_fp ? NUM_REGS : NUM_GPR_REGS;
+
             // Expire old intervals
             for (int r = 0; r < NUM_REGS; r++) {
                 if (!reg_free[r] && reg_alloc[r] >= 0) {
@@ -445,9 +472,9 @@ public:
                 }
             }
 
-            // Find free register
+            // Find free register in the correct class
             int assigned = -1;
-            for (int r = 0; r < NUM_REGS; r++) {
+            for (int r = reg_start; r < reg_end; r++) {
                 if (reg_free[r]) {
                     assigned = r;
                     break;
@@ -460,10 +487,10 @@ public:
                 reg_free[assigned] = false;
                 vreg_to_preg_[iv->vreg] = assigned;
             } else {
-                // Spill: find the interval with latest end
+                // Spill: find the interval with latest end in same register class
                 int spill_reg = -1;
                 int latest_end = -1;
-                for (int r = 0; r < NUM_REGS; r++) {
+                for (int r = reg_start; r < reg_end; r++) {
                     if (reg_alloc[r] >= 0) {
                         LiveInterval& active = intervals_[reg_alloc[r]];
                         if (active.end > latest_end) {
@@ -528,16 +555,29 @@ class MFIraRA : public MFRegisterAllocator {
     std::map<int, int> vreg_to_preg_;
     std::map<int, int> vreg_to_spill_;
     std::map<int, std::set<int>> conflict_graph_;
+    std::set<int> fp_vregs_;
 
 public:
     const char* name() const override { return "MF-IRA"; }
+
+    bool is_fp_vreg(int vreg) const override {
+        return fp_vregs_.count(vreg) > 0;
+    }
 
     void allocate(MachineFunction& mf) override {
         intervals_.clear();
         vreg_to_preg_.clear();
         vreg_to_spill_.clear();
         conflict_graph_.clear();
+        fp_vregs_.clear();
         num_spill_slots_ = 0;
+
+        // 0. Detect FP vregs from MInsn flags
+        for (size_t i = 0; i < mf.insns.size(); i++) {
+            MInsn& insn = mf.insns[i];
+            if (insn.is_fp && insn.vd >= 0)
+                fp_vregs_.insert(insn.vd);
+        }
 
         // 1. Collect live intervals
         std::map<int, int> first_def;
@@ -590,6 +630,10 @@ public:
 
         std::map<int, int> coloring;
         for (LiveInterval* iv : sorted) {
+            bool is_fp = fp_vregs_.count(iv->vreg) > 0;
+            int reg_start = is_fp ? XMM_BASE : 0;
+            int reg_end = is_fp ? NUM_REGS : NUM_GPR_REGS;
+
             // Collect colors used by neighbors
             std::set<int> used_colors;
             for (int neighbor : conflict_graph_[iv->vreg]) {
@@ -598,9 +642,9 @@ public:
                 }
             }
 
-            // Find lowest available color
+            // Find lowest available color in correct register class
             int color = -1;
-            for (int r = 0; r < NUM_REGS; r++) {
+            for (int r = reg_start; r < reg_end; r++) {
                 if (used_colors.find(r) == used_colors.end()) {
                     color = r;
                     break;

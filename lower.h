@@ -9,8 +9,11 @@ enum lower_status {
     LS_DONE      = 1
 };
 
-// Entry point: lower all basic blocks
+// Entry point: lower all basic blocks (lower-pre, before SSA)
 void lower_bb(bb_t *b);
+
+// lower-a: SSA-preserving structural normalization (after SSA, before SSA deconstruct)
+void lower_normalize(basic_block_t *start);
 
 // Core lowering functions
 anode lower_rvalue(anode expr, anode_seq *pre);
@@ -32,7 +35,7 @@ bool is_ins_rhs(anode t);
 
 // Temporary variable creation
 anode create_tmp_var(anode var);
-anode create_tmp_var_raw(anode type, const char *prefix);
+anode create_tmp_var_raw(const lightc::Type *type, const char *prefix);
 anode create_tmp_var_name(const char *prefix);
 
 // Emit tmp = value; return tmp

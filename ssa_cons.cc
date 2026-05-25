@@ -391,9 +391,14 @@ basic_block_t *build_func_cfg(anode top_ast) {
 	//ENTRY_BLOCK_PTR = new_basic_block(NULL, NULL, "entry");
 	ENTRY_BLOCK_PTR->comment = strdup("entry");
 	EXIT_BLOCK_PTR->comment = strdup("exit");
+	// Break the AST chain so build_cfg only processes this function's body,
+	// not all chained top-level declarations
+	anode saved_chain = ANODE_CHAIN(top_ast);
+	ANODE_CHAIN(top_ast) = NULL;
 	basic_block_t *b = build_cfg(top_ast, ENTRY_BLOCK_PTR, ENTRY_BLOCK_PTR, "start");
+	ANODE_CHAIN(top_ast) = saved_chain;
 	init_bb(EXIT_BLOCK_PTR, b);
-	
+
 	return b;
 }
 void dump_bb_var(basic_block_t *b){
@@ -854,7 +859,10 @@ void fill_bb(basic_block_t *b){
 		if(anode_code_class(anode_code(stmt)) == 'd'){
 			anode_decl *d = ANODE_(ANODE_CLASS_CHECK(stmt, 'd'), anode_decl);
 		        b->decl_current = anode_cons(NULL, d, b->decl_current);
-		        write_variable(get_def(decl_name(stmt), b), &uninitial_variable, b);
+		        // PARM_DECL: write the node itself as value (parameter is defined at entry)
+		        // VAR_DECL: write uninitial_variable (will be assigned later)
+		        anode init_val = (anode_code(stmt) == PARM_DECL) ? stmt : &uninitial_variable;
+		        write_variable(get_def(decl_name(stmt), b), init_val, b);
 		        printf("fill one decl %p\n", d);
 		}else if(EXPR_P(stmt)){
 			//switch(anode_code(stmt)){

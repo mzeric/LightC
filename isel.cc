@@ -338,16 +338,19 @@ void ISelContext::emit_statement(anode stmt) {
     case DECL_STMT: {
         anode decl_list = ANODE_OPERAND(stmt, 0);
         for (anode d = ANODE_VALUE(decl_list); d; d = ANODE_CHAIN(d)) {
-            if (anode_code(d) == VAR_DECL) {
-                locs_.alloc(d);
-                // Emit store for initializer if present
-                anode_decl *vd = (anode_decl*)d;
+            anode var = d;
+            // Unwrap IR_SSA_NAME to get the underlying VAR_DECL
+            if (anode_code(d) == IR_SSA_NAME)
+                var = ((anode_ssa_name*)d)->var;
+            if (anode_code(var) == VAR_DECL) {
+                locs_.alloc(var);
+                anode_decl *vd = (anode_decl*)var;
                 if (vd->initial) {
                     int vr = emit_expr(vd->initial);
                     MInsn store;
                     store.op = MOP_STORE;
                     store.vs[0] = vr;
-                    store.fp_offset = locs_.get_offset(d);
+                    store.fp_offset = locs_.get_offset(var);
                     mf_.emit(store);
                 }
             }

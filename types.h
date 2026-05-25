@@ -19,6 +19,7 @@ struct FieldDecl;
 enum class TypeKind {
     VOID,
     INTEGER,
+    FLOAT,
     POINTER,
     ARRAY,
     FUNCTION,
@@ -43,14 +44,15 @@ public:
     // Type predicates
     bool is_void() const     { return kind_ == TypeKind::VOID; }
     bool is_integer() const  { return kind_ == TypeKind::INTEGER; }
+    bool is_float() const    { return kind_ == TypeKind::FLOAT; }
     bool is_pointer() const  { return kind_ == TypeKind::POINTER; }
     bool is_array() const    { return kind_ == TypeKind::ARRAY; }
     bool is_function() const { return kind_ == TypeKind::FUNCTION; }
     bool is_struct() const   { return kind_ == TypeKind::STRUCT; }
     bool is_enum() const     { return kind_ == TypeKind::ENUM; }
 
-    bool is_arithmetic() const { return is_integer(); }
-    bool is_scalar() const     { return is_integer() || is_pointer(); }
+    bool is_arithmetic() const { return is_integer() || is_float(); }
+    bool is_scalar() const     { return is_integer() || is_float() || is_pointer(); }
 
     bool is_unsigned_integer() const;
     bool is_signed_integer() const;
@@ -92,6 +94,23 @@ private:
     IntegerType(int w, bool u) : Type(TypeKind::INTEGER), width_(w), is_unsigned_(u) {}
     int width_;       // bit width: 8, 16, 32, 64
     bool is_unsigned_;
+};
+
+// ── FloatType ───────────────────────────────────────────────────────
+
+class FloatType : public Type {
+public:
+    int width() const { return width_; }    // 32 or 64
+    bool is_double() const { return width_ == 64; }
+
+    int size() const override { return width_ / 8; }
+    int align() const override { return size(); }
+    std::string to_string() const override;
+
+private:
+    friend class TypeContext;
+    FloatType(int w) : Type(TypeKind::FLOAT), width_(w) {}
+    int width_;       // 32 (float) or 64 (double)
 };
 
 // ── PointerType ──────────────────────────────────────────────────────
@@ -220,6 +239,9 @@ public:
     const std::vector<EnumValue>& values() const { return values_; }
     const IntegerType* underlying() const { return underlying_; }
 
+    void set_values(std::vector<EnumValue> vals) { values_ = std::move(vals); }
+    int find_value(const std::string &name) const;
+
     int size() const override { return underlying_->size(); }
     int align() const override { return underlying_->align(); }
     std::string to_string() const override;
@@ -252,6 +274,8 @@ public:
     const IntegerType *ulong_ty;
     const IntegerType *bool_ty;
     const IntegerType *size_t_ty;
+    const FloatType   *float_ty;
+    const FloatType   *double_ty;
 
     // Factory methods (cached, returns same pointer for same type)
     const PointerType*  get_pointer_type(const Type *pointee);

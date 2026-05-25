@@ -14,6 +14,7 @@ IS                      ((u|U)|(u|U)?(l|L|ll|LL)|(l|L|ll|LL)(u|U))
 #include <string>
 #include <vector>
 #include "anode.h"
+#include "symbol_table.h"
 #include "parse.hh"
 #include "lexer.h"
 
@@ -22,6 +23,8 @@ void count(void);
 void comment(void);
 int column = 0;
 int line = 1;
+static int _float_suffix = 0;  // set by lexer, exposed via get_float_suffix()
+extern "C" int get_float_suffix() { return _float_suffix; }
 #define LINE_LEN 1024
 char line_buf[LINE_LEN+1];
 int line_len = 0;
@@ -72,13 +75,10 @@ int line_len = 0;
 "while"                 { count(); return(WHILE); }
 
 {L}({L}|{D})*           { count();
-                                /* 
-                                        type vs variable name-ambiguity 
-                                        handled by lookup Symbol-Table
-                                        so, we need a declcontext;
-                                */
                                 yylval.id = strdup(yytext);
-
+                                // Check if this identifier is a typedef name
+                                if (g_symbol_table && g_symbol_table->is_typedef_name(yytext))
+                                        return(TYPE_NAME);
                                 return(IDENTIFIER);
                         }
 0[xX]{H}+{IS}?          { count(); return(CONSTANT); }
@@ -89,13 +89,15 @@ int line_len = 0;
                         }
 L?'(\\.|[^\\'\n])+'     { count(); return(CONSTANT); }
 
-{D}+{E}{FS}?            { count(); return(CONSTANT); }
-{D}*"."{D}+({E})?{FS}?  { count(); 
-//				yylval.fnum = atof(yytext);
-				return(CONSTANT); }
-{D}+"."{D}*({E})?{FS}?  { count(); 
-//				yylval.fnum = atof(yytext);
-				return(CONSTANT); }
+{D}+{E}[lL]              { count(); yylval.fnum = atof(yytext); _float_suffix = 0; return(CONSTANT_FLOAT); }
+{D}+{E}[fF]              { count(); yylval.fnum = atof(yytext); _float_suffix = 1; return(CONSTANT_FLOAT); }
+{D}+{E}                  { count(); yylval.fnum = atof(yytext); _float_suffix = 0; return(CONSTANT_FLOAT); }
+{D}*"."{D}+({E})?[fF]    { count(); yylval.fnum = atof(yytext); _float_suffix = 1; return(CONSTANT_FLOAT); }
+{D}*"."{D}+({E})?[lL]    { count(); yylval.fnum = atof(yytext); _float_suffix = 0; return(CONSTANT_FLOAT); }
+{D}*"."{D}+({E})?        { count(); yylval.fnum = atof(yytext); _float_suffix = 0; return(CONSTANT_FLOAT); }
+{D}+"."{D}*({E})?[fF]    { count(); yylval.fnum = atof(yytext); _float_suffix = 1; return(CONSTANT_FLOAT); }
+{D}+"."{D}*({E})?[lL]    { count(); yylval.fnum = atof(yytext); _float_suffix = 0; return(CONSTANT_FLOAT); }
+{D}+"."{D}*({E})?        { count(); yylval.fnum = atof(yytext); _float_suffix = 0; return(CONSTANT_FLOAT); }
 0[xX]{H}+{P}{FS}?               { count(); return(CONSTANT); }
 0[xX]{H}*"."{H}+({P})?{FS}?     { count(); return(CONSTANT); }
 0[xX]{H}+"."{H}*({P})?{FS}?     { count(); return(CONSTANT); }

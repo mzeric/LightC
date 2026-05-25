@@ -123,6 +123,7 @@ void build_bb_use_def(basic_block_t *b) {
 
     for (anode stmt_list = b->entry; stmt_list; stmt_list = ANODE_CHAIN(stmt_list)){
         anode stmt = ANODE_VALUE(stmt_list);
+        if(!stmt) continue;
         printf("dfa %d epxr: %s\n", b->index, anode_code_name(anode_code(stmt)));
 
 
@@ -253,6 +254,7 @@ void compute_stmt_live(bb_t *b){
     */
     live_set_t lp = start_live;
     for (anode stmt = b->entry; stmt; stmt = ANODE_CHAIN(stmt)){
+        if(!ANODE_VALUE(stmt)) continue;
         live_set_t l_use, l_def;
 
         get_all_var(stmt, b, l_use, l_def);
@@ -490,6 +492,7 @@ int compute_ssa_defs_uses(basic_block_t *start, basic_block_t *end){
 
         for (anode stmt_list = b->entry; stmt_list; stmt_list = ANODE_CHAIN(stmt_list)){
             anode stmt = ANODE_VALUE(stmt_list);
+            if(!stmt) continue;
 
             get_all_var_pair(stmt, -1, b, s_uses, s_defs);
         }

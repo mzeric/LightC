@@ -4,15 +4,22 @@
 
 #include "semantic.h"
 #include "anode.h"
+#include "symbol_table.h"
 #include <cstdio>
 #include <cassert>
 #include <cstring>
 
 // Globals defined in parse.y — provide stubs for unit tests
 anode global_space;
-anode current_declspaces;
-anode declspace_stack;
 anode top_ast_node;
+
+// Initialize symbol table at file scope (before global test constructors)
+static SymbolTable _test_symbol_table;
+static bool _init_st = []() {
+    g_symbol_table = &_test_symbol_table;
+    g_symbol_table->push_scope();
+    return true;
+}();
 
 // Stubs
 void c_parse_init(void) {}
@@ -46,39 +53,30 @@ using namespace lightc;
 
 static TypeContext ctx;
 
-// Helper: create an int variable declaration with type_info set
+// Helper: create an int variable declaration
 static anode make_int_var(const char *name) {
-    anode_type *spec = new anode_type(INTEGER_TYPE);
-    spec->type_info = ctx.int_ty;
     anode_decl *d = new anode_decl();
     d->name = new anode_identifier(name);
     d->code = VAR_DECL;
-    ANODE_TYPE(d) = spec;
-    d->type_info = ctx.int_ty;
+    d->type = ctx.int_ty;
     return d;
 }
 
 // Helper: create a char variable declaration
 static anode make_char_var(const char *name) {
-    anode_type *spec = new anode_type(CHAR_TYPE);
-    spec->type_info = ctx.char_ty;
     anode_decl *d = new anode_decl();
     d->name = new anode_identifier(name);
     d->code = VAR_DECL;
-    ANODE_TYPE(d) = spec;
-    d->type_info = ctx.char_ty;
+    d->type = ctx.char_ty;
     return d;
 }
 
 // Helper: create a pointer variable declaration
 static anode make_ptr_var(const char *name, const Type *pointee) {
-    anode_type *spec = new anode_type(POINTER_TYPE);
-    spec->type_info = ctx.get_pointer_type(pointee);
     anode_decl *d = new anode_decl();
     d->name = new anode_identifier(name);
     d->code = VAR_DECL;
-    ANODE_TYPE(d) = spec;
-    d->type_info = spec->type_info;
+    d->type = ctx.get_pointer_type(pointee);
     return d;
 }
 
@@ -106,14 +104,14 @@ static anode make_cmp(int code, anode lhs, anode rhs) {
 
 TEST(integer_cst_inference) {
     anode cst = make_int_cst(42);
-    ASSERT_EQ(cst->type_info, nullptr); // not yet analyzed
+    ASSERT_EQ(cst->type, nullptr); // not yet analyzed
 
     SemanticAnalyzer sema(&ctx);
     sema.analyze(cst);
 
-    ASSERT_NE(cst->type_info, nullptr);
-    ASSERT_TRUE(cst->type_info->is_integer());
-    ASSERT_EQ(cst->type_info, ctx.int_ty);
+    ASSERT_NE(cst->type, nullptr);
+    ASSERT_TRUE(cst->type->is_integer());
+    ASSERT_EQ(cst->type, ctx.int_ty);
 }
 
 TEST(integer_cst_zero) {
@@ -121,21 +119,21 @@ TEST(integer_cst_zero) {
     SemanticAnalyzer sema(&ctx);
     sema.analyze(cst);
 
-    ASSERT_EQ(cst->type_info, ctx.int_ty);
+    ASSERT_EQ(cst->type, ctx.int_ty);
 }
 
 // ── String constant type inference ─────────────────────────────────
 
 TEST(string_cst_inference) {
     anode str = make_str_cst("hello");
-    ASSERT_EQ(str->type_info, nullptr);
+    ASSERT_EQ(str->type, nullptr);
 
     SemanticAnalyzer sema(&ctx);
     sema.analyze(str);
 
-    ASSERT_NE(str->type_info, nullptr);
-    ASSERT_TRUE(str->type_info->is_pointer());
-    auto *pt = static_cast<const PointerType*>(str->type_info);
+    ASSERT_NE(str->type, nullptr);
+    ASSERT_TRUE(str->type->is_pointer());
+    auto *pt = static_cast<const PointerType*>(str->type);
     ASSERT_EQ(pt->pointee(), ctx.char_ty);
 }
 
@@ -143,28 +141,28 @@ TEST(string_cst_inference) {
 
 TEST(var_type_propagation) {
     anode var = make_int_var("x");
-    ASSERT_EQ(var->type_info, ctx.int_ty);
+    ASSERT_EQ(var->type, ctx.int_ty);
 
     SemanticAnalyzer sema(&ctx);
     sema.analyze(var);
 
     // Type should still be int
-    ASSERT_EQ(var->type_info, ctx.int_ty);
+    ASSERT_EQ(var->type, ctx.int_ty);
 }
 
 TEST(char_var_type) {
     anode var = make_char_var("c");
     SemanticAnalyzer sema(&ctx);
     sema.analyze(var);
-    ASSERT_EQ(var->type_info, ctx.char_ty);
+    ASSERT_EQ(var->type, ctx.char_ty);
 }
 
 TEST(ptr_var_type) {
     anode var = make_ptr_var("p", ctx.int_ty);
     SemanticAnalyzer sema(&ctx);
     sema.analyze(var);
-    ASSERT_TRUE(var->type_info->is_pointer());
-    auto *pt = static_cast<const PointerType*>(var->type_info);
+    ASSERT_TRUE(var->type->is_pointer());
+    auto *pt = static_cast<const PointerType*>(var->type);
     ASSERT_EQ(pt->pointee(), ctx.int_ty);
 }
 
@@ -178,8 +176,8 @@ TEST(binary_plus_ints) {
     SemanticAnalyzer sema(&ctx);
     sema.analyze(sum);
 
-    ASSERT_NE(sum->type_info, nullptr);
-    ASSERT_EQ(sum->type_info, ctx.int_ty);
+    ASSERT_NE(sum->type, nullptr);
+    ASSERT_EQ(sum->type, ctx.int_ty);
 }
 
 TEST(binary_minus_ints) {
@@ -190,7 +188,7 @@ TEST(binary_minus_ints) {
     SemanticAnalyzer sema(&ctx);
     sema.analyze(diff);
 
-    ASSERT_EQ(diff->type_info, ctx.int_ty);
+    ASSERT_EQ(diff->type, ctx.int_ty);
 }
 
 TEST(binary_mult_ints) {
@@ -201,7 +199,7 @@ TEST(binary_mult_ints) {
     SemanticAnalyzer sema(&ctx);
     sema.analyze(prod);
 
-    ASSERT_EQ(prod->type_info, ctx.int_ty);
+    ASSERT_EQ(prod->type, ctx.int_ty);
 }
 
 TEST(binary_div_ints) {
@@ -212,7 +210,7 @@ TEST(binary_div_ints) {
     SemanticAnalyzer sema(&ctx);
     sema.analyze(quot);
 
-    ASSERT_EQ(quot->type_info, ctx.int_ty);
+    ASSERT_EQ(quot->type, ctx.int_ty);
 }
 
 TEST(binary_mod_ints) {
@@ -223,7 +221,7 @@ TEST(binary_mod_ints) {
     SemanticAnalyzer sema(&ctx);
     sema.analyze(rem);
 
-    ASSERT_EQ(rem->type_info, ctx.int_ty);
+    ASSERT_EQ(rem->type, ctx.int_ty);
 }
 
 // ── Mixed type binary operations (usual arithmetic conversion) ─────
@@ -237,7 +235,7 @@ TEST(binary_int_plus_char) {
     sema.analyze(sum);
 
     // Result should be int (char promoted to int)
-    ASSERT_EQ(sum->type_info, ctx.int_ty);
+    ASSERT_EQ(sum->type, ctx.int_ty);
     // The char operand should have a conversion inserted
     ASSERT_EQ(ANODE_CODE(ANODE_OPERAND(sum, 1)), CONVERT_EXPR);
 }
@@ -251,7 +249,7 @@ TEST(binary_char_plus_char) {
     sema.analyze(sum);
 
     // Both chars promoted to int, result is int
-    ASSERT_EQ(sum->type_info, ctx.int_ty);
+    ASSERT_EQ(sum->type, ctx.int_ty);
 }
 
 // ── Comparison type inference ──────────────────────────────────────
@@ -265,7 +263,7 @@ TEST(comparison_lt) {
     sema.analyze(cmp);
 
     // Comparisons always return int in C
-    ASSERT_EQ(cmp->type_info, ctx.int_ty);
+    ASSERT_EQ(cmp->type, ctx.int_ty);
 }
 
 TEST(comparison_eq) {
@@ -276,7 +274,7 @@ TEST(comparison_eq) {
     SemanticAnalyzer sema(&ctx);
     sema.analyze(cmp);
 
-    ASSERT_EQ(cmp->type_info, ctx.int_ty);
+    ASSERT_EQ(cmp->type, ctx.int_ty);
 }
 
 TEST(comparison_ne) {
@@ -287,7 +285,7 @@ TEST(comparison_ne) {
     SemanticAnalyzer sema(&ctx);
     sema.analyze(cmp);
 
-    ASSERT_EQ(cmp->type_info, ctx.int_ty);
+    ASSERT_EQ(cmp->type, ctx.int_ty);
 }
 
 TEST(comparison_gt) {
@@ -298,7 +296,7 @@ TEST(comparison_gt) {
     SemanticAnalyzer sema(&ctx);
     sema.analyze(cmp);
 
-    ASSERT_EQ(cmp->type_info, ctx.int_ty);
+    ASSERT_EQ(cmp->type, ctx.int_ty);
 }
 
 // ── Pointer arithmetic ─────────────────────────────────────────────
@@ -312,7 +310,7 @@ TEST(pointer_plus_int) {
     sema.analyze(sum);
 
     // pointer + int → pointer
-    ASSERT_TRUE(sum->type_info->is_pointer());
+    ASSERT_TRUE(sum->type->is_pointer());
 }
 
 TEST(pointer_minus_int) {
@@ -323,7 +321,7 @@ TEST(pointer_minus_int) {
     SemanticAnalyzer sema(&ctx);
     sema.analyze(diff);
 
-    ASSERT_TRUE(diff->type_info->is_pointer());
+    ASSERT_TRUE(diff->type->is_pointer());
 }
 
 TEST(pointer_minus_pointer) {
@@ -335,7 +333,7 @@ TEST(pointer_minus_pointer) {
     sema.analyze(diff);
 
     // pointer - pointer → long (ptrdiff_t)
-    ASSERT_EQ(diff->type_info, ctx.long_ty);
+    ASSERT_EQ(diff->type, ctx.long_ty);
 }
 
 // ── Assignment type checking ───────────────────────────────────────
@@ -348,7 +346,7 @@ TEST(assign_same_type) {
     SemanticAnalyzer sema(&ctx);
     sema.analyze(assign);
 
-    ASSERT_EQ(assign->type_info, ctx.int_ty);
+    ASSERT_EQ(assign->type, ctx.int_ty);
     ASSERT_EQ(sema.error_count(), 0);
 }
 
@@ -361,7 +359,7 @@ TEST(assign_int_to_char_inserts_conversion) {
     sema.analyze(assign);
 
     // Should insert a conversion for the RHS
-    ASSERT_EQ(assign->type_info, ctx.char_ty);
+    ASSERT_EQ(assign->type, ctx.char_ty);
     ASSERT_EQ(ANODE_CODE(ANODE_OPERAND(assign, 1)), CONVERT_EXPR);
     ASSERT_EQ(sema.error_count(), 0);
 }
@@ -374,7 +372,7 @@ TEST(assign_char_to_int_inserts_conversion) {
     SemanticAnalyzer sema(&ctx);
     sema.analyze(assign);
 
-    ASSERT_EQ(assign->type_info, ctx.int_ty);
+    ASSERT_EQ(assign->type, ctx.int_ty);
     ASSERT_EQ(ANODE_CODE(ANODE_OPERAND(assign, 1)), CONVERT_EXPR);
     ASSERT_EQ(sema.error_count(), 0);
 }
@@ -387,7 +385,7 @@ TEST(assign_constant_to_var) {
     SemanticAnalyzer sema(&ctx);
     sema.analyze(assign);
 
-    ASSERT_EQ(assign->type_info, ctx.int_ty);
+    ASSERT_EQ(assign->type, ctx.int_ty);
     ASSERT_EQ(sema.error_count(), 0);
 }
 
@@ -400,8 +398,8 @@ TEST(addr_expr) {
     SemanticAnalyzer sema(&ctx);
     sema.analyze(addr);
 
-    ASSERT_TRUE(addr->type_info->is_pointer());
-    auto *pt = static_cast<const PointerType*>(addr->type_info);
+    ASSERT_TRUE(addr->type->is_pointer());
+    auto *pt = static_cast<const PointerType*>(addr->type);
     ASSERT_EQ(pt->pointee(), ctx.int_ty);
 }
 
@@ -412,7 +410,7 @@ TEST(indirect_ref) {
     SemanticAnalyzer sema(&ctx);
     sema.analyze(deref);
 
-    ASSERT_EQ(deref->type_info, ctx.int_ty);
+    ASSERT_EQ(deref->type, ctx.int_ty);
 }
 
 TEST(indirect_ref_non_pointer_error) {
@@ -435,7 +433,7 @@ TEST(postincrement) {
     SemanticAnalyzer sema(&ctx);
     sema.analyze(post);
 
-    ASSERT_EQ(post->type_info, ctx.int_ty);
+    ASSERT_EQ(post->type, ctx.int_ty);
 }
 
 TEST(postdecrement) {
@@ -446,7 +444,7 @@ TEST(postdecrement) {
     SemanticAnalyzer sema(&ctx);
     sema.analyze(post);
 
-    ASSERT_EQ(post->type_info, ctx.int_ty);
+    ASSERT_EQ(post->type, ctx.int_ty);
 }
 
 TEST(preincrement) {
@@ -457,7 +455,7 @@ TEST(preincrement) {
     SemanticAnalyzer sema(&ctx);
     sema.analyze(pre);
 
-    ASSERT_EQ(pre->type_info, ctx.int_ty);
+    ASSERT_EQ(pre->type, ctx.int_ty);
 }
 
 // ── Bitwise operations ─────────────────────────────────────────────
@@ -470,7 +468,7 @@ TEST(bit_and) {
     SemanticAnalyzer sema(&ctx);
     sema.analyze(expr);
 
-    ASSERT_EQ(expr->type_info, ctx.int_ty);
+    ASSERT_EQ(expr->type, ctx.int_ty);
 }
 
 TEST(bit_or) {
@@ -481,7 +479,7 @@ TEST(bit_or) {
     SemanticAnalyzer sema(&ctx);
     sema.analyze(expr);
 
-    ASSERT_EQ(expr->type_info, ctx.int_ty);
+    ASSERT_EQ(expr->type, ctx.int_ty);
 }
 
 TEST(bit_xor) {
@@ -492,7 +490,7 @@ TEST(bit_xor) {
     SemanticAnalyzer sema(&ctx);
     sema.analyze(expr);
 
-    ASSERT_EQ(expr->type_info, ctx.int_ty);
+    ASSERT_EQ(expr->type, ctx.int_ty);
 }
 
 // ── Logical operations ─────────────────────────────────────────────
@@ -505,7 +503,7 @@ TEST(logical_and) {
     SemanticAnalyzer sema(&ctx);
     sema.analyze(expr);
 
-    ASSERT_EQ(expr->type_info, ctx.int_ty);
+    ASSERT_EQ(expr->type, ctx.int_ty);
 }
 
 TEST(logical_or) {
@@ -516,7 +514,7 @@ TEST(logical_or) {
     SemanticAnalyzer sema(&ctx);
     sema.analyze(expr);
 
-    ASSERT_EQ(expr->type_info, ctx.int_ty);
+    ASSERT_EQ(expr->type, ctx.int_ty);
 }
 
 // ── CONVERT_EXPR passthrough ───────────────────────────────────────
@@ -524,12 +522,12 @@ TEST(logical_or) {
 TEST(convert_passthrough) {
     anode inner = make_int_var("x");
     anode conv = build1(CONVERT_EXPR, NULL, inner);
-    conv->type_info = ctx.long_ty;
+    conv->type = ctx.long_ty;
 
     SemanticAnalyzer sema(&ctx);
     sema.analyze(conv);
 
-    ASSERT_EQ(conv->type_info, ctx.long_ty);
+    ASSERT_EQ(conv->type, ctx.long_ty);
 }
 
 // ── Nested expressions ─────────────────────────────────────────────
@@ -545,8 +543,8 @@ TEST(nested_arithmetic) {
     SemanticAnalyzer sema(&ctx);
     sema.analyze(prod);
 
-    ASSERT_EQ(prod->type_info, ctx.int_ty);
-    ASSERT_EQ(sum->type_info, ctx.int_ty);
+    ASSERT_EQ(prod->type, ctx.int_ty);
+    ASSERT_EQ(sum->type, ctx.int_ty);
 }
 
 TEST(nested_mixed) {
@@ -560,7 +558,7 @@ TEST(nested_mixed) {
     SemanticAnalyzer sema(&ctx);
     sema.analyze(prod);
 
-    ASSERT_EQ(prod->type_info, ctx.int_ty);
+    ASSERT_EQ(prod->type, ctx.int_ty);
 }
 
 // ── Null/empty handling ────────────────────────────────────────────
@@ -587,7 +585,7 @@ TEST(if_stmt) {
     SemanticAnalyzer sema(&ctx);
     sema.analyze(if_stmt);
 
-    ASSERT_EQ(cond->type_info, ctx.int_ty);
+    ASSERT_EQ(cond->type, ctx.int_ty);
     ASSERT_EQ(sema.error_count(), 0);
 }
 
@@ -599,7 +597,7 @@ TEST(while_stmt) {
     SemanticAnalyzer sema(&ctx);
     sema.analyze(while_stmt);
 
-    ASSERT_EQ(cond->type_info, ctx.int_ty);
+    ASSERT_EQ(cond->type, ctx.int_ty);
     ASSERT_EQ(sema.error_count(), 0);
 }
 
@@ -610,7 +608,7 @@ TEST(return_stmt) {
     SemanticAnalyzer sema(&ctx);
     sema.analyze(ret);
 
-    ASSERT_EQ(val->type_info, ctx.int_ty);
+    ASSERT_EQ(val->type, ctx.int_ty);
 }
 
 TEST(return_null) {
@@ -631,21 +629,17 @@ TEST(expr_stmt) {
     SemanticAnalyzer sema(&ctx);
     sema.analyze(stmt);
 
-    ASSERT_EQ(expr->type_info, ctx.int_ty);
+    ASSERT_EQ(expr->type, ctx.int_ty);
 }
 
 // ── Declaration with initializer ───────────────────────────────────
 
 TEST(decl_with_init) {
     // int x = 42;
-    anode_type *spec = new anode_type(INTEGER_TYPE);
-    spec->type_info = ctx.int_ty;
-
     anode_decl *var = new anode_decl();
     var->name = new anode_identifier("x");
     var->code = VAR_DECL;
-    ANODE_TYPE(var) = spec;
-    var->type_info = ctx.int_ty;
+    var->type = ctx.int_ty;
     var->initial = make_int_cst(42);
 
     anode decl_list = build_list(NULL, var);
@@ -654,21 +648,17 @@ TEST(decl_with_init) {
     SemanticAnalyzer sema(&ctx);
     sema.analyze(decl_stmt);
 
-    ASSERT_EQ(var->type_info, ctx.int_ty);
-    ASSERT_EQ(var->initial->type_info, ctx.int_ty);
+    ASSERT_EQ(var->type, ctx.int_ty);
+    ASSERT_EQ(var->initial->type, ctx.int_ty);
     ASSERT_EQ(sema.error_count(), 0);
 }
 
 TEST(decl_char_with_int_init) {
     // char c = 65;  (should insert conversion)
-    anode_type *spec = new anode_type(CHAR_TYPE);
-    spec->type_info = ctx.char_ty;
-
     anode_decl *var = new anode_decl();
     var->name = new anode_identifier("c");
     var->code = VAR_DECL;
-    ANODE_TYPE(var) = spec;
-    var->type_info = ctx.char_ty;
+    var->type = ctx.char_ty;
     var->initial = make_int_cst(65);
 
     anode decl_list = build_list(NULL, var);
@@ -679,7 +669,7 @@ TEST(decl_char_with_int_init) {
 
     // Initializer should have conversion inserted
     ASSERT_EQ(ANODE_CODE(var->initial), CONVERT_EXPR);
-    ASSERT_EQ(var->initial->type_info, ctx.char_ty);
+    ASSERT_EQ(var->initial->type, ctx.char_ty);
 }
 
 // ── Main ───────────────────────────────────────────────────────────

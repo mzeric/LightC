@@ -5,6 +5,8 @@
 #include "machine_insn.h"
 #include "ra.h"
 
+class TargetABI;
+
 // ── Instruction Selection: IR → MachineFunction ─────────────────────
 
 class InstructionSelector {
@@ -12,7 +14,10 @@ public:
     virtual ~InstructionSelector() = default;
     virtual void select(basic_block_t *start, LocationManager &locs,
                         MachineFunction &mf) = 0;
+    virtual void set_abi(TargetABI *abi) { abi_ = abi; }
     virtual const char *name() const = 0;
+protected:
+    TargetABI *abi_ = nullptr;
 };
 
 // ── Code Emission: MachineFunction → assembly ───────────────────────
@@ -21,7 +26,10 @@ class CodeEmitter {
 public:
     virtual ~CodeEmitter() = default;
     virtual void emit(MachineFunction &mf, MFRegisterAllocator *ra) = 0;
+    virtual void set_abi(TargetABI *abi) { abi_ = abi; }
     virtual const char *name() const = 0;
+protected:
+    TargetABI *abi_ = nullptr;
 };
 
 // ── Backend Pipeline ────────────────────────────────────────────────
@@ -39,13 +47,16 @@ class BackendPipeline {
 public:
     BackendPipeline(InstructionSelector *isel,
                     MFRegisterAllocator *ra,
-                    CodeEmitter *emitter);
-    void run(basic_block_t *start);
+                    CodeEmitter *emitter,
+                    TargetABI *abi);
+    void run(basic_block_t *start, const char *func_name = "main",
+             anode func_params = NULL);
 
 private:
     InstructionSelector  *isel_;
     MFRegisterAllocator  *ra_;
     CodeEmitter          *emitter_;
+    TargetABI            *abi_;
     LocationManager       locs_;
 };
 

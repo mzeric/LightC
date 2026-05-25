@@ -122,12 +122,12 @@ anode create_tmp_var_name(const char *prefix) {
     return var;
 }
 
-anode create_tmp_var_raw(anode type, const char *prefix) {
+anode create_tmp_var_raw(const lightc::Type *type, const char *prefix) {
     return build_decl(VAR_DECL, create_tmp_var_name(prefix), type);
 }
 
 anode create_tmp_var(anode val) {
-    anode type = ANODE_TYPE(val);
+    const lightc::Type *type = val->type;
     if (anode_code(val) == IR_SSA_NAME)
         val = ((anode_ssa_name*)val)->var;
     const char *name = "T";
@@ -162,13 +162,13 @@ void lower_seq_add(anode_seq *dst, anode_seq src) {
 
 static anode make_zero() {
     anode_int_cst *zero = new anode_int_cst(0);
-    ANODE_TYPE(zero) = new anode_type(INTEGER_TYPE);
+    zero->type = g_type_ctx ? g_type_ctx->int_ty : nullptr;
     return zero;
 }
 
 static anode make_int_cst(int val) {
     anode_int_cst *cst = new anode_int_cst(val);
-    ANODE_TYPE(cst) = new anode_type(INTEGER_TYPE);
+    cst->type = g_type_ctx ? g_type_ctx->int_ty : nullptr;
     return cst;
 }
 
@@ -176,12 +176,12 @@ static anode make_int_cst(int val) {
 
 int get_elem_size(anode base) {
     int elem_size = 4; // default: int
-    if (base->type_info && base->type_info->is_array()) {
-        auto *arr = static_cast<const lightc::ArrayType*>(base->type_info);
+    if (base->type && base->type->is_array()) {
+        auto *arr = static_cast<const lightc::ArrayType*>(base->type);
         if (arr->element())
             elem_size = arr->element()->size();
-    } else if (base->type_info && base->type_info->is_pointer()) {
-        auto *pt = static_cast<const lightc::PointerType*>(base->type_info);
+    } else if (base->type && base->type->is_pointer()) {
+        auto *pt = static_cast<const lightc::PointerType*>(base->type);
         if (pt->pointee())
             elem_size = pt->pointee()->size();
     }
@@ -194,8 +194,8 @@ int get_field_offset(anode base, anode field_name) {
     if (field_name && ANODE_CODE(field_name) == IDENTIFIER_NODE)
         fname = IDENTIFIER_POINTER(field_name);
     if (!fname) return 0;
-    if (base->type_info && base->type_info->is_struct()) {
-        auto *st = static_cast<const lightc::StructType*>(base->type_info);
+    if (base->type && base->type->is_struct()) {
+        auto *st = static_cast<const lightc::StructType*>(base->type);
         auto *fd = st->find_field(fname);
         if (fd) return fd->offset;
     }
@@ -209,8 +209,8 @@ int get_arrow_offset(anode expr) {
     if (field_name && ANODE_CODE(field_name) == IDENTIFIER_NODE)
         fname = IDENTIFIER_POINTER(field_name);
     if (!fname) return 0;
-    if (base->type_info && base->type_info->is_pointer()) {
-        auto *pt = static_cast<const lightc::PointerType*>(base->type_info);
+    if (base->type && base->type->is_pointer()) {
+        auto *pt = static_cast<const lightc::PointerType*>(base->type);
         if (pt->pointee() && pt->pointee()->is_struct()) {
             auto *st = static_cast<const lightc::StructType*>(pt->pointee());
             auto *fd = st->find_field(fname);
@@ -224,8 +224,14 @@ int get_arrow_offset(anode expr) {
 
 anode emit_tmp(anode value, anode_seq *pre) {
     anode tmp = create_tmp_var(value);
+    // Propagate type from value to temp if not already set
+    if (!tmp->type && value->type)
+        tmp->type = value->type;
+    // Ensure value also has type
+    if (!value->type && tmp->type)
+        value->type = tmp->type;
     anode init = build_stmt(INIT_EXPR, tmp, value);
-    ANODE_TYPE(init) = ANODE_TYPE(tmp);
+    init->type = tmp->type;
     lower_and_add(init, pre);
     return tmp;
 }
@@ -254,16 +260,16 @@ anode lower_address(anode base, anode_seq *pre) {
 static anode build_scaled_addr(anode base, anode index, int elem_size, anode_seq *pre) {
     if (elem_size == 1) {
         anode addr = build_stmt(PLUS_EXPR, base, index);
-        ANODE_TYPE(addr) = ANODE_TYPE(base);
+        addr->type = base->type;
         return emit_tmp(addr, pre);
     }
     anode scale = make_int_cst(elem_size);
     anode scaled = build_stmt(MULT_EXPR, index, scale);
-    ANODE_TYPE(scaled) = ANODE_TYPE(index);
+    scaled->type = index->type;
     scaled = emit_tmp(scaled, pre);
 
     anode addr = build_stmt(PLUS_EXPR, base, scaled);
-    ANODE_TYPE(addr) = ANODE_TYPE(base);
+    addr->type = base->type;
     return emit_tmp(addr, pre);
 }
 
@@ -279,7 +285,7 @@ anode normalize_lhs(anode lhs, anode_seq *pre) {
     case INDIRECT_REF: {
         anode ptr = lower_rvalue(ANODE_OPERAND(lhs, 0), pre);
         anode mem = build_stmt(MEM_REF, ptr, make_zero());
-        ANODE_TYPE(mem) = ANODE_TYPE(lhs);
+        mem->type = lhs->type;
         return mem;
     }
     case ARRAY_REF: {
@@ -290,7 +296,7 @@ anode normalize_lhs(anode lhs, anode_seq *pre) {
         int elem_size = get_elem_size(base);
         anode addr = build_scaled_addr(base_addr, idx_val, elem_size, pre);
         anode mem = build_stmt(MEM_REF, addr, make_zero());
-        ANODE_TYPE(mem) = ANODE_TYPE(base);
+        mem->type = base->type;
         return mem;
     }
     case COMPONENT_REF: {
@@ -298,14 +304,14 @@ anode normalize_lhs(anode lhs, anode_seq *pre) {
         anode addr = lower_address(base, pre);
         int offset = get_field_offset(base, ANODE_OPERAND(lhs, 1));
         anode mem = build_stmt(MEM_REF, addr, make_int_cst(offset));
-        ANODE_TYPE(mem) = ANODE_TYPE(lhs);
+        mem->type = lhs->type;
         return mem;
     }
     case ARROW_EXPR: {
         anode ptr = lower_rvalue(ANODE_OPERAND(lhs, 0), pre);
         int offset = get_arrow_offset(lhs);
         anode mem = build_stmt(MEM_REF, ptr, make_int_cst(offset));
-        ANODE_TYPE(mem) = ANODE_TYPE(lhs);
+        mem->type = lhs->type;
         return mem;
     }
     case MEM_REF:
@@ -332,14 +338,14 @@ anode lower_rvalue(anode expr, anode_seq *pre) {
         int elem_size = get_elem_size(base);
         anode addr = build_scaled_addr(base_addr, idx_val, elem_size, pre);
         anode mem = build_stmt(MEM_REF, addr, make_zero());
-        ANODE_TYPE(mem) = ANODE_TYPE(base);
+        mem->type = base->type;
         return mem;
     }
     case INDIRECT_REF: {
         anode ptr = lower_rvalue(ANODE_OPERAND(expr, 0), pre);
         anode mem = build_stmt(MEM_REF, ptr, make_zero());
-        if (ANODE_TYPE(expr))
-            ANODE_TYPE(mem) = ANODE_TYPE(expr);
+        if (expr->type)
+            mem->type = expr->type;
         return mem;
     }
     case COMPONENT_REF: {
@@ -347,14 +353,14 @@ anode lower_rvalue(anode expr, anode_seq *pre) {
         anode addr = lower_address(base, pre);
         int offset = get_field_offset(base, ANODE_OPERAND(expr, 1));
         anode mem = build_stmt(MEM_REF, addr, make_int_cst(offset));
-        ANODE_TYPE(mem) = ANODE_TYPE(expr);
+        mem->type = expr->type;
         return mem;
     }
     case ARROW_EXPR: {
         anode ptr = lower_rvalue(ANODE_OPERAND(expr, 0), pre);
         int offset = get_arrow_offset(expr);
         anode mem = build_stmt(MEM_REF, ptr, make_int_cst(offset));
-        ANODE_TYPE(mem) = ANODE_TYPE(expr);
+        mem->type = expr->type;
         return mem;
     }
     case ADDR_EXPR: {
@@ -369,11 +375,11 @@ anode lower_rvalue(anode expr, anode_seq *pre) {
     }
     case NEGATE_EXPR: {
         anode val = lower_rvalue(ANODE_OPERAND(expr, 0), pre);
-        anode zero = make_zero();
-        ANODE_TYPE(zero) = ANODE_TYPE(val);
-        anode sub = build_stmt(MINUS_EXPR, zero, val);
-        ANODE_TYPE(sub) = ANODE_TYPE(expr);
-        return emit_tmp(sub, pre);
+        ANODE_OPERAND(expr, 0) = val;
+        // Propagate type from operand if expression doesn't have it
+        if (!expr->type && val)
+            expr->type = val->type;
+        return emit_tmp(expr, pre);
     }
     case MODIFY_EXPR: {
         lower_assign(expr, pre);
@@ -405,9 +411,19 @@ anode lower_rvalue(anode expr, anode_seq *pre) {
     }
     default: {
         char cls = anode_code_class(ANODE_CODE(expr));
-        if (cls == '1' || cls == '2' || cls == '<') {
+        if (cls == '1' || cls == '2' || cls == '<' || cls == 'e') {
             for (int i = 0; i < anode_code_length(ANODE_CODE(expr)); i++) {
                 ANODE_OPERAND(expr, i) = lower_rvalue(ANODE_OPERAND(expr, i), pre);
+            }
+            // Propagate type from operands if expression doesn't have it
+            if (!expr->type) {
+                for (int i = 0; i < anode_code_length(ANODE_CODE(expr)); i++) {
+                    anode op = ANODE_OPERAND(expr, i);
+                    if (op && op->type) {
+                        expr->type = op->type;
+                        break;
+                    }
+                }
             }
             return emit_tmp(expr, pre);
         }
@@ -427,7 +443,7 @@ void lower_assign(anode stmt, anode_seq *pre) {
 
     int code = ANODE_CODE(stmt);
     anode assign = build_stmt(code, norm_lhs, norm_rhs);
-    ANODE_TYPE(assign) = ANODE_TYPE(norm_lhs);
+    assign->type = norm_lhs->type;
     lower_and_add(assign, pre);
 }
 
@@ -524,20 +540,20 @@ void lower_self_mod_expr(anode expr, anode_seq *pre) {
         anode tmp = emit_tmp(old_val, pre);
 
         anode new_val = build_stmt(arith_code, tmp, rhs);
-        ANODE_TYPE(new_val) = ANODE_TYPE(norm_lval);
+        new_val->type = norm_lval->type;
         new_val = emit_tmp(new_val, pre);
 
         anode store = build_stmt(MODIFY_EXPR, norm_lval, new_val);
-        ANODE_TYPE(store) = ANODE_TYPE(norm_lval);
+        store->type = norm_lval->type;
         lower_and_add(store, pre);
     } else {
         anode old_val = lower_rvalue(norm_lval, pre);
         anode new_val = build_stmt(arith_code, old_val, rhs);
-        ANODE_TYPE(new_val) = ANODE_TYPE(norm_lval);
+        new_val->type = norm_lval->type;
         new_val = emit_tmp(new_val, pre);
 
         anode store = build_stmt(MODIFY_EXPR, norm_lval, new_val);
-        ANODE_TYPE(store) = ANODE_TYPE(norm_lval);
+        store->type = norm_lval->type;
         lower_and_add(store, pre);
     }
 }
@@ -560,10 +576,145 @@ void lower_block(basic_block_t *block, anode_seq *ret_seq) {
 }
 
 void lower_bb(basic_block_t *b) {
+    // lower-pre: runs before SSA. Linearizes nested expressions,
+    // expands self-modifying ops (i++), creates temporaries.
+    // Output replaces b->entry so SSA processes the lowered IR.
     basic_block_t *t;
     for (t = b; t != EXIT_BLOCK_PTR; t = t->next) {
         anode_seq ret = NULL;
         lower_block(t, &ret);
-        t->lower_ir = ret;
+        t->entry = ret;
+    }
+}
+
+// ════════════════════════════════════════════════════════════════════════
+//  lower-a: SSA-preserving structural normalization
+//  Runs after SSA construction, before SSA deconstruction.
+//  Converts ARRAY_REF, INDIRECT_REF, COMPONENT_REF, ARROW_EXPR → MEM_REF.
+//  Does NOT create temporaries — preserves SSA invariants.
+// ════════════════════════════════════════════════════════════════════════
+
+// build_mem_ref_from_array: ARRAY_REF[base, index] → MEM_REF[ADDR_EXPR(base) + index*elem_size, 0]
+static anode build_mem_ref_from_array(anode array_ref) {
+    anode base = ANODE_OPERAND(array_ref, 0);
+    anode index = ANODE_OPERAND(array_ref, 1);
+    int elem_size = get_elem_size(base);
+
+    // build_addr_expr already sets pointer type
+    anode addr = build_addr_expr(base);
+
+    if (elem_size != 1) {
+        anode scale = make_int_cst(elem_size);
+        anode scaled = build_stmt(MULT_EXPR, index, scale);
+        scaled->type = index->type;
+        anode sum = build_stmt(PLUS_EXPR, addr, scaled);
+        sum->type = addr->type;
+        addr = sum;
+    } else {
+        anode sum = build_stmt(PLUS_EXPR, addr, index);
+        sum->type = addr->type;
+        addr = sum;
+    }
+
+    anode mem = build_stmt(MEM_REF, addr, make_zero());
+    mem->type = array_ref->type;
+    return mem;
+}
+
+// normalize_expr: recursively normalize an expression tree (no temporaries)
+static anode normalize_expr(anode expr) {
+    if (!expr) return NULL;
+
+    switch (ANODE_CODE(expr)) {
+    case ARRAY_REF: {
+        ANODE_OPERAND(expr, 0) = normalize_expr(ANODE_OPERAND(expr, 0));
+        ANODE_OPERAND(expr, 1) = normalize_expr(ANODE_OPERAND(expr, 1));
+        return build_mem_ref_from_array(expr);
+    }
+    case INDIRECT_REF: {
+        anode ptr = normalize_expr(ANODE_OPERAND(expr, 0));
+        anode mem = build_stmt(MEM_REF, ptr, make_zero());
+        if (expr->type)
+            mem->type = expr->type;
+        return mem;
+    }
+    case COMPONENT_REF: {
+        anode base = ANODE_OPERAND(expr, 0);
+        int offset = get_field_offset(base, ANODE_OPERAND(expr, 1));
+        anode norm_base = normalize_expr(base);
+        anode addr = build_addr_expr(norm_base);
+        anode mem = build_stmt(MEM_REF, addr, make_int_cst(offset));
+        mem->type = expr->type;
+        return mem;
+    }
+    case ARROW_EXPR: {
+        anode ptr = normalize_expr(ANODE_OPERAND(expr, 0));
+        int offset = get_arrow_offset(expr);
+        anode mem = build_stmt(MEM_REF, ptr, make_int_cst(offset));
+        mem->type = expr->type;
+        return mem;
+    }
+    case NEGATE_EXPR: {
+        ANODE_OPERAND(expr, 0) = normalize_expr(ANODE_OPERAND(expr, 0));
+        return expr;
+    }
+    case ADDR_EXPR: {
+        ANODE_OPERAND(expr, 0) = normalize_expr(ANODE_OPERAND(expr, 0));
+        return expr;
+    }
+    default: {
+        int len = anode_code_length(ANODE_CODE(expr));
+        for (int i = 0; i < len; i++) {
+            ANODE_OPERAND(expr, i) = normalize_expr(ANODE_OPERAND(expr, i));
+        }
+        return expr;
+    }
+    }
+}
+
+// normalize_stmt: normalize a single statement in-place
+static void normalize_stmt(anode stmt) {
+    if (!stmt) return;
+    switch (ANODE_CODE(stmt)) {
+    case MODIFY_EXPR:
+    case INIT_EXPR:
+        ANODE_OPERAND(stmt, 1) = normalize_expr(ANODE_OPERAND(stmt, 1));
+        break;
+    case DECL_STMT: {
+        // Normalize initializers in each VAR_DECL
+        anode decl_list = ANODE_OPERAND(stmt, 0);
+        for (anode d = ANODE_VALUE(decl_list); d; d = ANODE_CHAIN(d)) {
+            anode var = d;
+            if (anode_code(d) == IR_SSA_NAME)
+                var = ((anode_ssa_name*)d)->var;
+            if (anode_code(var) == VAR_DECL) {
+                anode_decl *vd = (anode_decl*)var;
+                if (vd->initial)
+                    vd->initial = normalize_expr(vd->initial);
+            }
+        }
+        break;
+    }
+    case RETURN_EXPR:
+    case RETURN_STMT:
+        if (ANODE_OPERAND(stmt, 0))
+            ANODE_OPERAND(stmt, 0) = normalize_expr(ANODE_OPERAND(stmt, 0));
+        break;
+    default:
+        break;
+    }
+}
+
+// lower_normalize: lower-a entry point — normalize all BBs after SSA
+void lower_normalize(basic_block_t *start) {
+    for (basic_block_t *bb = start; bb != EXIT_BLOCK_PTR; bb = bb->next) {
+        for (anode expr = bb->entry; expr; expr = ANODE_CHAIN(expr)) {
+            anode stmt = ANODE_VALUE(expr);
+            if (stmt)
+                fprintf(stderr, "[lower-a] bb=%s stmt=%s\n",
+                        bb->comment ? bb->comment : "?",
+                        anode_code_name(ANODE_CODE(stmt)));
+            normalize_stmt(stmt);
+        }
     }
 }

@@ -94,10 +94,18 @@ public:
 
     int stack_slots() const { return num_spill_slots_; }
 
+    // Query: vreg uses XMM register
+    virtual bool is_fp_vreg(int vreg) const = 0;
+
 protected:
     int num_spill_slots_ = 0;
-    static const int NUM_REGS = 4; // %eax, %ebx, %ecx, %edx
-    static const char* preg_names[4];
+    // Caller-saved x86-64 GPRs (excluding %rbp/%rsp which are reserved)
+    // %rbx, %r12-r15 are callee-saved but we save them in prologue
+    static const int NUM_GPR_REGS = 14;
+    static const int NUM_XMM_REGS = 16;
+    static const int NUM_REGS = 30;  // 14 GPR + 16 XMM
+    static const char* preg_names[30];
+    static const int XMM_BASE = 14;  // XMM registers start at index 14
 };
 
 MFRegisterAllocator* create_mf_ra(RaType type);

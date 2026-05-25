@@ -40,6 +40,12 @@ std::string IntegerType::to_string() const {
     return (is_unsigned_ ? "u" : "") + std::string("i") + std::to_string(width_);
 }
 
+// ── FloatType ────────────────────────────────────────────────────────
+
+std::string FloatType::to_string() const {
+    return (width_ == 64) ? "double" : "float";
+}
+
 // ── PointerType ──────────────────────────────────────────────────────
 
 std::string PointerType::to_string() const {
@@ -174,6 +180,13 @@ std::string StructType::to_string() const {
 
 // ── EnumType ─────────────────────────────────────────────────────────
 
+int EnumType::find_value(const std::string &name) const {
+    for (auto &v : values_) {
+        if (v.name == name) return (int)v.value;
+    }
+    return -1;
+}
+
 std::string EnumType::to_string() const {
     if (name_.empty()) {
         std::ostringstream os;
@@ -202,6 +215,8 @@ TypeContext::TypeContext() {
     ulong_ty    = new IntegerType(64, true);
     bool_ty     = new IntegerType(1, false);
     size_t_ty   = new IntegerType(64, true);
+    float_ty    = new FloatType(32);
+    double_ty   = new FloatType(64);
 }
 
 const PointerType* TypeContext::get_pointer_type(const Type *pointee) {
@@ -271,6 +286,11 @@ bool TypeContext::types_equal(const Type *a, const Type *b) {
         auto *ib = static_cast<const IntegerType*>(b);
         return ia->width() == ib->width() && ia->is_unsigned() == ib->is_unsigned();
     }
+    case TypeKind::FLOAT: {
+        auto *fa = static_cast<const FloatType*>(a);
+        auto *fb = static_cast<const FloatType*>(b);
+        return fa->width() == fb->width();
+    }
     case TypeKind::POINTER: {
         auto *pa = static_cast<const PointerType*>(a);
         auto *pb = static_cast<const PointerType*>(b);
@@ -308,6 +328,13 @@ bool TypeContext::is_convertible(const Type *from, const Type *to) {
     // Integer promotions
     if (from->is_integer() && to->is_integer()) return true;
 
+    // Float <-> int conversion
+    if ((from->is_integer() && to->is_float()) ||
+        (from->is_float() && to->is_integer())) return true;
+
+    // Float <-> float (float ↔ double)
+    if (from->is_float() && to->is_float()) return true;
+
     // Pointer <-> integer (implicit in C, warning in modern C++)
     if (from->is_pointer() && to->is_integer()) return true;
     if (from->is_integer() && to->is_pointer()) return true;
@@ -341,6 +368,14 @@ const Type* TypeContext::integer_promotion(const Type *t) const {
 const Type* TypeContext::usual_arithmetic_conversion(const Type *a, const Type *b) const {
     // Both must be arithmetic
     if (!a->is_arithmetic() || !b->is_arithmetic()) return nullptr;
+
+    // If either is double, result is double
+    if (a->is_float() && static_cast<const FloatType*>(a)->width() == 64) return double_ty;
+    if (b->is_float() && static_cast<const FloatType*>(b)->width() == 64) return double_ty;
+
+    // If either is float, result is float
+    if (a->is_float()) return float_ty;
+    if (b->is_float()) return float_ty;
 
     // Integer promotion first
     a = integer_promotion(a);
