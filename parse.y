@@ -48,7 +48,7 @@ extern "C" void check(const char *msg, ...){
 
 
 %union {
-    int num;
+    long long num;
     double fnum;
     char* id;
     long lhook;
@@ -104,6 +104,7 @@ extern "C" void check(const char *msg, ...){
 %type <ast_node> 	declarator
 %type <ast_declarator> 	direct_declarator
 %type <num> 		pointer
+%type <num>		abstract_declarator
 %type <ast_args>   	parameter_type_list
 %type <ast_args>   	parameter_list
 %type <ast_declaration>	parameter_declaration
@@ -194,6 +195,16 @@ void c_parse_init(void){
 	g_symbol_table->register_typedef("__SIZE_TYPE__", g_type_ctx->ulong_ty);
 	g_symbol_table->register_typedef("__INTPTR_TYPE__", g_type_ctx->long_ty);
 	g_symbol_table->register_typedef("__UINTPTR_TYPE__", g_type_ctx->ulong_ty);
+
+	// GCC/glibc extension types (needed for system headers without -nostdinc)
+	g_symbol_table->register_typedef("_Float128", g_type_ctx->double_ty);
+	g_symbol_table->register_typedef("_Float64", g_type_ctx->double_ty);
+	g_symbol_table->register_typedef("_Float32", g_type_ctx->float_ty);
+	g_symbol_table->register_typedef("_Float64x", g_type_ctx->double_ty);
+	g_symbol_table->register_typedef("_Float32x", g_type_ctx->double_ty);
+	g_symbol_table->register_typedef("__int128", g_type_ctx->long_ty);
+	g_symbol_table->register_typedef("__int128_t", g_type_ctx->long_ty);
+	g_symbol_table->register_typedef("__uint128_t", g_type_ctx->ulong_ty);
 
 	// GCC built-in functions
 	const lightc::Type *voidptr = g_type_ctx->get_pointer_type(g_type_ctx->void_ty);
@@ -445,6 +456,9 @@ unary_expression
 	}
 	| '-' cast_expression {
 		$$ = build_stmt(NEGATE_EXPR, $2);
+	}
+	| '+' cast_expression {
+		$$ = $2;
 	}
 	| '~' cast_expression {
 		$$ = build_stmt(BIT_NOT_EXPR, $2);
@@ -1254,13 +1268,18 @@ identifier_list
 
 type_name /* 去掉变量的声明，仅剩下类型信息 */
 	: specifier_qualifier_list { $$ = $1; }
-	| specifier_qualifier_list abstract_declarator { $$ = $1; }
+	| specifier_qualifier_list abstract_declarator {
+		const lightc::Type *ty = $1;
+		for (int i = 0; i < $2; i++)
+			ty = g_type_ctx->get_pointer_type(ty);
+		$$ = ty;
+	}
 	;
 
 abstract_declarator /* 就是* */
-	: pointer
-	| direct_abstract_declarator
-	| pointer direct_abstract_declarator
+	: pointer { $$ = $1; }
+	| direct_abstract_declarator { $$ = 0; }
+	| pointer direct_abstract_declarator { $$ = $1; }
 	;
 
 direct_abstract_declarator
@@ -1500,7 +1519,8 @@ translation_unit	/*  everything starts here  */
 
 	}
 	| translation_unit external_declaration {
-		top_ast_node = chain_cat(top_ast_node, $2);
+		if ($2)
+			top_ast_node = chain_cat(top_ast_node, $2);
 		check("finish empty");
 				/* parse the ast now */
 
@@ -1522,6 +1542,7 @@ external_declaration
 function_definition
 	: declaration_specifiers declarator declaration_list compound_statement{
 		check("function_define_legacy");
+		$$ = NULL;
 	}
 	| declaration_specifiers declarator {
 		// Mid-rule action: set function type and stash params for compound_statement

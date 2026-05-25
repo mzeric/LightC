@@ -25,7 +25,7 @@ int column = 0;
 int line = 1;
 static int _float_suffix = 0;  // set by lexer, exposed via get_float_suffix()
 extern "C" int get_float_suffix() { return _float_suffix; }
-#define LINE_LEN 1024
+#define LINE_LEN 8192
 char line_buf[LINE_LEN+1];
 int line_len = 0;
 
@@ -104,10 +104,10 @@ int line_len = 0;
                                         return(TYPE_NAME);
                                 return(IDENTIFIER);
                         }
-0[xX]{H}+{IS}?          { count(); yylval.num = strtol(yytext, NULL, 16); return(CONSTANT_INT); }
-0{D}+{IS}?              { count(); yylval.num = strtol(yytext, NULL, 8); return(CONSTANT_INT); }
+0[xX]{H}+{IS}?          { count(); yylval.num = strtoull(yytext, NULL, 16); return(CONSTANT_INT); }
+0{D}+{IS}?              { count(); yylval.num = strtoll(yytext, NULL, 8); return(CONSTANT_INT); }
 {D}+{IS}?               { count();
-				yylval.num = atoi(yytext);
+				yylval.num = strtoull(yytext, NULL, 10);
                                 return(CONSTANT_INT);
                         }
 L?'(\\.|[^\\'\n])+'     { count();
@@ -151,9 +151,9 @@ L?'(\\.|[^\\'\n])+'     { count();
 {D}+"."{D}*({E})?[fF]    { count(); yylval.fnum = atof(yytext); _float_suffix = 1; return(CONSTANT_FLOAT); }
 {D}+"."{D}*({E})?[lL]    { count(); yylval.fnum = atof(yytext); _float_suffix = 0; return(CONSTANT_FLOAT); }
 {D}+"."{D}*({E})?        { count(); yylval.fnum = atof(yytext); _float_suffix = 0; return(CONSTANT_FLOAT); }
-0[xX]{H}+{P}{FS}?               { count(); return(CONSTANT); }
-0[xX]{H}*"."{H}+({P})?{FS}?     { count(); return(CONSTANT); }
-0[xX]{H}+"."{H}*({P})?{FS}?     { count(); return(CONSTANT); }
+0[xX]{H}+{P}{FS}?               { count(); yylval.fnum = strtod(yytext, NULL); _float_suffix = 0; return(CONSTANT_FLOAT); }
+0[xX]{H}*"."{H}+({P})?{FS}?     { count(); yylval.fnum = strtod(yytext, NULL); _float_suffix = 0; return(CONSTANT_FLOAT); }
+0[xX]{H}+"."{H}*({P})?{FS}?     { count(); yylval.fnum = strtod(yytext, NULL); _float_suffix = 0; return(CONSTANT_FLOAT); }
 
 L?\"(\\.|[^\\"\n])*\" 	{ count();
 				yylval.id = strdup(yytext);
@@ -245,11 +245,13 @@ void count(void)
                 }
                 else if (yytext[i] == '\t'){
                         column += 8 - (column % 8);
-                        line_buf[line_len++] = yytext[i];
+                        if (line_len < LINE_LEN)
+                                line_buf[line_len++] = yytext[i];
                 }
                 else{
                         column++;
-                        line_buf[line_len++] = yytext[i];
+                        if (line_len < LINE_LEN)
+                                line_buf[line_len++] = yytext[i];
                 }
 
         }

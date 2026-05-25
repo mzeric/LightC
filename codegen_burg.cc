@@ -24,12 +24,12 @@ class BurgCodegen : public Codegen {
     BurgMatcher matcher_;
     MachineFunction *mf_;
     int label_counter_;
-    int string_label_counter_;
+    static int string_label_counter_;
     TargetABI *abi_;
 
 public:
     BurgCodegen(LocationManager &locs, TargetABI *abi = nullptr)
-        : locs_(locs), mf_(NULL), label_counter_(0), string_label_counter_(0), abi_(abi) {
+        : locs_(locs), mf_(NULL), label_counter_(0), abi_(abi) {
         init_burg_rules(matcher_);
     }
 
@@ -334,17 +334,31 @@ private:
         return -1;
     }
 
+    int emit_zero_vreg() {
+        int v = mf_->new_vreg();
+        MInsn m;
+        m.op = MOP_MOV_IMM;
+        m.vd = v;
+        m.imm = 0;
+        mf_->emit(m);
+        return v;
+    }
+
     bool is_float_expr(anode expr) {
         if (!expr) return false;
         if (expr->type)
             return expr->type->is_float();
-        // Check if it's a REAL_CST
         if (anode_code(expr) == REAL_CST) return true;
-        // Infer from operands
+        if (anode_code(expr) == IR_SSA_NAME) {
+            anode var = ((anode_ssa_name*)expr)->var;
+            return var && var->type && var->type->is_float();
+        }
         int code = anode_code(expr);
         if (code == PLUS_EXPR || code == MINUS_EXPR || code == MULT_EXPR ||
             code == TRUNC_DIV_EXPR || code == NEGATE_EXPR ||
-            code == CONVERT_EXPR || code == NOP_EXPR || code == NON_LVALUE_EXPR) {
+            code == CONVERT_EXPR || code == NOP_EXPR || code == NON_LVALUE_EXPR ||
+            code == LT_EXPR || code == LE_EXPR || code == GT_EXPR ||
+            code == GE_EXPR || code == EQ_EXPR || code == NE_EXPR) {
             int nops = anode_code_length(code);
             for (int i = 0; i < nops; i++) {
                 anode op = ANODE_OPERAND(expr, i);
@@ -540,10 +554,16 @@ private:
                     mf_->emit(jcc);
                 } else {
                     int vr = emit_expr(cond);
+                    int vzero = mf_->new_vreg();
+                    MInsn mov0;
+                    mov0.op = MOP_MOV_IMM;
+                    mov0.vd = vzero;
+                    mov0.imm = 0;
+                    mf_->emit(mov0);
                     MInsn cmp;
                     cmp.op = MOP_CMP;
                     cmp.vs[0] = vr;
-                    cmp.vs[1] = mf_->new_vreg(); // need a 0
+                    cmp.vs[1] = vzero;
                     mf_->emit(cmp);
                     MInsn jcc;
                     jcc.op = MOP_JCC;
@@ -915,7 +935,8 @@ private:
         case EQ_EXPR:
         case NE_EXPR: {
             // Comparison: emit CMP + SETCC to produce 0/1 value
-            bool is_fp = is_float_expr(node->ir_node);
+            bool is_fp = is_float_expr(ANODE_OPERAND(node->ir_node, 0)) ||
+                         is_float_expr(ANODE_OPERAND(node->ir_node, 1));
             MInsn cmp;
             cmp.op = is_fp ? MOP_FCMP : MOP_CMP;
             cmp.vs[0] = vleft;
@@ -930,17 +951,23 @@ private:
             setcc.op = MOP_SETCC;
             setcc.vd = vd;
             setcc.cc = cond_code_to_cc(code);
-            setcc.is_fp = is_fp;
+            setcc.is_fp = false;
             mf_->emit(setcc);
             return vd;
         }
         case TRUTH_NOT_EXPR: {
             // !expr: compare with 0, setcc EQ
             if (node->kids[0]) vleft = emit_from_dag(node->kids[0]);
+            int vzero = mf_->new_vreg();
+            MInsn mov0;
+            mov0.op = MOP_MOV_IMM;
+            mov0.vd = vzero;
+            mov0.imm = 0;
+            mf_->emit(mov0);
             MInsn cmp;
             cmp.op = MOP_CMP;
             cmp.vs[0] = vleft;
-            cmp.vs[1] = 0; // compare with 0
+            cmp.vs[1] = vzero;
             mf_->emit(cmp);
             int vd = mf_->new_vreg();
             MInsn setcc;
@@ -959,7 +986,7 @@ private:
             MInsn cmp_l;
             cmp_l.op = MOP_CMP;
             cmp_l.vs[0] = vleft;
-            cmp_l.vs[1] = 0;
+            cmp_l.vs[1] = emit_zero_vreg();
             mf_->emit(cmp_l);
             int vd_l = mf_->new_vreg();
             MInsn set_l;
@@ -971,7 +998,7 @@ private:
             MInsn cmp_r;
             cmp_r.op = MOP_CMP;
             cmp_r.vs[0] = vright;
-            cmp_r.vs[1] = 0;
+            cmp_r.vs[1] = emit_zero_vreg();
             mf_->emit(cmp_r);
             int vd_r = mf_->new_vreg();
             MInsn set_r;
@@ -997,7 +1024,7 @@ private:
             MInsn cmp_l;
             cmp_l.op = MOP_CMP;
             cmp_l.vs[0] = vleft;
-            cmp_l.vs[1] = 0;
+            cmp_l.vs[1] = emit_zero_vreg();
             mf_->emit(cmp_l);
             int vd_l = mf_->new_vreg();
             MInsn set_l;
@@ -1008,7 +1035,7 @@ private:
             MInsn cmp_r;
             cmp_r.op = MOP_CMP;
             cmp_r.vs[0] = vright;
-            cmp_r.vs[1] = 0;
+            cmp_r.vs[1] = emit_zero_vreg();
             mf_->emit(cmp_r);
             int vd_r = mf_->new_vreg();
             MInsn set_r;
@@ -1361,7 +1388,7 @@ private:
             MInsn cmp;
             cmp.op = MOP_CMP;
             cmp.vs[0] = va;
-            cmp.vs[1] = 0;
+            cmp.vs[1] = emit_zero_vreg();
             mf_->emit(cmp);
             int vd = mf_->new_vreg();
             MInsn setcc;
@@ -1375,10 +1402,10 @@ private:
         case TRUTH_AND_EXPR: {
             int va = emit_direct(ANODE_OPERAND(expr, 0));
             int vb = emit_direct(ANODE_OPERAND(expr, 1));
-            MInsn cmp_l; cmp_l.op = MOP_CMP; cmp_l.vs[0] = va; cmp_l.vs[1] = 0; mf_->emit(cmp_l);
+            MInsn cmp_l; cmp_l.op = MOP_CMP; cmp_l.vs[0] = va; cmp_l.vs[1] = emit_zero_vreg(); mf_->emit(cmp_l);
             int vl = mf_->new_vreg();
             MInsn s_l; s_l.op = MOP_SETCC; s_l.vd = vl; s_l.cc = CC_NE; mf_->emit(s_l);
-            MInsn cmp_r; cmp_r.op = MOP_CMP; cmp_r.vs[0] = vb; cmp_r.vs[1] = 0; mf_->emit(cmp_r);
+            MInsn cmp_r; cmp_r.op = MOP_CMP; cmp_r.vs[0] = vb; cmp_r.vs[1] = emit_zero_vreg(); mf_->emit(cmp_r);
             int vr = mf_->new_vreg();
             MInsn s_r; s_r.op = MOP_SETCC; s_r.vd = vr; s_r.cc = CC_NE; mf_->emit(s_r);
             int vd = mf_->new_vreg();
@@ -1389,10 +1416,10 @@ private:
         case TRUTH_OR_EXPR: {
             int va = emit_direct(ANODE_OPERAND(expr, 0));
             int vb = emit_direct(ANODE_OPERAND(expr, 1));
-            MInsn cmp_l; cmp_l.op = MOP_CMP; cmp_l.vs[0] = va; cmp_l.vs[1] = 0; mf_->emit(cmp_l);
+            MInsn cmp_l; cmp_l.op = MOP_CMP; cmp_l.vs[0] = va; cmp_l.vs[1] = emit_zero_vreg(); mf_->emit(cmp_l);
             int vl = mf_->new_vreg();
             MInsn s_l; s_l.op = MOP_SETCC; s_l.vd = vl; s_l.cc = CC_NE; mf_->emit(s_l);
-            MInsn cmp_r; cmp_r.op = MOP_CMP; cmp_r.vs[0] = vb; cmp_r.vs[1] = 0; mf_->emit(cmp_r);
+            MInsn cmp_r; cmp_r.op = MOP_CMP; cmp_r.vs[0] = vb; cmp_r.vs[1] = emit_zero_vreg(); mf_->emit(cmp_r);
             int vr = mf_->new_vreg();
             MInsn s_r; s_r.op = MOP_SETCC; s_r.vd = vr; s_r.cc = CC_NE; mf_->emit(s_r);
             int vd = mf_->new_vreg();
@@ -1606,6 +1633,8 @@ private:
         }
     }
 };
+
+int BurgCodegen::string_label_counter_ = 0;
 
 // ── Fallback Direct Codegen (old printf-based) ──────────────────────
 

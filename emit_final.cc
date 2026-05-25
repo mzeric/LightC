@@ -483,6 +483,7 @@ void emit_final_assembly(MachineFunction &mf, MFRegisterAllocator *ra, TargetABI
 
             case MOP_MUL: {
                 int sz = insn.op_size > 0 ? insn.op_size : (insn.ptr_sz ? 8 : 4);
+                if (sz < 4) sz = 4;
                 const char* mul_mn = sz == 8 ? "imulq" : "imull";
                 const char* mov_mn = mov_mnemonic(sz);
                 const char* dst = preg_name_by_size(insn.pd >= 0 ? insn.pd : 0, sz);
@@ -589,15 +590,16 @@ void emit_final_assembly(MachineFunction &mf, MFRegisterAllocator *ra, TargetABI
                     (sz == 8 ? "shrq" : "shrl");
                 const char *mov_mn = mov_mnemonic(sz);
                 int dst_preg = insn.pd >= 0 ? insn.pd : 0;
+                const char *rax = preg_name_by_size(0, sz);
                 // When dst is %ecx, use %eax as temp to avoid clobbering shift amount
                 if (dst_preg == 2) {
                     // Load value into %eax
                     if (insn.vs[0] >= 0 && ra->is_spilled(insn.vs[0])) {
-                        printf("    %s %d(%%rbp), %%eax\n", mov_mn,
-                               spill_offset(ra->get_spill_slot(insn.vs[0]), var_stack));
+                        printf("    %s %d(%%rbp), %s\n", mov_mn,
+                               spill_offset(ra->get_spill_slot(insn.vs[0]), var_stack), rax);
                     } else if (insn.ps[0] >= 0 && insn.ps[0] != 0) {
-                        printf("    %s %s, %%eax\n", mov_mn,
-                               preg_name_by_size(insn.ps[0], sz));
+                        printf("    %s %s, %s\n", mov_mn,
+                               preg_name_by_size(insn.ps[0], sz), rax);
                     }
                     // Load shift amount into %ecx
                     if (insn.vs[1] >= 0 && ra->is_spilled(insn.vs[1])) {
@@ -606,10 +608,10 @@ void emit_final_assembly(MachineFunction &mf, MFRegisterAllocator *ra, TargetABI
                     } else if (insn.ps[1] >= 0 && insn.ps[1] != 2) {
                         printf("    movl %s, %%ecx\n", preg_name(insn.ps[1]));
                     }
-                    // Shift %eax by %cl
-                    printf("    %s %%cl, %%eax\n", op_mn);
+                    // Shift by %cl
+                    printf("    %s %%cl, %s\n", op_mn, rax);
                     // Move result to %ecx (destination)
-                    printf("    %s %%eax, %%ecx\n", mov_mn);
+                    printf("    %s %s, %s\n", mov_mn, rax, preg_name_by_size(2, sz));
                 } else {
                     // Load shift amount into %ecx FIRST
                     if (insn.vs[1] >= 0 && ra->is_spilled(insn.vs[1])) {

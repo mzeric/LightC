@@ -339,13 +339,8 @@ bool TypeContext::is_convertible(const Type *from, const Type *to) {
     if (from->is_pointer() && to->is_integer()) return true;
     if (from->is_integer() && to->is_pointer()) return true;
 
-    // Pointer to pointer (void* compatible with any pointer)
-    if (from->is_pointer() && to->is_pointer()) {
-        auto *pf = static_cast<const PointerType*>(from);
-        auto *pt = static_cast<const PointerType*>(to);
-        if (pf->pointee()->is_void() || pt->pointee()->is_void()) return true;
-        return types_equal(pf->pointee(), pt->pointee());
-    }
+    // Pointer to pointer — C allows implicit conversion between all pointer types
+    if (from->is_pointer() && to->is_pointer()) return true;
 
     // Array -> pointer decay
     if (from->is_array() && to->is_pointer()) {

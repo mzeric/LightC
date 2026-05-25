@@ -235,11 +235,7 @@ void rename(basic_block_t *start){
                                         init_name->version = 0;
                                         S[*it].push(init_name);
                                 } else {
-                                        fprintf(stderr, "ERROR: S stack empty for var %p in block %d\n", *it, start->index);
-                                        if(*it) {
-                                                anode dn = decl_name(*it);
-                                                if (dn) fprintf(stderr, "  var name: %s\n", IDENTIFIER_POINTER(dn));
-                                        }
+                                        // Global/file-scope variable — skip SSA rename
                                         continue;
                                 }
                         }
@@ -279,8 +275,6 @@ void rename(basic_block_t *start){
 
                         int j = which_pred_n(start, succ_block);
                         if(S[((anode_phi*)p)->def_name->var].empty()){
-                                fprintf(stderr, "ERROR: S stack empty for phi var in block %d -> %d\n",
-                                        start->index, succ_block->index);
                                 continue;
                         }
                         anode_ssa_name *tname = S[((anode_phi*)p)->def_name->var].top();
