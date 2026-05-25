@@ -207,6 +207,17 @@ public:
         int length;
         const char *pointer;
 };
+class anode_asm : public anode_node {
+public:
+	anode_asm(char *tmpl) {
+		code = ASM_EXPR;
+		asm_template = strdup(tmpl);
+	}
+	~anode_asm() {
+		free((void*)asm_template);
+	}
+	const char *asm_template;
+};
 class anode_real_cst : public anode_node {
 public:
 	anode_real_cst(double val, bool is_double = false)

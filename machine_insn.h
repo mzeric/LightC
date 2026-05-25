@@ -63,6 +63,9 @@ enum MOp {
 
     MOP_NOP,          // no-op
 
+    // Inline assembly
+    MOP_ASM,          // raw inline asm (template string in label field)
+
     // Calling convention
     MOP_SET_ARG,      // move vs[0] to integer arg register (imm = arg index 0-5)
     MOP_SET_FARG,     // move vs[0] to float arg register (imm = arg index 0-7)
@@ -377,6 +380,9 @@ public:
             break;
         case MOP_SET_FARG:
             fprintf(out, "SET_FARG v%d -> farg%lld\n", insn.vs[0], (long long)insn.imm);
+            break;
+        case MOP_ASM:
+            fprintf(out, "ASM \"%s\"\n", insn.label ? insn.label : "");
             break;
         }
     }

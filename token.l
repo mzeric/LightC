@@ -36,7 +36,10 @@ int line_len = 0;
 "//"[^\n]*              { /* consume //-comment */ }
 
 
+"__asm"                 { count(); return(ASM); }
+"__asm__"               { count(); return(ASM); }
 "__attribute__"         { count(); return(ATTRIBUTE); }
+"asm"                   { count(); return(ASM); }
 "auto"                  { count(); return(AUTO); }
 "_Bool"                 { count(); return(BOOL); }
 "break"                 { count(); return(BREAK); }
@@ -75,6 +78,7 @@ int line_len = 0;
 "unsigned"              { count(); return(UNSIGNED); }
 "void"                  { count(); return(VOID); }
 "volatile"              { count(); return(VOLATILE); }
+"__volatile__"          { count(); return(VOLATILE); }
 "while"                 { count(); return(WHILE); }
 
 {L}({L}|{D})*           { count();

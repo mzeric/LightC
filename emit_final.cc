@@ -664,6 +664,19 @@ void emit_final_assembly(MachineFunction &mf, MFRegisterAllocator *ra, TargetABI
             case MOP_NOP:
                 break;
 
+            case MOP_ASM:
+                if (insn.label) {
+                    // Strip surrounding quotes from template string
+                    const char *s = insn.label;
+                    int len = strlen(s);
+                    if (len >= 2 && s[0] == '"' && s[len-1] == '"') {
+                        s++;
+                        len -= 2;
+                    }
+                    printf("    %.*s\n", len, s);
+                }
+                break;
+
             case MOP_LOAD_IND: {
                 // Indirect load: vd = [vs[0]]
                 // Base pointer is always 64-bit; loaded value may be 32 or 64 bit
@@ -1379,6 +1392,19 @@ void emit_final_assembly(MachineFunction &mf, MFRegisterAllocator *ra, TargetABI
             }
 
             case MOP_NOP:
+                break;
+
+            case MOP_ASM:
+                if (insn.label) {
+                    // Strip surrounding quotes from template string
+                    const char *s = insn.label;
+                    int len = strlen(s);
+                    if (len >= 2 && s[0] == '"' && s[len-1] == '"') {
+                        s++;
+                        len -= 2;
+                    }
+                    printf("    %.*s\n", len, s);
+                }
                 break;
 
             case MOP_LOAD_IND: {

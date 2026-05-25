@@ -83,6 +83,7 @@ extern "C" void check(const char *msg, ...){
 %token STRUCT UNION ENUM ELLIPSIS
 %token TYPEOF
 %token ATTRIBUTE
+%token ASM
 
 %token CASE DEFAULT IF ELSE SWITCH WHILE DO FOR GOTO CONTINUE BREAK RETURN_ID
 %token ASSIGN
@@ -136,6 +137,7 @@ extern "C" void check(const char *msg, ...){
 %type <ast_node>    iteration_statement
 %type <ast_node>    expression_statement
 %type <ast_node>    jump_statement
+%type <ast_node>    asm_statement
 %type <ast_node>    block_item
 %type <ast_expr_list>    block_item_list
 
@@ -1070,7 +1072,7 @@ designator
 statement
 	: labeled_statement  {check("块_标签");}
 	| compound_statement {
-		check("块_{}"); 
+		check("块_{");
 		$$ = $1;
 	}
 	| expression_statement {check("块_表达式");
@@ -1082,6 +1084,7 @@ statement
 	}
 	| iteration_statement  {check("块_循环");}
 	| jump_statement  {check("块_跳转");}
+	| asm_statement {check("块_asm");}
 	;
 
 labeled_statement
@@ -1193,6 +1196,56 @@ jump_statement
 		{ $$ = build_stmt(RETURN_EXPR, NULL); }
 	| RETURN_ID expression ';'
 		{ $$ = build_stmt(RETURN_EXPR, $2); }
+	;
+
+asm_statement
+	: ASM '(' STRING_LITERAL ')' ';' {
+		$$ = new anode_asm($3);
+		free($3);
+	}
+	| ASM VOLATILE '(' STRING_LITERAL ')' ';' {
+		$$ = new anode_asm($4);
+		free($4);
+	}
+	| ASM '(' STRING_LITERAL ':' asm_operand_list ':' asm_operand_list ':' asm_clobber_list ')' ';' {
+		$$ = new anode_asm($3);
+		free($3);
+	}
+	| ASM VOLATILE '(' STRING_LITERAL ':' asm_operand_list ':' asm_operand_list ':' asm_clobber_list ')' ';' {
+		$$ = new anode_asm($4);
+		free($4);
+	}
+	| ASM '(' STRING_LITERAL ':' asm_operand_list ':' asm_operand_list ')' ';' {
+		$$ = new anode_asm($3);
+		free($3);
+	}
+	| ASM VOLATILE '(' STRING_LITERAL ':' asm_operand_list ':' asm_operand_list ')' ';' {
+		$$ = new anode_asm($4);
+		free($4);
+	}
+	| ASM '(' STRING_LITERAL ':' asm_operand_list ')' ';' {
+		$$ = new anode_asm($3);
+		free($3);
+	}
+	| ASM VOLATILE '(' STRING_LITERAL ':' asm_operand_list ')' ';' {
+		$$ = new anode_asm($4);
+		free($4);
+	}
+	;
+
+asm_operand_list
+	: asm_operand
+	| asm_operand_list ',' asm_operand
+	;
+
+asm_operand
+	: STRING_LITERAL '(' expression ')' { free($1); }
+	| '[' IDENTIFIER ']' STRING_LITERAL '(' expression ')' { free($2); free($4); }
+	;
+
+asm_clobber_list
+	: STRING_LITERAL { free($1); }
+	| asm_clobber_list ',' STRING_LITERAL { free($3); }
 	;
 
 translation_unit	/*  everything starts here  */

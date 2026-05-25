@@ -432,6 +432,14 @@ private:
             mf_->emit(leave);
             break;
         }
+        case ASM_EXPR: {
+            anode_asm *asm_node = (anode_asm*)stmt;
+            MInsn asm_insn;
+            asm_insn.op = MOP_ASM;
+            asm_insn.label = asm_node->asm_template;
+            mf_->emit(asm_insn);
+            break;
+        }
         case EXPR_STMT: {
             anode expr = ANODE_OPERAND(stmt, 0);
             if (!expr) break;

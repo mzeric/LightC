@@ -364,5 +364,8 @@ DEFTREECODE (IRC_MEM, "ir_code_mem", 'i', 1)
 
 DEFTREECODE (WITH_SIZE_EXPR, "with_size_expr", 'e', 2)
 
+/* Inline assembly statement: stores template string */
+DEFTREECODE (ASM_EXPR, "asm_expr", 's', 0)
+
 
 
