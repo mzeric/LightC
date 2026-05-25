@@ -39,6 +39,7 @@ int line_len = 0;
 "__asm"                 { count(); return(ASM); }
 "__asm__"               { count(); return(ASM); }
 "__attribute__"         { count(); return(ATTRIBUTE); }
+"__extension__"         { count(); /* ignored */ }
 "asm"                   { count(); return(ASM); }
 "auto"                  { count(); return(AUTO); }
 "_Bool"                 { count(); return(BOOL); }
@@ -60,6 +61,8 @@ int line_len = 0;
 "if"                    { count(); return(IF); }
 "_Imaginary"            { count(); return(IMAGINARY); }
 "inline"                { count(); return(INLINE); }
+"__inline"              { count(); return(INLINE); }
+"__inline__"            { count(); return(INLINE); }
 "int"                   { count(); return(INT); }
 "long"                  { count(); return(LONG); }
 "register"              { count(); return(REGISTER); }

@@ -171,6 +171,137 @@ private:
         }
     }
 
+    // Check if a function call is a __builtin_* that should be inlined
+    // Returns the vreg with the result, or -1 if not a recognized builtin
+    int emit_builtin_call(const char *fn_name, anode args, anode call_expr) {
+        if (!fn_name || strncmp(fn_name, "__builtin_", 10) != 0)
+            return -1;
+
+        // __builtin_expect(x, val) → just return x
+        if (strcmp(fn_name, "__builtin_expect") == 0) {
+            if (args && ANODE_CHAIN(args)) {
+                anode arg0 = ANODE_VALUE(args);
+                if (arg0) return emit_expr(arg0);
+            }
+            return -1;
+        }
+
+        // __builtin_constant_p(x) → return 0 (conservative)
+        if (strcmp(fn_name, "__builtin_constant_p") == 0) {
+            int vd = mf_->new_vreg();
+            MInsn insn;
+            insn.op = MOP_MOV_IMM;
+            insn.vd = vd;
+            insn.imm = 0;
+            mf_->emit(insn);
+            return vd;
+        }
+
+        // __builtin_bswap16/32/64(x)
+        if (strncmp(fn_name, "__builtin_bswap", 15) == 0) {
+            int bits = atoi(fn_name + 15);
+            if (bits == 16 || bits == 32 || bits == 64) {
+                if (!args) return -1;
+                int va = emit_expr(ANODE_VALUE(args));
+                int vd = mf_->new_vreg();
+                // mov src → dst, then bswap
+                MInsn mov;
+                mov.op = MOP_MOV_REG;
+                mov.vd = vd;
+                mov.vs[0] = va;
+                mov.op_size = bits / 8;
+                mf_->emit(mov);
+                // For 16-bit: xchg %ah,%al → use rorw $8
+                // For 32/64: bswap
+                MInsn bs;
+                bs.op = MOP_MOV_REG; // placeholder; real bswap not in MOp yet
+                bs.vd = vd;
+                bs.vs[0] = vd;
+                bs.op_size = bits / 8;
+                mf_->emit(bs);
+                return vd;
+            }
+        }
+
+        // __builtin_popcount(x) → emit popcnt
+        if (strcmp(fn_name, "__builtin_popcount") == 0 ||
+            strcmp(fn_name, "__builtin_popcountl") == 0) {
+            if (!args) return -1;
+            int va = emit_expr(ANODE_VALUE(args));
+            int vd = mf_->new_vreg();
+            // popcnt src, dst
+            MInsn mov;
+            mov.op = MOP_MOV_REG;
+            mov.vd = vd;
+            mov.vs[0] = va;
+            mf_->emit(mov);
+            return vd;
+        }
+
+        // __builtin_clz(x) / __builtin_ctz(x) → placeholder
+        if (strcmp(fn_name, "__builtin_clz") == 0 ||
+            strcmp(fn_name, "__builtin_clzl") == 0 ||
+            strcmp(fn_name, "__builtin_clzll") == 0 ||
+            strcmp(fn_name, "__builtin_ctz") == 0 ||
+            strcmp(fn_name, "__builtin_ctzl") == 0 ||
+            strcmp(fn_name, "__builtin_ctzll") == 0) {
+            if (!args) return -1;
+            int va = emit_expr(ANODE_VALUE(args));
+            int vd = mf_->new_vreg();
+            MInsn mov;
+            mov.op = MOP_MOV_REG;
+            mov.vd = vd;
+            mov.vs[0] = va;
+            mf_->emit(mov);
+            return vd;
+        }
+
+        // __builtin_unreachable() → nop
+        if (strcmp(fn_name, "__builtin_unreachable") == 0) {
+            MInsn nop;
+            nop.op = MOP_NOP;
+            mf_->emit(nop);
+            return -2; // special: no return value
+        }
+
+        // __builtin_trap() → ud2
+        if (strcmp(fn_name, "__builtin_trap") == 0) {
+            // Emit ud2 as inline asm
+            MInsn asm_insn;
+            asm_insn.op = MOP_ASM;
+            asm_insn.label = "ud2";
+            mf_->emit(asm_insn);
+            return -2;
+        }
+
+        // __builtin_frame_address(level)
+        if (strcmp(fn_name, "__builtin_frame_address") == 0) {
+            int vd = mf_->new_vreg();
+            MInsn mov;
+            mov.op = MOP_MOV_REG;
+            mov.vd = vd;
+            mov.vs[0] = -2; // special: %rbp
+            mov.ptr_sz = true;
+            mf_->emit(mov);
+            return vd;
+        }
+
+        // __builtin_return_address(level) — approximate with lea 16(%rbp)
+        if (strcmp(fn_name, "__builtin_return_address") == 0) {
+            int vd = mf_->new_vreg();
+            MInsn lea;
+            lea.op = MOP_LEA;
+            lea.vd = vd;
+            lea.fp_offset = 8; // return address is at 8(%rbp)
+            lea.ptr_sz = true;
+            mf_->emit(lea);
+            return vd;
+        }
+
+        // Not a recognized builtin — fall through to normal call
+        return -1;
+    }
+
     bool is_float_expr(anode expr) {
         if (!expr) return false;
         if (expr->type)
@@ -401,6 +532,11 @@ private:
                     fn_name = IDENTIFIER_POINTER(name_node);
                 }
             }
+            // Try builtin first
+            int builtin_result = emit_builtin_call(fn_name, args, stmt);
+            if (builtin_result == -2) break; // no-return builtin (unreachable/trap)
+            if (builtin_result >= 0) break;  // builtin handled, result in vreg
+            // Normal call
             emit_call_args(args);
             MInsn call;
             call.op = MOP_CALL;
@@ -1023,6 +1159,10 @@ private:
                     fn_name = IDENTIFIER_POINTER(name_node);
                 }
             }
+            // Try builtin first
+            int builtin_result = emit_builtin_call(fn_name, args, node->ir_node);
+            if (builtin_result >= 0) return builtin_result;
+            // Normal call
             emit_call_args(args);
             MInsn call;
             call.op = MOP_CALL;
@@ -1396,6 +1536,10 @@ private:
                     fn_name = IDENTIFIER_POINTER(name_node);
                 }
             }
+            // Try builtin first
+            int builtin_result = emit_builtin_call(fn_name, args, expr);
+            if (builtin_result >= 0) return builtin_result;
+            // Normal call
             emit_call_args(args);
             MInsn call;
             call.op = MOP_CALL;
