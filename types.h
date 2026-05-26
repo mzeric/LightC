@@ -284,7 +284,7 @@ public:
     const FunctionType* get_function_type(const Type *ret,
                                           std::vector<const Type*> params,
                                           bool varargs = false);
-    const StructType*   get_struct_type(const std::string &name, bool is_union = false);
+    const StructType*   get_struct_type(const std::string &name, bool is_union = false);  // name="" generates unique anon key
     const EnumType*     get_enum_type(const std::string &name);
 
     // Convenience
@@ -301,7 +301,8 @@ private:
     std::map<const Type*, std::unique_ptr<PointerType>> pointer_cache_;
     std::map<std::pair<const Type*, int>, std::unique_ptr<ArrayType>> array_cache_;
     std::vector<std::unique_ptr<FunctionType>> func_cache_;
-    std::map<std::string, std::unique_ptr<StructType>> struct_cache_;
+    std::map<std::pair<std::string, bool>, std::unique_ptr<StructType>> struct_cache_;
+    int anon_struct_counter_ = 0;
     std::map<std::string, std::unique_ptr<EnumType>> enum_cache_;
 };
 

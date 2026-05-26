@@ -261,10 +261,16 @@ const FunctionType* TypeContext::get_function_type(const Type *ret,
 }
 
 const StructType* TypeContext::get_struct_type(const std::string &name, bool is_union) {
-    auto it = struct_cache_.find(name);
+    std::string key = name;
+    if (key.empty()) {
+        // Anonymous struct/union: generate unique key to avoid collisions
+        key = "$anon_" + std::to_string(anon_struct_counter_++);
+    }
+    auto cache_key = std::make_pair(key, is_union);
+    auto it = struct_cache_.find(cache_key);
     if (it != struct_cache_.end()) return it->second.get();
-    auto *s = new StructType(name, is_union);
-    struct_cache_[name].reset(s);
+    auto *s = new StructType(name.empty() ? key : name, is_union);
+    struct_cache_[cache_key].reset(s);
     return s;
 }
 
