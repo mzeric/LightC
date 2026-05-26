@@ -24,6 +24,151 @@ extern void build_ssa_legacy(basic_block_t *p);
 // Global variable tracking: set of VAR_DECL anodes that are at file scope
 std::set<anode> g_global_vars;
 
+static void emit_global_init_value(anode init, const lightc::Type *ty, int &str_label) {
+    if (!init) {
+        int sz = ty ? ty->size() : 4;
+        if (sz <= 0) sz = 4;
+        printf("    .zero %d\n", sz);
+        return;
+    }
+    while (init && (ANODE_CODE(init) == CONVERT_EXPR ||
+                    ANODE_CODE(init) == NOP_EXPR ||
+                    ANODE_CODE(init) == NON_LVALUE_EXPR))
+        init = ANODE_OPERAND(init, 0);
+
+    int sz = ty ? ty->size() : 4;
+    if (sz <= 0) sz = 4;
+
+    if (ANODE_CODE(init) == CONSTRUCTOR) {
+        anode elems = ANODE_OPERAND(init, 0);
+        if (ty && ty->is_array()) {
+            auto *arr = static_cast<const lightc::ArrayType*>(ty);
+            const lightc::Type *elem_ty = arr->element();
+            int arr_len = arr->length();
+            int idx = 0;
+            for (anode el = elems; el; el = ANODE_CHAIN(el), idx++) {
+                anode val = ANODE_VALUE(el);
+                emit_global_init_value(val, elem_ty, str_label);
+            }
+            if (arr_len > 0 && idx < arr_len) {
+                int elem_sz = elem_ty ? elem_ty->size() : 4;
+                if (elem_sz <= 0) elem_sz = 4;
+                int remaining = (arr_len - idx) * elem_sz;
+                printf("    .zero %d\n", remaining);
+            }
+        } else if (ty && ty->is_struct()) {
+            auto *st = static_cast<const lightc::StructType*>(ty);
+            auto &fields = st->fields();
+            int idx = 0;
+            int cur_offset = 0;
+            bool is_union = st->is_union();
+            if (is_union) cur_offset = 0;
+            for (anode el = elems; el; el = ANODE_CHAIN(el), idx++) {
+                if (idx >= (int)fields.size()) break;
+                auto &fld = fields[idx];
+                // For unions, all fields start at offset 0
+                if (!is_union && fld.offset > cur_offset)
+                    printf("    .zero %d\n", fld.offset - cur_offset);
+                anode val = ANODE_VALUE(el);
+                // For bitfields, truncate init value to bit width
+                if (fld.bit_width > 0 && val &&
+                    (ANODE_CODE(val) == INTEGER_CST ||
+                     (ANODE_CODE(val) == NEGATE_EXPR && ANODE_OPERAND(val, 0) &&
+                      ANODE_CODE(ANODE_OPERAND(val, 0)) == INTEGER_CST))) {
+                    long long ival;
+                    if (ANODE_CODE(val) == INTEGER_CST)
+                        ival = (long long)((anode_int_cst*)val)->int_cst;
+                    else
+                        ival = -(long long)((anode_int_cst*)ANODE_OPERAND(val, 0))->int_cst;
+                    // Truncate to bit_width bits
+                    unsigned long long mask = (1ULL << fld.bit_width) - 1;
+                    unsigned long long truncated = (unsigned long long)ival & mask;
+                    // Store using the storage unit size
+                    int storage_sz = fld.type ? fld.type->size() : 4;
+                    if (storage_sz <= 0) storage_sz = 4;
+                    if (storage_sz == 1) printf("    .byte %d\n", (int)(unsigned char)truncated);
+                    else if (storage_sz == 2) printf("    .word %d\n", (int)(unsigned short)truncated);
+                    else if (storage_sz == 8) printf("    .quad %llu\n", truncated);
+                    else printf("    .long %d\n", (int)(unsigned int)truncated);
+                } else if (fld.bit_width > 0 && !val) {
+                    // Unnamed bitfield: skip
+                } else {
+                    emit_global_init_value(val, fld.type, str_label);
+                }
+                int fld_sz = fld.type ? fld.type->size() : 4;
+                if (fld_sz <= 0) fld_sz = 4;
+                if (is_union) {
+                    // For union, only emit the first initializer
+                    // Zero-fill remaining
+                    if (fld_sz < sz)
+                        printf("    .zero %d\n", sz - fld_sz);
+                    break;
+                } else {
+                    cur_offset = fld.offset + fld_sz;
+                }
+            }
+            if (!is_union && cur_offset < sz)
+                printf("    .zero %d\n", sz - cur_offset);
+        } else {
+            printf("    .zero %d\n", sz);
+        }
+    } else if (ANODE_CODE(init) == INTEGER_CST) {
+        long long val = (long long)((anode_int_cst*)init)->int_cst;
+        if (sz == 1) printf("    .byte %d\n", (int)(signed char)val);
+        else if (sz == 2) printf("    .word %d\n", (int)(short)val);
+        else if (sz == 8) printf("    .quad %lld\n", val);
+        else printf("    .long %d\n", (int)val);
+    } else if (ANODE_CODE(init) == NEGATE_EXPR &&
+               ANODE_OPERAND(init, 0) &&
+               ANODE_CODE(ANODE_OPERAND(init, 0)) == INTEGER_CST) {
+        long long val = -(long long)((anode_int_cst*)ANODE_OPERAND(init, 0))->int_cst;
+        if (sz == 1) printf("    .byte %d\n", (int)(signed char)val);
+        else if (sz == 2) printf("    .word %d\n", (int)(short)val);
+        else if (sz == 8) printf("    .quad %lld\n", val);
+        else printf("    .long %d\n", (int)val);
+    } else if (ANODE_CODE(init) == STRING_CST) {
+        const char *s = ((anode_string_cst*)init)->pointer;
+        if (s[0] == '"') s++;
+        const char *end = s + strlen(s) - 1;
+        if (end > s && *end == '"') { }
+        printf("    .string \"");
+        for (const char *p = s; p < end; p++) {
+            if (*p == '\\') printf("\\\\");
+            else if (*p == '"') printf("\\\"");
+            else if (*p == '\n') printf("\\n");
+            else putchar(*p);
+        }
+        printf("\"\n");
+    } else if (ANODE_CODE(init) == ADDR_EXPR) {
+        anode target = ANODE_OPERAND(init, 0);
+        if (target && ANODE_CODE(target) == VAR_DECL) {
+            const char *tname = IDENTIFIER_POINTER(decl_name(target));
+            printf("    .quad %s\n", tname);
+        } else if (target && ANODE_CODE(target) == ARRAY_REF) {
+            anode arr_base = ANODE_OPERAND(target, 0);
+            anode arr_idx = ANODE_OPERAND(target, 1);
+            if (arr_base && ANODE_CODE(arr_base) == VAR_DECL &&
+                arr_idx && ANODE_CODE(arr_idx) == INTEGER_CST) {
+                const char *bname = IDENTIFIER_POINTER(decl_name(arr_base));
+                int elem_sz = 4;
+                if (arr_base->type && arr_base->type->is_array()) {
+                    auto *at = static_cast<const lightc::ArrayType*>(arr_base->type);
+                    if (at->element()) elem_sz = at->element()->size();
+                }
+                long long offset = (long long)((anode_int_cst*)arr_idx)->int_cst * elem_sz;
+                printf("    .quad %s+%lld\n", bname, offset);
+            } else {
+                printf("    .quad 0\n");
+            }
+        } else {
+            printf("    .quad 0\n");
+        }
+    } else {
+        if (sz >= 8) printf("    .quad 0\n");
+        else printf("    .long 0\n");
+    }
+}
+
 void usage(const char* prog) {
     fprintf(stderr, "Usage: %s [options] [input.c]\n", prog);
     fprintf(stderr, "If no input file is given, reads from stdin.\n\n");
@@ -127,6 +272,11 @@ int main(int argc, char** argv){
 				if (ANODE_CODE(var) == FUNCTION_DECL) continue;
 				g_global_vars.insert(var);
 				anode init = decl_initial(var);
+				// Unwrap CONVERT_EXPR/NOP_EXPR/NON_LVALUE_EXPR wrappers
+				while (init && (ANODE_CODE(init) == CONVERT_EXPR ||
+				                ANODE_CODE(init) == NOP_EXPR ||
+				                ANODE_CODE(init) == NON_LVALUE_EXPR))
+					init = ANODE_OPERAND(init, 0);
 				if (init) {
 					const char *name = IDENTIFIER_POINTER(decl_name(var));
 					bool is_ptr = var->type && var->type->is_pointer();
@@ -157,31 +307,10 @@ int main(int argc, char** argv){
 					} else {
 						if (!has_data) { printf("    .data\n"); has_data = true; }
 						printf("    .globl %s\n", name);
-						printf("    .align 4\n");
+						int sz = var->type ? var->type->size() : 4;
+						printf("    .align %d\n", sz >= 8 ? 8 : 4);
 						printf("%s:\n", name);
-						if (ANODE_CODE(init) == INTEGER_CST) {
-							int val = ((anode_int_cst*)init)->cst();
-							int sz = var->type ? var->type->size() : 4;
-							if (sz == 1) printf("    .byte %d\n", val);
-							else if (sz == 2) printf("    .word %d\n", val);
-							else if (sz == 8) printf("    .quad %d\n", val);
-							else printf("    .long %d\n", val);
-						} else if (ANODE_CODE(init) == STRING_CST) {
-							const char *s = ((anode_string_cst*)init)->pointer;
-							if (s[0] == '"') s++;
-							const char *end = s + strlen(s) - 1;
-							if (end > s && *end == '"') { /* strip trailing quote */ }
-							printf("    .string \"");
-							for (const char *p = s; p < end; p++) {
-								if (*p == '\\') printf("\\\\");
-								else if (*p == '"') printf("\\\"");
-								else if (*p == '\n') printf("\\n");
-								else putchar(*p);
-							}
-							printf("\"\n");
-						} else {
-							printf("    .long 0\n");
-						}
+						emit_global_init_value(init, var->type, str_label);
 					}
 				}
 			}
@@ -201,7 +330,7 @@ int main(int argc, char** argv){
 					int sz = var->type ? var->type->size() : 4;
 					if (sz <= 0) sz = 4;
 					printf("    .globl %s\n", name);
-					printf("    .align 4\n");
+					printf("    .align %d\n", sz >= 8 ? 8 : 4);
 					printf("%s:\n", name);
 					printf("    .zero %d\n", sz);
 				}
@@ -228,6 +357,7 @@ int main(int argc, char** argv){
 		if (!func_name) func_name = "main";
 		anode func_params = ((anode_expr*)stmt)->func_params_;
 		bool func_is_static = stmt->static_flag != 0;
+		const lightc::Type *func_ret_type = ((anode_expr*)stmt)->func_ret_type_;
 
 		// Reset per-function state
 		memset(entry_exit_blocks, 0, sizeof(entry_exit_blocks));
@@ -256,7 +386,7 @@ int main(int argc, char** argv){
 		remove_dead_copies(ENTRY_BLOCK_PTR->next);
 
 		// Backend pipeline: isel → RA → emit
-		pipeline.run(ENTRY_BLOCK_PTR->next, func_name, func_params, func_is_static);
+		pipeline.run(ENTRY_BLOCK_PTR->next, func_name, func_params, func_is_static, func_ret_type);
 	}
 
 	delete isel;

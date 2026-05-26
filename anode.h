@@ -305,6 +305,8 @@ public:
         } a;
         }u1;
 
+        int bitfield_width;   // >0 if this decl is a bitfield
+
         anode size_unit;
         anode arguments;
         anode result;
@@ -321,8 +323,9 @@ public:
         bool is_tmp;
         int pointer_depth;  // number of '*' in declarator (0 = not a pointer)
         int array_length;   // array size from [N], -1 = incomplete, 0 = not array
+        std::vector<int> array_dims; // all [N] dimensions, outermost first
 
-        anode_decl():is_tmp(false),pointer_depth(0),array_length(0){}
+        anode_decl():is_tmp(false),pointer_depth(0),array_length(0),bitfield_width(0){}
 
 };
 
@@ -338,6 +341,7 @@ public:
             //compound_decl_list = NULL;
             func_name_ = NULL;
             func_params_ = NULL;
+            func_ret_type_ = NULL;
         }
         ~anode_expr(){
             free(operands);
@@ -349,6 +353,7 @@ public:
         anode compound_decl_list_outer;
         const char *func_name_;  // function name for COMPOUND_STMT (function body)
         anode func_params_;      // function parameters (PARM_DECL chain) for COMPOUND_STMT
+        const lightc::Type *func_ret_type_; // function return type
 
 };
 class anode_block : public anode_node {

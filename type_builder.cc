@@ -19,10 +19,13 @@ const lightc::Type* TypeBuilder::add_char() {
 }
 
 const lightc::Type* TypeBuilder::add_short() {
+    short_ = true;
     return unsigned_ ? ctx_->ushort_ty : ctx_->short_ty;
 }
 
 const lightc::Type* TypeBuilder::add_int() {
+    if (short_)
+        return unsigned_ ? ctx_->ushort_ty : ctx_->short_ty;
     if (long_count_ >= 1)
         return unsigned_ ? ctx_->ulong_ty : ctx_->long_ty;
     return unsigned_ ? ctx_->uint_ty : ctx_->int_ty;
@@ -85,6 +88,12 @@ void TypeBuilder::add_struct_field(const lightc::Type *spec_type, anode declarat
         anode d = (anode_code(t) == ANODE_LIST) ? ANODE_VALUE(t) : t;
         if (!d) continue;
         lightc::FieldDecl fd;
+        int bw = 0;
+        if (ANODE_CODE(d) == DECL_STMT) d = ANODE_OPERAND(d, 0);
+        if (d && ANODE_CODE(d) == VAR_DECL) {
+            anode_decl *decl = (anode_decl*)d;
+            bw = decl->bitfield_width;
+        }
         if (ANODE_CODE(d) == IDENTIFIER_NODE)
             fd.name = IDENTIFIER_POINTER(d);
         else if (((anode_decl*)d)->name)
@@ -93,6 +102,10 @@ void TypeBuilder::add_struct_field(const lightc::Type *spec_type, anode declarat
             fd.name = "";
         fd.type = spec_type;
         fd.offset = 0;
+        if (bw > 0) {
+            fd.bit_width = bw;
+            fd.bit_offset = 0;
+        }
         if (fd.type)
             struct_fields_.push_back(fd);
     }
