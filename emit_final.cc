@@ -6,6 +6,32 @@
 #include <vector>
 #include <map>
 #include <set>
+#include <string>
+
+// Escape string for assembly .string directive
+static std::string escape_asm_string(const std::string &s) {
+    std::string out;
+    out.reserve(s.size());
+    for (char c : s) {
+        switch (c) {
+        case '"':  out += "\\\""; break;
+        case '\\': out += "\\\\"; break;
+        case '\n': out += "\\n"; break;
+        case '\t': out += "\\t"; break;
+        case '\0': out += "\\0"; break;
+        case '\r': out += "\\r"; break;
+        default:
+            if ((unsigned char)c < 0x20) {
+                char buf[8];
+                snprintf(buf, sizeof(buf), "\\%03o", (unsigned char)c);
+                out += buf;
+            } else {
+                out += c;
+            }
+        }
+    }
+    return out;
+}
 
 // Map physical register ID (from MFRegisterAllocator) → 64-bit assembly name
 static const char* preg_name_64_by_id(int id) {
@@ -308,31 +334,6 @@ void emit_final_assembly(MachineFunction &mf, MFRegisterAllocator *ra, TargetABI
         for (size_t i = 0; i < mf.insns.size(); i++) {
             MInsn &insn = mf.insns[i];
 
-            // Helper: load vreg to %eax (handles spill)
-            auto load_eax = [&](int vreg) {
-                if (insn.ps[0] >= 0 && vreg == insn.vs[0]) {
-                    if (ra->is_spilled(vreg)) {
-                        printf("    movl %d(%%rbp), %%eax\n",
-                               spill_offset(ra->get_spill_slot(vreg), var_stack));
-                    } else if (ra->get_preg(vreg) != 0) { // 0 = %eax
-                        printf("    movl %s, %%eax\n", preg_name(ra->get_preg(vreg)));
-                    }
-                } else if (insn.ps[1] >= 0 && vreg == insn.vs[1]) {
-                    if (ra->is_spilled(vreg)) {
-                        printf("    movl %d(%%rbp), %%eax\n",
-                               spill_offset(ra->get_spill_slot(vreg), var_stack));
-                    } else if (ra->get_preg(vreg) != 0) {
-                        printf("    movl %s, %%eax\n", preg_name(ra->get_preg(vreg)));
-                    }
-                } else {
-                    // No physical reg info, use spill slot
-                    if (ra->is_spilled(vreg)) {
-                        printf("    movl %d(%%rbp), %%eax\n",
-                               spill_offset(ra->get_spill_slot(vreg), var_stack));
-                    }
-                }
-            };
-
             switch (insn.op) {
             case MOP_PROLOGUE: {
                 int frame = var_stack + ra->stack_slots() * 8;
@@ -346,7 +347,7 @@ void emit_final_assembly(MachineFunction &mf, MFRegisterAllocator *ra, TargetABI
                     printf("    .section .rodata\n");
                     for (auto &sp : mf.string_pool) {
                         printf("%s:\n", sp.first.c_str());
-                        printf("    .string \"%s\"\n", sp.second.c_str());
+                        printf("    .string \"%s\"\n", escape_asm_string(sp.second).c_str());
                     }
                 }
                 printf("    .text\n");
@@ -1625,7 +1626,7 @@ void emit_final_assembly(MachineFunction &mf, MFRegisterAllocator *ra, TargetABI
                     printf("    .section .rodata\n");
                     for (auto &sp : mf.string_pool) {
                         printf("%s:\n", sp.first.c_str());
-                        printf("    .string \"%s\"\n", sp.second.c_str());
+                        printf("    .string \"%s\"\n", escape_asm_string(sp.second).c_str());
                     }
                 }
                 printf("    .text\n");

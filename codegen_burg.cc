@@ -1174,12 +1174,7 @@ private:
                 int sz0 = op0 && op0->type ? op0->type->size() : -1;
                 int sz1 = op1 && op1->type ? op1->type->size() : -1;
                 int cmp_sz = get_cmp_op_size(node->ir_node);
-                if (sz0 != cmp_sz || sz1 != cmp_sz) {
-                    fprintf(stderr, "DBG CMP: op0=%s sz=%d op1=%s sz=%d cmp_sz=%d\n",
-                        op0 ? anode_code_name(anode_code(op0)) : "null", sz0,
-                        op1 ? anode_code_name(anode_code(op1)) : "null", sz1,
-                        cmp_sz);
-                }
+                (void)sz0; (void)sz1; (void)cmp_sz;
             }
             MInsn cmp;
             cmp.op = is_fp ? MOP_FCMP : MOP_CMP;
