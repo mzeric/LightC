@@ -182,30 +182,28 @@ void eliminate_phis(basic_block_t *start) {
         }
 
         // For each predecessor, order copies topologically and insert them
+        // Cache insert_point per pred to avoid re-scanning the statement chain
         for (auto &kv : pred_copies) {
             basic_block_t *pred = kv.first;
             vector<Copy> &copies = kv.second;
 
             order_copies_for_pred(copies, pred);
 
+            // Find insert point once for this pred
+            anode insert_point = find_insert_point(pred);
             for (auto &c : copies) {
-                insert_copy_before_terminator(pred, c.lhs, c.rhs);
-                const char *lhs_name = "?";
-                const char *rhs_name = "?";
-                if (anode_code(c.lhs) == IR_SSA_NAME) {
-                    anode dn = decl_name(((anode_ssa_name*)c.lhs)->var);
-                    if (dn) lhs_name = IDENTIFIER_POINTER(dn);
+                anode copy_stmt = build_stmt(MODIFY_EXPR, c.lhs, c.rhs);
+                anode copy_list = build_list(NULL, copy_stmt);
+                if (insert_point == NULL) {
+                    ANODE_CHAIN(copy_list) = pred->entry;
+                    pred->entry = copy_list;
+                } else {
+                    anode next = ANODE_CHAIN(insert_point);
+                    ANODE_CHAIN(insert_point) = copy_list;
+                    ANODE_CHAIN(copy_list) = next;
                 }
-                if (anode_code(c.rhs) == IR_SSA_NAME) {
-                    anode dn = decl_name(((anode_ssa_name*)c.rhs)->var);
-                    if (dn) rhs_name = IDENTIFIER_POINTER(dn);
-                }
-                else if (anode_code(c.rhs) == VAR_DECL) {
-                    anode dn = decl_name(c.rhs);
-                    if (dn) rhs_name = IDENTIFIER_POINTER(dn);
-                }
-                fprintf(stderr, "  insert copy in BB%d: %s = %s (from BB%d)\n",
-                        pred->index, lhs_name, rhs_name, pred->index);
+                // Subsequent copies insert after the previous one
+                insert_point = copy_list;
             }
         }
 
