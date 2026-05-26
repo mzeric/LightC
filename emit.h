@@ -27,6 +27,8 @@ public:
             if (var->type) {
                 int tsz = var->type->size();
                 if (tsz > 0) sz = tsz;
+                if (var->type->is_pointer()) sz = 8;
+                // Arrays: use the full array size from type
             }
             if (sz <= 0) sz = 4;
             // Align current offset down, then allocate sz bytes
