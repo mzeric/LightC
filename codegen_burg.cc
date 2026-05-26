@@ -920,7 +920,9 @@ private:
             matcher_.match(dag);
             return emit_from_dag(dag);
         }
-        // Fallback: direct emission
+        // Fallback: direct emission (should be eliminated eventually)
+        fprintf(stderr, "[codegen_burg] WARNING: DAG match failed, using direct emission for %s\n",
+                anode_code_name(anode_code(expr)));
         return emit_direct(expr);
     }
 
