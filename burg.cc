@@ -102,6 +102,11 @@ BurgNode* BurgMatcher::build_dag(anode expr) {
         node->nkids = 1;
         if (node->kids[0]) node->kids[0]->parent = node;
         break;
+    case CALL_EXPR:
+        // Call: no DAG kids (arguments handled at emission time).
+        // Keep the ir_node for func/args access.
+        node->nkids = 0;
+        break;
     default:
         // Unsupported node type — let emit_direct handle it
         delete node;
