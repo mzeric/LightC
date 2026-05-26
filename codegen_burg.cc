@@ -79,26 +79,50 @@ public:
                     store.is_double = loc.is_double;
                     mf_->emit(store);
                 } else if (loc.kind == ArgLoc::REG_GP) {
-                    // Integer param: load from GP register to stack
-                    bool is_ptr = val->type && (val->type->is_pointer() || val->type->is_array());
-                    bool is_64 = is_ptr || (val->type && val->type->size() == 8);
-                    int vreg = mf_->new_vreg();
-                    MInsn mov;
-                    mov.op = MOP_MOV_REG;
-                    mov.vd = vreg;
-                    mov.vs[0] = -1;
-                    mov.abi_reg = ABI_GP_ARG;
-                    mov.abi_index = loc.index;  // physical GP reg
-                    mov.ptr_sz = is_64;
-                    mf_->emit(mov);
+                    bool is_agg = val->type && val->type->is_aggregate();
+                    if (is_agg && loc.num_regs > 1) {
+                        // Struct passed in multiple registers: load each eightbyte
+                        int base_off = locs_.get_offset(val);
+                        for (int i = 0; i < loc.num_regs; i++) {
+                            int vreg = mf_->new_vreg();
+                            MInsn mov;
+                            mov.op = MOP_MOV_REG;
+                            mov.vd = vreg;
+                            mov.vs[0] = -1;
+                            mov.abi_reg = ABI_GP_ARG;
+                            mov.abi_index = loc.regs[i];
+                            mov.ptr_sz = true;
+                            mf_->emit(mov);
 
-                    MInsn store;
-                    store.op = MOP_STORE;
-                    store.vs[0] = vreg;
-                    store.fp_offset = locs_.get_offset(val);
-                    store.ptr_sz = is_64;
-                    store.op_size = get_op_size(val);
-                    mf_->emit(store);
+                            MInsn store;
+                            store.op = MOP_STORE;
+                            store.vs[0] = vreg;
+                            store.fp_offset = base_off + i * 8;
+                            store.ptr_sz = true;
+                            mf_->emit(store);
+                        }
+                    } else {
+                        // Integer/pointer param: load from GP register to stack
+                        bool is_ptr = val->type && (val->type->is_pointer() || val->type->is_array());
+                        bool is_64 = is_ptr || (val->type && val->type->size() == 8);
+                        int vreg = mf_->new_vreg();
+                        MInsn mov;
+                        mov.op = MOP_MOV_REG;
+                        mov.vd = vreg;
+                        mov.vs[0] = -1;
+                        mov.abi_reg = ABI_GP_ARG;
+                        mov.abi_index = loc.index;
+                        mov.ptr_sz = is_64;
+                        mf_->emit(mov);
+
+                        MInsn store;
+                        store.op = MOP_STORE;
+                        store.vs[0] = vreg;
+                        store.fp_offset = locs_.get_offset(val);
+                        store.ptr_sz = is_64;
+                        store.op_size = get_op_size(val);
+                        mf_->emit(store);
+                    }
                 }
                 // TODO: ArgLoc::STACK — load from caller's stack area
             }
@@ -492,27 +516,71 @@ private:
         for (anode a = args; a; a = ANODE_CHAIN(a)) {
             anode arg = ANODE_VALUE(a);
             if (!arg) continue;
-            int vr = emit_expr(arg);
-            ArgLoc loc = abi_->assign_arg(cum, arg->type);
-            if (loc.kind == ArgLoc::REG_SSE) {
-                MInsn set_arg;
-                set_arg.op = MOP_SET_FARG;
-                set_arg.vs[0] = vr;
-                set_arg.imm = loc.index;  // physical XMM reg
-                set_arg.is_fp = true;
-                set_arg.is_double = loc.is_double;
-                mf_->emit(set_arg);
-            } else if (loc.kind == ArgLoc::REG_GP) {
-                MInsn set_arg;
-                set_arg.op = MOP_SET_ARG;
-                set_arg.vs[0] = vr;
-                set_arg.imm = loc.index;  // physical GP reg
-                int arg_sz = get_op_size(arg);
-                if (arg_sz > 0 && arg_sz < 8) {
-                    set_arg.op_size = arg_sz;
-                    set_arg.is_unsigned = is_type_unsigned(arg);
+            const lightc::Type *arg_type = arg->type;
+            bool is_agg = arg_type && arg_type->is_aggregate();
+            ArgLoc loc = abi_->assign_arg(cum, arg_type);
+
+            if (is_agg && loc.kind == ArgLoc::REG_GP && loc.num_regs > 1) {
+                // Struct arg passed in multiple registers: load each eightbyte
+                // Determine source: local/global VAR_DECL or PARM_DECL
+                anode base_var = arg;
+                if (anode_code(arg) == IR_SSA_NAME)
+                    base_var = ((anode_ssa_name*)arg)->var;
+                int acode = anode_code(base_var);
+
+                for (int i = 0; i < loc.num_regs; i++) {
+                    int vreg = mf_->new_vreg();
+                    if (acode == VAR_DECL && g_global_vars.count(base_var)) {
+                        // Global struct: load eightbyte from global label
+                        MInsn load;
+                        load.op = MOP_LOAD_GLOBAL;
+                        load.vd = vreg;
+                        anode nm = decl_name(base_var);
+                        load.label = nm ? IDENTIFIER_POINTER(nm) : "unknown";
+                        load.ptr_sz = true;
+                        load.fp_offset = i * 8;
+                        mf_->emit(load);
+                    } else {
+                        // Local/param struct: load eightbyte from stack
+                        locs_.alloc(base_var);
+                        MInsn load;
+                        load.op = MOP_LOAD;
+                        load.vd = vreg;
+                        load.fp_offset = locs_.get_offset(base_var) + i * 8;
+                        load.ptr_sz = true;
+                        mf_->emit(load);
+                    }
+
+                    MInsn set_arg;
+                    set_arg.op = MOP_SET_ARG;
+                    set_arg.vs[0] = vreg;
+                    set_arg.imm = loc.regs[i];
+                    set_arg.ptr_sz = true;
+                    mf_->emit(set_arg);
                 }
-                mf_->emit(set_arg);
+            } else {
+                // Scalar or single-register arg
+                int vr = emit_expr(arg);
+                if (loc.kind == ArgLoc::REG_SSE) {
+                    MInsn set_arg;
+                    set_arg.op = MOP_SET_FARG;
+                    set_arg.vs[0] = vr;
+                    set_arg.imm = loc.index;
+                    set_arg.is_fp = true;
+                    set_arg.is_double = loc.is_double;
+                    mf_->emit(set_arg);
+                } else if (loc.kind == ArgLoc::REG_GP) {
+                    MInsn set_arg;
+                    set_arg.op = MOP_SET_ARG;
+                    set_arg.vs[0] = vr;
+                    set_arg.imm = loc.index;
+                    int arg_sz = get_op_size(arg);
+                    if (arg_sz > 0 && arg_sz < 8) {
+                        set_arg.op_size = arg_sz;
+                        set_arg.is_unsigned = is_type_unsigned(arg);
+                    }
+                    mf_->emit(set_arg);
+                }
             }
             // TODO: ArgLoc::STACK — push onto stack
         }
@@ -631,6 +699,7 @@ private:
                     store.op = MOP_STORE_IND;
                     store.vs[0] = vaddr;
                     store.vs[1] = vr;
+                    store.op_size = get_op_size(lhs);
                     mf_->emit(store);
                 }
             }

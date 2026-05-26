@@ -20,7 +20,9 @@ struct ArgLoc {
         HIDDEN_PTR  // hidden pointer arg for large return values
     };
     Kind kind = NONE;
-    int  index = -1;       // register id or stack word offset
+    int  index = -1;       // register id or stack word offset (first reg for multi-reg)
+    int  num_regs = 1;     // number of GP registers consumed (1 or 2 for struct eightbytes)
+    int  regs[2] = {-1, -1}; // physical reg ids for up to 2 eightbytes
     bool is_fp = false;
     bool is_double = false;
 };

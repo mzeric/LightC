@@ -69,17 +69,34 @@ ArgLoc X86_64ABI::assign_arg(ABICumulative &cum, const lightc::Type *type) const
         return loc;
     }
 
-    // Struct → TODO: classify_argument. For now, treat as GP arg.
+    // Struct/union → classify by size (x86-64 SysV: up to 2 eightbytes in GP regs)
     if (type->is_aggregate()) {
-        // TODO: proper struct classification per ABI
-        if (cum.gp_used < max_gp) {
-            loc.kind = ArgLoc::REG_GP;
-            loc.index = GP_ARG_REGS[cum.gp_used];
-            cum.gp_used++;
-        } else {
+        int sz = type->size();
+        // Check for float fields (TODO: full eightbyte classification)
+        bool has_float_field = false;
+        // For now: all-integer structs ≤ 16 bytes → GP registers
+        int num_eb = (sz + 7) / 8;  // number of eightbytes
+        if (num_eb > 2 || has_float_field) {
+            // Large struct or mixed → pass on stack
             loc.kind = ArgLoc::STACK;
             loc.index = cum.stack_words;
-            cum.stack_words++;
+            cum.stack_words += num_eb;
+            return loc;
+        }
+        // 1 or 2 GP registers
+        if (cum.gp_used + num_eb <= max_gp) {
+            loc.kind = ArgLoc::REG_GP;
+            loc.num_regs = num_eb;
+            for (int i = 0; i < num_eb; i++) {
+                loc.regs[i] = GP_ARG_REGS[cum.gp_used + i];
+            }
+            loc.index = loc.regs[0];
+            cum.gp_used += num_eb;
+        } else {
+            // Not enough GP regs → pass on stack
+            loc.kind = ArgLoc::STACK;
+            loc.index = cum.stack_words;
+            cum.stack_words += num_eb;
         }
         return loc;
     }

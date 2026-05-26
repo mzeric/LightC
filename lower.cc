@@ -210,6 +210,19 @@ int get_field_offset(anode base, anode field_name) {
     return 0;
 }
 
+const lightc::Type *get_field_type(anode base, anode field_name) {
+    const char *fname = nullptr;
+    if (field_name && ANODE_CODE(field_name) == IDENTIFIER_NODE)
+        fname = IDENTIFIER_POINTER(field_name);
+    if (!fname) return nullptr;
+    if (base->type && base->type->is_aggregate()) {
+        auto *st = static_cast<const lightc::StructType*>(base->type);
+        auto *fd = st->find_field(fname);
+        if (fd) return fd->type;
+    }
+    return nullptr;
+}
+
 // Get bitfield info for a field access. Returns bit_width (>0) if bitfield, 0 otherwise.
 static int get_field_bitwidth(anode base, anode field_name, bool &is_signed) {
     is_signed = false;
@@ -360,10 +373,12 @@ anode normalize_lhs(anode lhs, anode_seq *pre) {
     }
     case COMPONENT_REF: {
         anode base = ANODE_OPERAND(lhs, 0);
+        anode field_name = ANODE_OPERAND(lhs, 1);
         anode addr = lower_address(base, pre);
-        int offset = get_field_offset(base, ANODE_OPERAND(lhs, 1));
+        int offset = get_field_offset(base, field_name);
         anode mem = build_stmt(MEM_REF, addr, make_int_cst(offset));
-        mem->type = lhs->type;
+        mem->type = get_field_type(base, field_name);
+        if (!mem->type) mem->type = lhs->type;
         return mem;
     }
     case ARROW_EXPR: {
@@ -431,7 +446,8 @@ anode lower_rvalue(anode expr, anode_seq *pre) {
         bool bf_signed = false;
         int bf_width = get_field_bitwidth(base, field_name, bf_signed);
         anode mem = build_stmt(MEM_REF, addr, make_int_cst(offset));
-        mem->type = expr->type;
+        mem->type = get_field_type(base, field_name);
+        if (!mem->type) mem->type = expr->type;
 
         if (bf_width > 0 && bf_width < 32) {
             // Load the storage unit as int

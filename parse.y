@@ -962,6 +962,7 @@ struct_declaration_list
 struct_declaration
 	: specifier_qualifier_list struct_declarator_list ';' {
 		g_type_builder->add_struct_field($1, $2);
+		reset_type_specifiers();
 	}
 	;
 

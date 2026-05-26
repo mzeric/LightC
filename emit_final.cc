@@ -1172,10 +1172,17 @@ void emit_final_assembly(MachineFunction &mf, MFRegisterAllocator *ra, TargetABI
                 int sz = insn.op_size > 0 ? insn.op_size : (insn.ptr_sz ? 8 : 4);
                 int preg_d = insn.pd >= 0 ? insn.pd : 0;
                 const char *name = insn.label ? insn.label : "unknown";
+                int goff = (int)insn.fp_offset;  // offset from global label (for struct eightbytes)
+                const char *off_str = "";
+                char off_buf[32];
+                if (goff != 0) {
+                    snprintf(off_buf, sizeof(off_buf), "%+d", goff);
+                    off_str = off_buf;
+                }
                 if (sz <= 2) {
                     const char *mn = insn.is_unsigned ? movzx_mnemonic(sz, 4) : movsx_mnemonic(sz, 4);
                     const char *dst = preg_name_by_size(preg_d, 4);
-                    printf("    %s %s(%%rip), %s\n", mn, name, dst);
+                    printf("    %s %s%s(%%rip), %s\n", mn, name, off_str, dst);
                     if (insn.vd >= 0 && ra->is_spilled(insn.vd)) {
                         printf("    movl %s, %d(%%rbp)\n", dst,
                                spill_offset(ra->get_spill_slot(insn.vd), var_stack));
@@ -1183,7 +1190,7 @@ void emit_final_assembly(MachineFunction &mf, MFRegisterAllocator *ra, TargetABI
                 } else {
                     const char *mn = mov_mnemonic(sz);
                     const char *dst = preg_name_by_size(preg_d, sz);
-                    printf("    %s %s(%%rip), %s\n", mn, name, dst);
+                    printf("    %s %s%s(%%rip), %s\n", mn, name, off_str, dst);
                     if (insn.vd >= 0 && ra->is_spilled(insn.vd)) {
                         printf("    %s %s, %d(%%rbp)\n", mn, dst,
                                spill_offset(ra->get_spill_slot(insn.vd), var_stack));
