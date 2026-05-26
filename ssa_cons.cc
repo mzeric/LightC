@@ -450,8 +450,7 @@ basic_block_t *build_switch_cfg(anode switch_stmt, basic_block_t *list, basic_bl
 				default_idx = (int)cases.size();
 			cases.push_back(ci);
 		} else if (!cases.empty()) {
-			if (ANODE_CODE(s) != BREAK_STMT)
-				cases.back().stmts.push_back(s);
+			cases.back().stmts.push_back(s);
 		}
 	}
 
@@ -470,6 +469,9 @@ basic_block_t *build_switch_cfg(anode switch_stmt, basic_block_t *list, basic_bl
 	//    exit:
 
 	anode_label *exit_label = new anode_label("switch_exit");
+
+	// Push exit label so BREAK_STMT inside switch body resolves correctly
+	break_label_stack.push_back(exit_label);
 
 	// Collect non-default case indices
 	std::vector<int> case_indices;
@@ -543,6 +545,7 @@ basic_block_t *build_switch_cfg(anode switch_stmt, basic_block_t *list, basic_bl
 		make_edge(be, exit_bb, EDGE_PASSTHOUGH);
 	}
 
+	break_label_stack.pop_back();
 	return exit_bb;
 }
 
