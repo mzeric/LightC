@@ -59,37 +59,36 @@ static void order_copies_for_pred(vector<Copy> &copies, basic_block_t *pred) {
     if (copies.size() <= 1)
         return;
 
-    // Build dependency: copy i depends on copy j if copies[i].rhs == copies[j].lhs
-    // and copies[i].rhs != copies[i].lhs (not a self-copy).
-    // Simple approach: detect if any rhs is also a lhs in the set.
-    // If so, we need to reorder. For small sets (typical phi counts), a simple
-    // topological sort suffices.
-
     int n = copies.size();
-    vector<char> done(n, 0);
     vector<Copy> ordered;
     ordered.reserve(n);
 
-    // Repeatedly pick a copy whose rhs is not a lhs of any unfinished copy
+    // Track unfinished lhs values for O(log n) blocked checks
+    set<anode> pending_lhs;
+    for (int i = 0; i < n; i++)
+        pending_lhs.insert(copies[i].lhs);
+
+    vector<char> done(n, 0);
+
+    // Repeatedly pick a copy whose rhs is not a pending lhs (of a different copy)
     bool progress = true;
     while (progress && (int)ordered.size() < n) {
         progress = false;
         for (int i = 0; i < n; i++) {
             if (done[i])
                 continue;
-            // Check if copies[i].rhs is the lhs of any unfinished copy (other than self)
-            bool blocked = false;
-            for (int j = 0; j < n; j++) {
-                if (done[j] || i == j)
-                    continue;
-                if (copies[j].lhs == copies[i].rhs) {
-                    blocked = true;
-                    break;
-                }
-            }
-            if (!blocked) {
+            // Self-copy (lhs == rhs) is never blocked
+            if (copies[i].lhs == copies[i].rhs) {
                 ordered.push_back(copies[i]);
                 done[i] = true;
+                pending_lhs.erase(copies[i].lhs);
+                progress = true;
+                continue;
+            }
+            if (pending_lhs.find(copies[i].rhs) == pending_lhs.end()) {
+                ordered.push_back(copies[i]);
+                done[i] = true;
+                pending_lhs.erase(copies[i].lhs);
                 progress = true;
             }
         }
@@ -98,7 +97,6 @@ static void order_copies_for_pred(vector<Copy> &copies, basic_block_t *pred) {
     // If not all copies are ordered, there's a cycle.
     // Break the cycle by saving the first remaining copy's rhs to a temp.
     if ((int)ordered.size() < n) {
-        // Find first unfinished copy
         int cycle_idx = -1;
         for (int i = 0; i < n; i++) {
             if (!done[i]) {
@@ -106,13 +104,11 @@ static void order_copies_for_pred(vector<Copy> &copies, basic_block_t *pred) {
                 break;
             }
         }
-        // Save its rhs to a temp, then do all remaining copies, then temp → lhs
         Copy &c = copies[cycle_idx];
         anode temp_var = create_tmp_var(c.rhs);
         anode temp_copy = build_stmt(MODIFY_EXPR, temp_var, c.rhs);
         anode temp_list = build_list(NULL, temp_copy);
 
-        // Insert temp save before the terminator
         anode insert_point = find_insert_point(pred);
         if (insert_point == NULL) {
             ANODE_CHAIN(temp_list) = pred->entry;
@@ -123,28 +119,20 @@ static void order_copies_for_pred(vector<Copy> &copies, basic_block_t *pred) {
             ANODE_CHAIN(temp_list) = next;
         }
 
-        // Replace c.rhs with temp_var in the copy
         c.rhs = temp_var;
         ordered.push_back(c);
         done[cycle_idx] = true;
+        pending_lhs.erase(c.lhs);
 
-        // Process remaining copies with the temp substitution
         while ((int)ordered.size() < n) {
             for (int i = 0; i < n; i++) {
                 if (done[i])
                     continue;
-                bool blocked = false;
-                for (int j = 0; j < n; j++) {
-                    if (done[j] || i == j)
-                        continue;
-                    if (copies[j].lhs == copies[i].rhs) {
-                        blocked = true;
-                        break;
-                    }
-                }
-                if (!blocked) {
+                if (copies[i].lhs == copies[i].rhs ||
+                    pending_lhs.find(copies[i].rhs) == pending_lhs.end()) {
                     ordered.push_back(copies[i]);
                     done[i] = true;
+                    pending_lhs.erase(copies[i].lhs);
                     break;
                 }
             }
