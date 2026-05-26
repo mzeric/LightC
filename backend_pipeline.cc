@@ -13,11 +13,13 @@ BackendPipeline::BackendPipeline(InstructionSelector *isel,
 }
 
 void BackendPipeline::run(basic_block_t *start, const char *func_name,
-                          anode func_params, bool is_static) {
+                          anode func_params, bool is_static,
+                          const lightc::Type *func_ret_type) {
     MachineFunction mf;
     mf.func_name = func_name ? func_name : "main";
     mf.func_params = func_params;
     mf.is_static = is_static;
+    mf.func_ret_type = func_ret_type;
 
     fprintf(stderr, "=== BackendPipeline isel=%s ra=%s emit=%s abi=%s func=%s ===\n",
             isel_->name(), ra_->name(), emitter_->name(),

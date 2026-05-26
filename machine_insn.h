@@ -9,6 +9,8 @@
 #include <string>
 #include <algorithm>
 
+namespace lightc { class Type; }
+
 // x86-64 machine opcodes (instruction selection output)
 enum MOp {
     MOP_MOV_IMM,      // vd = imm
@@ -19,11 +21,13 @@ enum MOp {
     MOP_SUB,          // vd = vs[0] - vs[1]
     MOP_MUL,          // vd = vs[0] * vs[1]
     MOP_DIV,          // vd = vs[0] / vs[1]  (uses eax/edx implicitly)
+    MOP_MOD,          // vd = vs[0] % vs[1]  (uses eax/edx implicitly, result from edx)
     MOP_AND,          // vd = vs[0] & vs[1]
     MOP_OR,           // vd = vs[0] | vs[1]
     MOP_XOR,          // vd = vs[0] ^ vs[1]
     MOP_SHL,          // vd = vs[0] << vs[1]
-    MOP_SHR,          // vd = vs[0] >> vs[1]
+    MOP_SHR,          // vd = vs[0] >> vs[1]  (logical)
+    MOP_SAR,          // vd = vs[0] >> vs[1]  (arithmetic/signed)
     MOP_NOT,          // vd = ~vs[0]
     MOP_NEG,          // vd = -vs[0]
     MOP_CMP,          // flags = vs[0] cmp vs[1]
@@ -73,7 +77,7 @@ enum MOp {
 };
 
 // Condition codes for CMP/JCC
-enum CC { CC_LT, CC_LE, CC_GT, CC_GE, CC_EQ, CC_NE };
+enum CC { CC_LT, CC_LE, CC_GT, CC_GE, CC_EQ, CC_NE, CC_B, CC_BE, CC_A, CC_AE };
 
 // ABI register reference kind (replaces magic fp_offset markers)
 enum ABIRegKind {
@@ -106,13 +110,15 @@ struct MInsn {
     bool         ptr_sz;       // true if this insn moves/loads/stores a 64-bit pointer
     bool         is_fp;        // true if this insn operates on float/double (SSE register)
     bool         is_double;    // true = 64-bit double, false = 32-bit float
+    bool         is_unsigned;  // true if narrow type is unsigned (affects sign/zero extension)
     int          op_size;      // operand size in bytes: 1(byte), 2(word), 4(dword), 8(qword). 0 = default
+    int          src_size;     // source operand size for widening conversions (0 = same as op_size)
 
     MInsn()
         : op(MOP_NOP), vd(-1), imm(0), fp_offset(0), scale(1), cc(CC_EQ),
           label(nullptr), abi_reg(ABI_NONE), abi_index(0),
           pd(-1), is_spilled(false), ptr_sz(false),
-          is_fp(false), is_double(false), op_size(0) {
+          is_fp(false), is_double(false), is_unsigned(false), op_size(0), src_size(0) {
         vs[0] = vs[1] = -1;
         ps[0] = ps[1] = -1;
     }
@@ -164,9 +170,10 @@ public:
     std::string func_name;  // function name for assembly label
     bool is_static;         // true if static linkage (no .globl)
     anode func_params;      // function parameters (PARM_DECL chain)
+    const lightc::Type *func_ret_type; // function return type
     std::vector<std::pair<std::string, std::string>> string_pool; // label → string content
 
-    MachineFunction() : next_vreg(0), stack_slots(0), is_static(false), func_params(NULL) {}
+    MachineFunction() : next_vreg(0), stack_slots(0), is_static(false), func_params(NULL), func_ret_type(NULL) {}
 
     int new_vreg() { return next_vreg++; }
 
@@ -234,18 +241,24 @@ public:
     }
 
     static void dump_insn(const MInsn& insn, FILE* out = stderr) {
+        const char *sz_tag = "";
+        char sz_buf[8];
+        if (insn.op_size > 0 && insn.op_size != 4) {
+            snprintf(sz_buf, sizeof(sz_buf), "/%d", insn.op_size);
+            sz_tag = sz_buf;
+        }
         switch (insn.op) {
         case MOP_MOV_IMM:
-            fprintf(out, "v%d = MOV_IMM %lld\n", insn.vd, (long long)insn.imm);
+            fprintf(out, "v%d = MOV_IMM%s %lld\n", insn.vd, sz_tag, (long long)insn.imm);
             break;
         case MOP_MOV_REG:
-            fprintf(out, "v%d = MOV_REG v%d\n", insn.vd, insn.vs[0]);
+            fprintf(out, "v%d = MOV_REG%s v%d\n", insn.vd, sz_tag, insn.vs[0]);
             break;
         case MOP_LOAD:
-            fprintf(out, "v%d = LOAD [%d(rbp)]\n", insn.vd, insn.fp_offset);
+            fprintf(out, "v%d = LOAD%s [%d(rbp)]\n", insn.vd, sz_tag, insn.fp_offset);
             break;
         case MOP_STORE:
-            fprintf(out, "STORE [%d(rbp)] v%d\n", insn.fp_offset, insn.vs[0]);
+            fprintf(out, "STORE%s [%d(rbp)] v%d\n", sz_tag, insn.fp_offset, insn.vs[0]);
             break;
         case MOP_ADD:
             fprintf(out, "v%d = ADD v%d, v%d\n", insn.vd, insn.vs[0], insn.vs[1]);
@@ -258,6 +271,9 @@ public:
             break;
         case MOP_DIV:
             fprintf(out, "v%d = DIV v%d, v%d\n", insn.vd, insn.vs[0], insn.vs[1]);
+            break;
+        case MOP_MOD:
+            fprintf(out, "v%d = MOD v%d, v%d\n", insn.vd, insn.vs[0], insn.vs[1]);
             break;
         case MOP_AND:
             fprintf(out, "v%d = AND v%d, v%d\n", insn.vd, insn.vs[0], insn.vs[1]);
@@ -273,6 +289,9 @@ public:
             break;
         case MOP_SHR:
             fprintf(out, "v%d = SHR v%d, v%d\n", insn.vd, insn.vs[0], insn.vs[1]);
+            break;
+        case MOP_SAR:
+            fprintf(out, "v%d = SAR v%d, v%d\n", insn.vd, insn.vs[0], insn.vs[1]);
             break;
         case MOP_NOT:
             fprintf(out, "v%d = NOT v%d\n", insn.vd, insn.vs[0]);
@@ -402,6 +421,10 @@ public:
         case CC_GE: return "GE";
         case CC_EQ: return "EQ";
         case CC_NE: return "NE";
+        case CC_B:  return "B";
+        case CC_BE: return "BE";
+        case CC_A:  return "A";
+        case CC_AE: return "AE";
         }
         return "?";
     }

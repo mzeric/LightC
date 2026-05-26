@@ -6,6 +6,9 @@
 #include "dfa.h"
 #include "anode.h"
 
+static std::vector<anode_label*> break_label_stack;
+static std::vector<anode_label*> continue_label_stack;
+
 static const char *safe_decl_name(anode node) {
 	anode dn = decl_name(node);
 	return dn ? IDENTIFIER_POINTER(dn) : "?";
@@ -45,6 +48,7 @@ int is_branch(anode t){
         switch(anode_code(t)){
             case IF_STMT:
             case WHILE_STMT:
+	    case DO_STMT:
 	    case FOR_STMT:
 	    case SWITCH_STMT:
 	    case COMPOUND_STMT:
@@ -193,9 +197,11 @@ basic_block_t *build_if_cfg(anode if_stmt, basic_block_t *list, basic_block_t *b
 	//FIXME shall we need the then_entry empty-bb
 	then_bb = build_cfg(then_stmt, if_bb, if_bb, "then ");
 	if_bb->succ->flag = EDGE_TRUE;
-	bb_insert_first(then_bb, true_label);
+	// Label goes on the first block of the then-clause (not the last returned by build_cfg)
+	bb_insert_first(if_bb->next ? if_bb->next : then_bb, true_label);
 
 	else_bb = then_bb;
+	basic_block_t *else_after = then_bb ? then_bb->next : nullptr;
 	if(else_stmt){
 		else_bb = build_cfg(else_stmt, then_bb, if_bb, "else ");
 		if_bb->succ->flag = EDGE_FALSE;
@@ -207,7 +213,9 @@ basic_block_t *build_if_cfg(anode if_stmt, basic_block_t *list, basic_block_t *b
 	make_edge(then_bb, if_exit, EDGE_PASSTHOUGH);
 	if(else_stmt){
 		make_edge(else_bb, if_exit, EDGE_PASSTHOUGH);
-		bb_insert_first(else_bb, false_label);
+		// Label goes on the first block of else-clause (not the last)
+		basic_block_t *else_first = (then_bb->next && then_bb->next != else_after) ? then_bb->next : else_bb;
+		bb_insert_first(else_first, false_label);
 
         anode ir_goto_exit = build_stmt(IR_GOTO, exit_label);
 		bb_insert_first(if_exit, exit_label);
@@ -271,8 +279,17 @@ basic_block_t *build_while_cfg(anode while_stmt, basic_block_t *list, basic_bloc
 		cond_bb->succ->flag = EDGE_TRUE;
 
 	current_decl_context = old_c;
+	break_label_stack.push_back(label_while_exit);
+	continue_label_stack.push_back(label_while_cond);
+	basic_block_t *body_save = cond_bb->next;
 	body_bb = build_cfg(while_body, cond_bb, cond_bb, "while body");
-	bb_insert_first(body_bb, label_while_body);
+	continue_label_stack.pop_back();
+	break_label_stack.pop_back();
+	// Label goes on the first block of body (not the last returned by build_cfg)
+	if (cond_bb->next && cond_bb->next != body_save)
+		bb_insert_first(cond_bb->next, label_while_body);
+	else
+		bb_insert_first(body_bb, label_while_body);
 
 	/* Loop back: body -> cond */
 	bb_add_stmt(last_bb(body_bb), ir_goto_cond);
@@ -284,6 +301,55 @@ basic_block_t *build_while_cfg(anode while_stmt, basic_block_t *list, basic_bloc
 
 	return exit_bb;
 }
+
+basic_block_t *build_do_while_cfg(anode do_stmt, basic_block_t *list, basic_block_t *before){
+	anode do_body = ANODE_OPERAND(do_stmt, 0);
+	anode do_cond = ANODE_OPERAND(do_stmt, 1);
+
+	anode_label *label_do_body = new anode_label("label_do_body");
+	anode_label *label_do_cond = new anode_label("label_do_cond");
+	anode_label *label_do_exit = new anode_label("label_do_exit");
+
+	anode old_c = current_decl_context;
+
+	// Body comes first in do-while
+	current_decl_context = old_c;
+	break_label_stack.push_back(label_do_exit);
+	continue_label_stack.push_back(label_do_cond);
+	basic_block_t *body_bb = build_cfg(do_body, list, before, "do_body");
+	continue_label_stack.pop_back();
+	break_label_stack.pop_back();
+
+	// Label the first block of body
+	if (list->next && list->next != body_bb)
+		bb_insert_first(list->next, label_do_body);
+	else
+		bb_insert_first(body_bb, label_do_body);
+
+	// Condition block after body
+	anode ir_jmp_body = build_stmt(IR_JUMP, do_cond, label_do_body);
+	anode ir_goto_exit = build_stmt(IR_GOTO, label_do_exit);
+	basic_block_t *cond_bb = build_cfg(ir_jmp_body, body_bb, body_bb, "do_cond");
+	bb_insert_first(cond_bb, label_do_cond);
+	bb_add_stmt(cond_bb, ir_goto_exit);
+
+	// Back edge: cond -> body (EDGE_TRUE)
+	if (cond_bb->succ)
+		cond_bb->succ->flag = EDGE_TRUE;
+
+	// Find the first body block for the back edge target
+	basic_block_t *first_body = list->next;
+	if (first_body)
+		make_edge(cond_bb, first_body, EDGE_TRUE);
+
+	// Exit block
+	basic_block_t *exit_bb = new_basic_block(NULL, cond_bb, "do_exit");
+	bb_add_stmt(exit_bb, label_do_exit);
+	make_edge(cond_bb, exit_bb, EDGE_FALSE);
+
+	return exit_bb;
+}
+
 basic_block_t *build_for_cfg(anode for_stmt, basic_block_t *list, basic_block_t *before){
 	basic_block_t *cond_bb, *body_bb, *exit_bb;
 
@@ -295,12 +361,14 @@ basic_block_t *build_for_cfg(anode for_stmt, basic_block_t *list, basic_block_t 
 	anode_label *label_for_exit = new anode_label("label_for_exit");
 	anode_label *label_for_cond = new anode_label("label_for_cond");
 	anode_label *label_for_body = new anode_label("label_for_body");
+	anode_label *label_for_incr = new anode_label("label_for_incr");
 
 	/* for(init; cond; expr) body
 	   translates to:
 	     init_bb:  init
 	     cond_bb:  if cond goto body_bb (EDGE_TRUE) else goto exit_bb (EDGE_FALSE)
-	     body_bb:  body; expr; goto cond_bb (back edge)
+	     body_bb:  body
+	     incr_bb:  expr; goto cond_bb (back edge)   <-- continue jumps here
 	     exit_bb:
 	*/
 
@@ -323,10 +391,20 @@ basic_block_t *build_for_cfg(anode for_stmt, basic_block_t *list, basic_block_t 
 
 	/* 3. Build body block */
 	current_decl_context = old_c;
+	break_label_stack.push_back(label_for_exit);
+	continue_label_stack.push_back(label_for_incr);
+	basic_block_t *body_first = cond_bb->next;  // save position before build_cfg
 	body_bb = build_cfg(for_body, cond_bb, cond_bb, "for_body");
-	bb_insert_first(body_bb, label_for_body);
+	continue_label_stack.pop_back();
+	break_label_stack.pop_back();
+	// Label goes on the first block of the body (not the last returned by build_cfg)
+	if (cond_bb->next && cond_bb->next != body_first)
+		bb_insert_first(cond_bb->next, label_for_body);
+	else
+		bb_insert_first(body_bb, label_for_body);
 
-	/* 4. Increment expression at end of body */
+	/* 4. Increment expression at end of body (continue jumps here) */
+	bb_add_stmt(last_bb(body_bb), label_for_incr);
 	if(for_expr){
 		anode ir_expr = build_stmt(EXPR_STMT, for_expr);
 		bb_add_stmt(last_bb(body_bb), ir_expr);
@@ -499,6 +577,9 @@ basic_block_t *build_cfg(anode start_stmt, basic_block_t *list, basic_block_t *b
 				case WHILE_STMT:
 					b = build_while_cfg(stmt, b, b);
 					break;
+				case DO_STMT:
+					b = build_do_while_cfg(stmt, b, b);
+					break;
 				case FOR_STMT:
 					b = build_for_cfg(stmt, b, b);
 					break;
@@ -512,7 +593,17 @@ basic_block_t *build_cfg(anode start_stmt, basic_block_t *list, basic_block_t *b
 			}
 			need_new = 1;/* seperate xx_exit empty bb */
 			continue;
-		}else{
+		} else if (anode_code(stmt) == BREAK_STMT && !break_label_stack.empty()) {
+			anode ir_goto = build_stmt(IR_GOTO, break_label_stack.back());
+			bb_add_stmt(b, ir_goto);
+			need_new = 1;
+			continue;
+		} else if (anode_code(stmt) == CONTINUE_STMT && !continue_label_stack.empty()) {
+			anode ir_goto = build_stmt(IR_GOTO, continue_label_stack.back());
+			bb_add_stmt(b, ir_goto);
+			need_new = 1;
+			continue;
+		} else{
 			bb_add_stmt(b, stmt);
 		}
 

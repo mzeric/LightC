@@ -80,7 +80,8 @@ public:
                     mf_->emit(store);
                 } else if (loc.kind == ArgLoc::REG_GP) {
                     // Integer param: load from GP register to stack
-                    bool is_ptr = val->type && val->type->is_pointer();
+                    bool is_ptr = val->type && (val->type->is_pointer() || val->type->is_array());
+                    bool is_64 = is_ptr || (val->type && val->type->size() == 8);
                     int vreg = mf_->new_vreg();
                     MInsn mov;
                     mov.op = MOP_MOV_REG;
@@ -88,14 +89,15 @@ public:
                     mov.vs[0] = -1;
                     mov.abi_reg = ABI_GP_ARG;
                     mov.abi_index = loc.index;  // physical GP reg
-                    mov.ptr_sz = is_ptr;
+                    mov.ptr_sz = is_64;
                     mf_->emit(mov);
 
                     MInsn store;
                     store.op = MOP_STORE;
                     store.vs[0] = vreg;
                     store.fp_offset = locs_.get_offset(val);
-                    store.ptr_sz = is_ptr;
+                    store.ptr_sz = is_64;
+                    store.op_size = get_op_size(val);
                     mf_->emit(store);
                 }
                 // TODO: ArgLoc::STACK — load from caller's stack area
@@ -122,6 +124,16 @@ public:
                     label_insn.op = MOP_LABEL;
                     label_insn.label = strdup(asm_label.c_str());
                     mf_->emit(label_insn);
+                } else if (anode_code(stmt) == LABEL_EXPR) {
+                    // User-defined label: operand 0 is raw char* identifier
+                    const char* user_label = (const char*)ANODE_OPERAND(stmt, 0);
+                    string key(user_label);
+                    string asm_label = ".L_user_" + key;
+                    label_map[key] = asm_label;
+                    MInsn label_insn;
+                    label_insn.op = MOP_LABEL;
+                    label_insn.label = strdup(asm_label.c_str());
+                    mf_->emit(label_insn);
                 } else {
                     emit_stmt(stmt, label_map);
                 }
@@ -132,6 +144,13 @@ public:
         int raw_size = locs_.stack_size();
         int aligned_size = (raw_size + 15) & ~15;
         mf_->insns[prologue_idx].imm = aligned_size;
+
+        // Ensure function ends with leave+ret (for void functions or missing return)
+        if (mf_->insns.empty() || mf_->insns.back().op != MOP_LEAVE) {
+            MInsn leave;
+            leave.op = MOP_LEAVE;
+            mf_->emit(leave);
+        }
 
         fprintf(stderr, "=== BURG DAG Code Generation done ===\n");
     }
@@ -191,12 +210,12 @@ private:
         return new_label();
     }
 
-    static CC cond_code_to_cc(int cond_code) {
+    static CC cond_code_to_cc(int cond_code, bool is_unsigned = false) {
         switch (cond_code) {
-        case LT_EXPR: return CC_LT;
-        case LE_EXPR: return CC_LE;
-        case GT_EXPR: return CC_GT;
-        case GE_EXPR: return CC_GE;
+        case LT_EXPR: return is_unsigned ? CC_B  : CC_LT;
+        case LE_EXPR: return is_unsigned ? CC_BE : CC_LE;
+        case GT_EXPR: return is_unsigned ? CC_A  : CC_GT;
+        case GE_EXPR: return is_unsigned ? CC_AE : CC_GE;
         case EQ_EXPR: return CC_EQ;
         case NE_EXPR: return CC_NE;
         default: return CC_EQ;
@@ -346,19 +365,24 @@ private:
 
     bool is_float_expr(anode expr) {
         if (!expr) return false;
+        int code = anode_code(expr);
+        // Comparison and logical ops always produce integer results (0 or 1)
+        if (code == LT_EXPR || code == LE_EXPR || code == GT_EXPR ||
+            code == GE_EXPR || code == EQ_EXPR || code == NE_EXPR ||
+            code == TRUTH_AND_EXPR || code == TRUTH_OR_EXPR ||
+            code == TRUTH_ANDIF_EXPR || code == TRUTH_ORIF_EXPR ||
+            code == TRUTH_NOT_EXPR || code == TRUTH_XOR_EXPR)
+            return false;
         if (expr->type)
             return expr->type->is_float();
-        if (anode_code(expr) == REAL_CST) return true;
-        if (anode_code(expr) == IR_SSA_NAME) {
+        if (code == REAL_CST) return true;
+        if (code == IR_SSA_NAME) {
             anode var = ((anode_ssa_name*)expr)->var;
             return var && var->type && var->type->is_float();
         }
-        int code = anode_code(expr);
         if (code == PLUS_EXPR || code == MINUS_EXPR || code == MULT_EXPR ||
             code == TRUNC_DIV_EXPR || code == NEGATE_EXPR ||
-            code == CONVERT_EXPR || code == NOP_EXPR || code == NON_LVALUE_EXPR ||
-            code == LT_EXPR || code == LE_EXPR || code == GT_EXPR ||
-            code == GE_EXPR || code == EQ_EXPR || code == NE_EXPR) {
+            code == CONVERT_EXPR || code == NOP_EXPR || code == NON_LVALUE_EXPR) {
             int nops = anode_code_length(code);
             for (int i = 0; i < nops; i++) {
                 anode op = ANODE_OPERAND(expr, i);
@@ -374,6 +398,69 @@ private:
         int sz = expr->type->size();
         if (sz == 1 || sz == 2 || sz == 4 || sz == 8) return sz;
         return 0;
+    }
+
+    int get_cmp_op_size(anode cmp_expr) {
+        if (!cmp_expr) return 0;
+        anode op0 = ANODE_OPERAND(cmp_expr, 0);
+        anode op1 = ANODE_OPERAND(cmp_expr, 1);
+        int s0 = get_op_size(op0);
+        int s1 = get_op_size(op1);
+        int sz = s0 > s1 ? s0 : s1;
+        // C integer promotion: sub-int types promote to int for comparison
+        if (sz > 0 && sz < 4) sz = 4;
+        return sz;
+    }
+
+    bool get_cmp_unsigned(anode cmp_expr) {
+        if (!cmp_expr) return false;
+        anode op0 = ANODE_OPERAND(cmp_expr, 0);
+        anode op1 = ANODE_OPERAND(cmp_expr, 1);
+        bool u0 = is_type_unsigned(op0);
+        bool u1 = is_type_unsigned(op1);
+        if (u0 == u1) return u0;
+        int s0 = get_op_size(op0);
+        int s1 = get_op_size(op1);
+        if (s0 == 0) s0 = 4;
+        if (s1 == 0) s1 = 4;
+        // C usual arithmetic conversions: both sub-int types promote to signed int
+        if (s0 < 4 && s1 < 4) return false;
+        // If one is wider, use its signedness
+        if (s0 > s1) return u0;
+        if (s1 > s0) return u1;
+        // Same size (>= 4), different signedness: unsigned wins
+        return true;
+    }
+
+    bool is_type_unsigned(anode expr) {
+        if (!expr || !expr->type) return false;
+        if (expr->type->is_integer()) {
+            auto *it = static_cast<const lightc::IntegerType*>(expr->type);
+            return it->is_unsigned();
+        }
+        return false;
+    }
+
+    bool is_pointer_expr(anode expr) {
+        if (!expr) return false;
+        if (expr->type && expr->type->is_pointer()) return true;
+        int code = anode_code(expr);
+        if (code == IR_SSA_NAME) {
+            anode var = ((anode_ssa_name*)expr)->var;
+            return var && var->type && var->type->is_pointer();
+        }
+        return false;
+    }
+
+    bool has_pointer_operand(anode expr) {
+        if (!expr) return false;
+        if (is_pointer_expr(expr)) return true;
+        int nops = anode_code_length(anode_code(expr));
+        for (int i = 0; i < nops; i++) {
+            anode op = ANODE_OPERAND(expr, i);
+            if (op && is_pointer_expr(op)) return true;
+        }
+        return false;
     }
 
     bool is_double_expr(anode expr) {
@@ -420,6 +507,11 @@ private:
                 set_arg.op = MOP_SET_ARG;
                 set_arg.vs[0] = vr;
                 set_arg.imm = loc.index;  // physical GP reg
+                int arg_sz = get_op_size(arg);
+                if (arg_sz > 0 && arg_sz < 8) {
+                    set_arg.op_size = arg_sz;
+                    set_arg.is_unsigned = is_type_unsigned(arg);
+                }
                 mf_->emit(set_arg);
             }
             // TODO: ArgLoc::STACK — push onto stack
@@ -432,9 +524,10 @@ private:
         switch (code) {
         case DECL_STMT: {
             anode decl_list = ANODE_OPERAND(stmt, 0);
-            for (anode d = ANODE_VALUE(decl_list); d; d = ANODE_CHAIN(d)) {
+            for (anode tl = decl_list; tl; tl = ANODE_CHAIN(tl)) {
+                anode d = ANODE_VALUE(tl);
+                if (!d) continue;
                 anode var = d;
-                // Unwrap IR_SSA_NAME to get the underlying VAR_DECL
                 if (anode_code(d) == IR_SSA_NAME)
                     var = ((anode_ssa_name*)d)->var;
                 if (anode_code(var) == VAR_DECL) {
@@ -450,6 +543,9 @@ private:
                         store.fp_offset = locs_.get_offset(var);
                         store.is_fp = is_fp;
                         store.is_double = is_fp && is_double_expr(var);
+                        store.op_size = get_op_size(var);
+                        if (var->type && var->type->is_pointer())
+                            store.ptr_sz = true;
                         mf_->emit(store);
                     }
                 }
@@ -464,11 +560,19 @@ private:
 
             int vr = emit_expr(rhs);
 
-            // LHS is already normalized by lower.cc: only VAR_DECL or MEM_REF
-            if (anode_code(lhs) == VAR_DECL) {
+            // LHS is already normalized by lower.cc: VAR_DECL, PARM_DECL, or MEM_REF
+            if (anode_code(lhs) == VAR_DECL || anode_code(lhs) == PARM_DECL) {
                 bool is_fp = is_float_expr(lhs);
                 // Fallback: if LHS has no type info, check RHS
                 if (!is_fp) is_fp = is_float_expr(rhs);
+                // Override: comparison/logical ops always produce integer
+                int rhs_code = anode_code(rhs);
+                if (rhs_code == LT_EXPR || rhs_code == LE_EXPR || rhs_code == GT_EXPR ||
+                    rhs_code == GE_EXPR || rhs_code == EQ_EXPR || rhs_code == NE_EXPR ||
+                    rhs_code == TRUTH_AND_EXPR || rhs_code == TRUTH_OR_EXPR ||
+                    rhs_code == TRUTH_ANDIF_EXPR || rhs_code == TRUTH_ORIF_EXPR ||
+                    rhs_code == TRUTH_NOT_EXPR || rhs_code == TRUTH_XOR_EXPR)
+                    is_fp = false;
                 MInsn store;
                 // Check if this is a global variable
                 if (g_global_vars.count(lhs)) {
@@ -476,13 +580,17 @@ private:
                     store.vs[0] = vr;
                     anode nm = decl_name(lhs);
                     store.label = nm ? IDENTIFIER_POINTER(nm) : "unknown";
-                    store.ptr_sz = true;
+                    store.op_size = get_op_size(lhs);
+                    if (lhs->type && lhs->type->is_pointer())
+                        store.ptr_sz = true;
                 } else {
                     locs_.alloc(lhs);
                     store.op = is_fp ? MOP_FSTORE : MOP_STORE;
                     store.vs[0] = vr;
                     store.fp_offset = locs_.get_offset(lhs);
                     store.op_size = get_op_size(lhs);
+                    if (lhs->type && lhs->type->is_pointer())
+                        store.ptr_sz = true;
                 }
                 store.is_fp = is_fp;
                 store.is_double = is_fp && is_double_expr(lhs);
@@ -536,19 +644,23 @@ private:
             if (cond) {
                 int cond_code = anode_code(cond);
                 if (cond_code >= LT_EXPR && cond_code <= NE_EXPR) {
-                    int va = emit_expr(ANODE_OPERAND(cond, 0));
-                    int vb = emit_expr(ANODE_OPERAND(cond, 1));
+                    anode op0 = ANODE_OPERAND(cond, 0);
+                    anode op1 = ANODE_OPERAND(cond, 1);
+                    int va = emit_expr(op0);
+                    int vb = emit_expr(op1);
                     bool is_fp = is_float_expr(ANODE_OPERAND(cond, 0));
+                    bool uns = get_cmp_unsigned(cond);
                     MInsn cmp;
                     cmp.op = is_fp ? MOP_FCMP : MOP_CMP;
                     cmp.vs[0] = va;
                     cmp.vs[1] = vb;
                     cmp.is_fp = is_fp;
                     cmp.is_double = is_fp && is_double_expr(ANODE_OPERAND(cond, 0));
+                    cmp.op_size = get_cmp_op_size(cond);
                     mf_->emit(cmp);
                     MInsn jcc;
                     jcc.op = MOP_JCC;
-                    jcc.cc = cond_code_to_cc(cond_code);
+                    jcc.cc = cond_code_to_cc(cond_code, uns || is_fp);
                     jcc.label = true_label;
                     jcc.is_fp = is_fp;
                     mf_->emit(jcc);
@@ -564,6 +676,7 @@ private:
                     cmp.op = MOP_CMP;
                     cmp.vs[0] = vr;
                     cmp.vs[1] = vzero;
+                    cmp.op_size = get_op_size(cond);
                     mf_->emit(cmp);
                     MInsn jcc;
                     jcc.op = MOP_JCC;
@@ -604,10 +717,59 @@ private:
             mf_->emit(jmp);
             break;
         }
+        case GOTO_EXPR: {
+            // Parser stores target label name as raw char* in operand 0
+            const char* target_name = (const char*)ANODE_OPERAND(stmt, 0);
+            string key(target_name);
+            string asm_label;
+            if (label_map.count(key))
+                asm_label = label_map[key];
+            else {
+                asm_label = ".L_user_" + key;
+                label_map[key] = asm_label;
+            }
+            MInsn jmp;
+            jmp.op = MOP_JMP;
+            jmp.label = strdup(asm_label.c_str());
+            mf_->emit(jmp);
+            break;
+        }
         case RETURN_EXPR: {
             anode retval = ANODE_OPERAND(stmt, 0);
             if (retval) {
                 int vr = emit_expr(retval);
+                // Truncate or extend return value to function return type if needed
+                if (mf_->func_ret_type && mf_->func_ret_type->is_integer()) {
+                    int ret_sz = mf_->func_ret_type->size();
+                    int val_sz = (retval->type) ? retval->type->size() : 4;
+                    bool ret_unsigned = mf_->func_ret_type->is_integer() &&
+                        static_cast<const lightc::IntegerType*>(mf_->func_ret_type)->is_unsigned();
+                    if (ret_sz < val_sz && (ret_sz == 1 || ret_sz == 2)) {
+                        // Truncate: narrow return value
+                        int vt = mf_->new_vreg();
+                        MInsn trunc;
+                        trunc.op = MOP_MOV_REG;
+                        trunc.vd = vt;
+                        trunc.vs[0] = vr;
+                        trunc.op_size = ret_sz;
+                        trunc.src_size = val_sz;
+                        trunc.is_unsigned = ret_unsigned;
+                        mf_->emit(trunc);
+                        vr = vt;
+                    } else if (ret_sz > val_sz && (val_sz == 1 || val_sz == 2 || val_sz == 4)) {
+                        // Extend: widen return value (sign-extend for signed, zero-extend for unsigned)
+                        int vt = mf_->new_vreg();
+                        MInsn ext;
+                        ext.op = MOP_MOV_REG;
+                        ext.vd = vt;
+                        ext.vs[0] = vr;
+                        ext.op_size = ret_sz;
+                        ext.src_size = val_sz;
+                        ext.is_unsigned = ret_unsigned;
+                        mf_->emit(ext);
+                        vr = vt;
+                    }
+                }
                 ArgLoc ret_loc;
                 if (abi_)
                     ret_loc = abi_->assign_return(retval->type);
@@ -616,6 +778,10 @@ private:
                 mov_ret.op = ret_fp ? MOP_FMOV_REG : MOP_MOV_REG;
                 mov_ret.vd = mf_->new_vreg();
                 mov_ret.vs[0] = vr;
+                if (mf_->func_ret_type && mf_->func_ret_type->is_integer())
+                    mov_ret.op_size = mf_->func_ret_type->size();
+                else if (mf_->func_ret_type && mf_->func_ret_type->is_pointer())
+                    mov_ret.op_size = 8;
                 if (ret_loc.kind == ArgLoc::REG_GP) {
                     mov_ret.abi_reg = ABI_RETURN_GP;
                 } else if (ret_loc.kind == ArgLoc::REG_SSE) {
@@ -646,7 +812,7 @@ private:
                 anode rhs = ANODE_OPERAND(expr, 1);
                 if (lhs && rhs) {
                     int vr = emit_expr(rhs);
-                    if (anode_code(lhs) == VAR_DECL) {
+                    if (anode_code(lhs) == VAR_DECL || anode_code(lhs) == PARM_DECL) {
                         locs_.alloc(lhs);
                         bool is_fp = is_float_expr(lhs);
                         MInsn store;
@@ -655,6 +821,9 @@ private:
                         store.fp_offset = locs_.get_offset(lhs);
                         store.is_fp = is_fp;
                         store.is_double = is_fp && is_double_expr(lhs);
+                        store.op_size = get_op_size(lhs);
+                        if (lhs->type && lhs->type->is_pointer())
+                            store.ptr_sz = true;
                         mf_->emit(store);
                     }
                 }
@@ -673,19 +842,23 @@ private:
             if (cond) {
                 int cond_code = anode_code(cond);
                 if (cond_code >= LT_EXPR && cond_code <= NE_EXPR) {
-                    int va = emit_expr(ANODE_OPERAND(cond, 0));
-                    int vb = emit_expr(ANODE_OPERAND(cond, 1));
-                    bool is_fp = is_float_expr(ANODE_OPERAND(cond, 0));
+                    anode op0 = ANODE_OPERAND(cond, 0);
+                    anode op1 = ANODE_OPERAND(cond, 1);
+                    int va = emit_expr(op0);
+                    int vb = emit_expr(op1);
+                    bool is_fp = is_float_expr(op0);
+                    bool uns = get_cmp_unsigned(cond);
                     MInsn cmp;
                     cmp.op = is_fp ? MOP_FCMP : MOP_CMP;
                     cmp.vs[0] = va;
                     cmp.vs[1] = vb;
                     cmp.is_fp = is_fp;
-                    cmp.is_double = is_fp && is_double_expr(ANODE_OPERAND(cond, 0));
+                    cmp.is_double = is_fp && is_double_expr(op0);
+                    cmp.op_size = get_cmp_op_size(cond);
                     mf_->emit(cmp);
                     MInsn jcc;
                     jcc.op = MOP_JCC;
-                    jcc.cc = cond_code_to_cc(cond_code);
+                    jcc.cc = cond_code_to_cc(cond_code, uns || is_fp);
                     jcc.label = true_label;
                     jcc.is_fp = is_fp;
                     mf_->emit(jcc);
@@ -748,12 +921,15 @@ private:
         // Emit this node as MInsn
         switch (code) {
         case INTEGER_CST: {
-            int val = (int)((anode_int_cst*)node->ir_node)->int_cst;
+            int64_t val = (int64_t)((anode_int_cst*)node->ir_node)->int_cst;
             int vd = mf_->new_vreg();
             MInsn insn;
             insn.op = MOP_MOV_IMM;
             insn.vd = vd;
             insn.imm = val;
+            insn.op_size = get_op_size(node->ir_node);
+            if (insn.op_size < 8 && (val > INT32_MAX || val < INT32_MIN))
+                insn.op_size = 8;
             mf_->emit(insn);
             return vd;
         }
@@ -783,12 +959,19 @@ private:
                 insn.vd = vd;
                 anode nm = decl_name(node->ir_node);
                 insn.label = nm ? IDENTIFIER_POINTER(nm) : "unknown";
-                insn.ptr_sz = true;  // Use 64-bit addressing
+                insn.op_size = get_op_size(node->ir_node);
+                insn.is_unsigned = is_type_unsigned(node->ir_node);
+                if (node->ir_node->type && node->ir_node->type->is_pointer())
+                    insn.ptr_sz = true;
             } else {
                 locs_.alloc(node->ir_node);
                 insn.op = is_fp ? MOP_FLOAD : MOP_LOAD;
                 insn.vd = vd;
                 insn.fp_offset = locs_.get_offset(node->ir_node);
+                insn.op_size = get_op_size(node->ir_node);
+                insn.is_unsigned = is_type_unsigned(node->ir_node);
+                if (node->ir_node->type && node->ir_node->type->is_pointer())
+                    insn.ptr_sz = true;
             }
             insn.is_fp = is_fp;
             insn.is_double = is_fp && is_double_expr(node->ir_node);
@@ -806,6 +989,10 @@ private:
             insn.is_fp = is_fp;
             insn.is_double = is_fp && is_double_expr(node->ir_node);
             insn.op_size = get_op_size(node->ir_node);
+            if (!is_fp && has_pointer_operand(node->ir_node)) {
+                insn.op_size = 8;
+                insn.ptr_sz = true;
+            }
             mf_->emit(insn);
             return vd;
         }
@@ -820,6 +1007,10 @@ private:
             insn.is_fp = is_fp;
             insn.is_double = is_fp && is_double_expr(node->ir_node);
             insn.op_size = get_op_size(node->ir_node);
+            if (!is_fp && has_pointer_operand(node->ir_node)) {
+                insn.op_size = 8;
+                insn.ptr_sz = true;
+            }
             mf_->emit(insn);
             return vd;
         }
@@ -848,17 +1039,19 @@ private:
             insn.is_fp = is_fp;
             insn.is_double = is_fp && is_double_expr(node->ir_node);
             insn.op_size = get_op_size(node->ir_node);
+            insn.is_unsigned = is_type_unsigned(ANODE_OPERAND(node->ir_node, 0));
             mf_->emit(insn);
             return vd;
         }
         case TRUNC_MOD_EXPR: {
             int vd = mf_->new_vreg();
             MInsn insn;
-            insn.op = MOP_DIV; // DIV produces remainder in edx
+            insn.op = MOP_MOD;
             insn.vd = vd;
             insn.vs[0] = vleft;
             insn.vs[1] = vright;
             insn.op_size = get_op_size(node->ir_node);
+            insn.is_unsigned = is_type_unsigned(ANODE_OPERAND(node->ir_node, 0));
             mf_->emit(insn);
             return vd;
         }
@@ -909,7 +1102,8 @@ private:
         case RSHIFT_EXPR: {
             int vd = mf_->new_vreg();
             MInsn insn;
-            insn.op = MOP_SHR;
+            bool uns = is_type_unsigned(ANODE_OPERAND(node->ir_node, 0));
+            insn.op = uns ? MOP_SHR : MOP_SAR;
             insn.vd = vd;
             insn.vs[0] = vleft;
             insn.vs[1] = vright;
@@ -918,7 +1112,7 @@ private:
             return vd;
         }
         case BIT_NOT_EXPR: {
-            if (node->kids[0]) vleft = emit_from_dag(node->kids[0]);
+            // vleft already set from children emission above
             int vd = mf_->new_vreg();
             MInsn insn;
             insn.op = MOP_NOT;
@@ -937,27 +1131,42 @@ private:
             // Comparison: emit CMP + SETCC to produce 0/1 value
             bool is_fp = is_float_expr(ANODE_OPERAND(node->ir_node, 0)) ||
                          is_float_expr(ANODE_OPERAND(node->ir_node, 1));
+            bool uns = get_cmp_unsigned(node->ir_node);
+            // Debug: check kid types
+            {
+                anode op0 = ANODE_OPERAND(node->ir_node, 0);
+                anode op1 = ANODE_OPERAND(node->ir_node, 1);
+                int sz0 = op0 && op0->type ? op0->type->size() : -1;
+                int sz1 = op1 && op1->type ? op1->type->size() : -1;
+                int cmp_sz = get_cmp_op_size(node->ir_node);
+                if (sz0 != cmp_sz || sz1 != cmp_sz) {
+                    fprintf(stderr, "DBG CMP: op0=%s sz=%d op1=%s sz=%d cmp_sz=%d\n",
+                        op0 ? anode_code_name(anode_code(op0)) : "null", sz0,
+                        op1 ? anode_code_name(anode_code(op1)) : "null", sz1,
+                        cmp_sz);
+                }
+            }
             MInsn cmp;
             cmp.op = is_fp ? MOP_FCMP : MOP_CMP;
             cmp.vs[0] = vleft;
             cmp.vs[1] = vright;
             cmp.is_fp = is_fp;
             cmp.is_double = is_fp && is_double_expr(node->ir_node);
-            cmp.op_size = get_op_size(node->ir_node);
+            cmp.op_size = get_cmp_op_size(node->ir_node);
             mf_->emit(cmp);
             // Materialize comparison result into a vreg
             int vd = mf_->new_vreg();
             MInsn setcc;
             setcc.op = MOP_SETCC;
             setcc.vd = vd;
-            setcc.cc = cond_code_to_cc(code);
+            setcc.cc = cond_code_to_cc(code, uns || is_fp);
             setcc.is_fp = false;
             mf_->emit(setcc);
             return vd;
         }
         case TRUTH_NOT_EXPR: {
             // !expr: compare with 0, setcc EQ
-            if (node->kids[0]) vleft = emit_from_dag(node->kids[0]);
+            // vleft already set from children emission above
             int vzero = mf_->new_vreg();
             MInsn mov0;
             mov0.op = MOP_MOV_IMM;
@@ -968,6 +1177,7 @@ private:
             cmp.op = MOP_CMP;
             cmp.vs[0] = vleft;
             cmp.vs[1] = vzero;
+            cmp.op_size = node->kids[0] ? get_op_size(node->kids[0]->ir_node) : 0;
             mf_->emit(cmp);
             int vd = mf_->new_vreg();
             MInsn setcc;
@@ -980,13 +1190,13 @@ private:
         case TRUTH_ANDIF_EXPR:
         case TRUTH_AND_EXPR: {
             // a && b: if a != 0 then result = (b != 0), else 0
-            if (node->kids[0]) vleft = emit_from_dag(node->kids[0]);
-            if (node->kids[1]) vright = emit_from_dag(node->kids[1]);
+            // vleft and vright already set from children emission above
             // Compare left with 0
             MInsn cmp_l;
             cmp_l.op = MOP_CMP;
             cmp_l.vs[0] = vleft;
             cmp_l.vs[1] = emit_zero_vreg();
+            cmp_l.op_size = node->kids[0] ? get_op_size(node->kids[0]->ir_node) : 0;
             mf_->emit(cmp_l);
             int vd_l = mf_->new_vreg();
             MInsn set_l;
@@ -999,6 +1209,7 @@ private:
             cmp_r.op = MOP_CMP;
             cmp_r.vs[0] = vright;
             cmp_r.vs[1] = emit_zero_vreg();
+            cmp_r.op_size = node->kids[1] ? get_op_size(node->kids[1]->ir_node) : 0;
             mf_->emit(cmp_r);
             int vd_r = mf_->new_vreg();
             MInsn set_r;
@@ -1019,12 +1230,12 @@ private:
         case TRUTH_ORIF_EXPR:
         case TRUTH_OR_EXPR: {
             // a || b: if a != 0 then 1, else (b != 0)
-            if (node->kids[0]) vleft = emit_from_dag(node->kids[0]);
-            if (node->kids[1]) vright = emit_from_dag(node->kids[1]);
+            // vleft and vright already set from children emission above
             MInsn cmp_l;
             cmp_l.op = MOP_CMP;
             cmp_l.vs[0] = vleft;
             cmp_l.vs[1] = emit_zero_vreg();
+            cmp_l.op_size = node->kids[0] ? get_op_size(node->kids[0]->ir_node) : 0;
             mf_->emit(cmp_l);
             int vd_l = mf_->new_vreg();
             MInsn set_l;
@@ -1036,6 +1247,7 @@ private:
             cmp_r.op = MOP_CMP;
             cmp_r.vs[0] = vright;
             cmp_r.vs[1] = emit_zero_vreg();
+            cmp_r.op_size = node->kids[1] ? get_op_size(node->kids[1]->ir_node) : 0;
             mf_->emit(cmp_r);
             int vd_r = mf_->new_vreg();
             MInsn set_r;
@@ -1054,7 +1266,7 @@ private:
             return vd;
         }
         case NEGATE_EXPR: {
-            if (node->kids[0]) vleft = emit_from_dag(node->kids[0]);
+            // vleft already set from children emission above
             bool is_fp = is_float_expr(node->ir_node);
             int vd = mf_->new_vreg();
             MInsn insn;
@@ -1063,13 +1275,14 @@ private:
             insn.vs[0] = vleft;
             insn.is_fp = is_fp;
             insn.is_double = is_fp && is_double_expr(node->ir_node);
+            insn.op_size = get_op_size(node->ir_node);
             mf_->emit(insn);
             return vd;
         }
         case CONVERT_EXPR:
         case NOP_EXPR:
         case NON_LVALUE_EXPR: {
-            if (node->kids[0]) vleft = emit_from_dag(node->kids[0]);
+            // vleft already set from children emission above
             // Check if this is an int→float or float→int conversion
             anode src_node = node->kids[0] ? node->kids[0]->ir_node : nullptr;
             bool src_fp = src_node && is_float_expr(src_node);
@@ -1109,6 +1322,28 @@ private:
                         insn.vs[0] = vleft;
                         insn.is_fp = true;
                         insn.is_double = dst_d;
+                        mf_->emit(insn);
+                        return vd;
+                    }
+                }
+                if (!src_fp && !dst_fp && node->ir_node && node->ir_node->type) {
+                    int dst_sz = node->ir_node->type->size();
+                    int src_sz = 4;
+                    anode src_n = node->kids[0] ? node->kids[0]->ir_node : nullptr;
+                    if (src_n && src_n->type)
+                        src_sz = src_n->type->size();
+                    if (dst_sz != src_sz && (dst_sz == 1 || dst_sz == 2 || dst_sz == 4 || dst_sz == 8)) {
+                        int vd = mf_->new_vreg();
+                        MInsn insn;
+                        insn.op = MOP_MOV_REG;
+                        insn.vd = vd;
+                        insn.vs[0] = vleft;
+                        insn.op_size = dst_sz;
+                        insn.src_size = src_sz;
+                        if (dst_sz < src_sz)
+                            insn.is_unsigned = is_type_unsigned(node->ir_node);
+                        else
+                            insn.is_unsigned = (src_n && src_n->type) ? is_type_unsigned(src_n) : is_type_unsigned(node->ir_node);
                         mf_->emit(insn);
                         return vd;
                     }
@@ -1153,24 +1388,30 @@ private:
         }
         case ADDR_EXPR: {
             anode operand = node->ir_node ? ANODE_OPERAND(node->ir_node, 0) : nullptr;
-            if (operand && anode_code(operand) == VAR_DECL) {
-                locs_.alloc(operand);
+            if (operand && (anode_code(operand) == VAR_DECL || anode_code(operand) == PARM_DECL)) {
                 int vd = mf_->new_vreg();
                 MInsn insn;
-                insn.op = MOP_LEA;
-                insn.vd = vd;
-                insn.fp_offset = locs_.get_offset(operand);
+                if (g_global_vars.count(operand)) {
+                    insn.op = MOP_LEA_LABEL;
+                    insn.vd = vd;
+                    anode nm = decl_name(operand);
+                    insn.label = nm ? IDENTIFIER_POINTER(nm) : "unknown";
+                    insn.ptr_sz = true;
+                } else {
+                    locs_.alloc(operand);
+                    insn.op = MOP_LEA;
+                    insn.vd = vd;
+                    insn.fp_offset = locs_.get_offset(operand);
+                }
                 mf_->emit(insn);
                 return vd;
             }
-            // Fallback: emit child and return
-            for (int k = 0; k < node->nkids; k++)
-                if (node->kids[k]) emit_from_dag(node->kids[k]);
-            return mf_->new_vreg();
+            // Fallback: child already emitted, return vleft
+            return vleft >= 0 ? vleft : mf_->new_vreg();
         }
         case MEM_REF: {
             // MEM_REF[base, offset] — indirect load
-            if (node->kids[0]) vleft = emit_from_dag(node->kids[0]);
+            // vleft already set from children emission above
             int offset = 0;
             if (node->ir_node) {
                 anode off_node = ANODE_OPERAND(node->ir_node, 1);
@@ -1183,6 +1424,12 @@ private:
                 insn.op = MOP_LOAD_IND;
                 insn.vd = vd;
                 insn.vs[0] = vleft;
+                if (node->ir_node && node->ir_node->type) {
+                    insn.op_size = node->ir_node->type->size();
+                    insn.is_unsigned = is_type_unsigned(node->ir_node);
+                    if (node->ir_node->type->is_pointer())
+                        insn.ptr_sz = true;
+                }
                 mf_->emit(insn);
                 return vd;
             } else {
@@ -1206,6 +1453,12 @@ private:
                 load.op = MOP_LOAD_IND;
                 load.vd = vd;
                 load.vs[0] = vaddr;
+                if (node->ir_node && node->ir_node->type) {
+                    load.op_size = node->ir_node->type->size();
+                    load.is_unsigned = is_type_unsigned(node->ir_node);
+                    if (node->ir_node->type->is_pointer())
+                        load.ptr_sz = true;
+                }
                 mf_->emit(load);
                 return vd;
             }
@@ -1229,16 +1482,26 @@ private:
             call.op = MOP_CALL;
             call.label = strdup(fn_name ? fn_name : "");
             mf_->emit(call);
+            // Determine return type from CALL_EXPR type or from function declaration
+            const lightc::Type *call_type = node->ir_node ? node->ir_node->type : nullptr;
+            if (!call_type && func && func->type && func->type->is_function()) {
+                auto *fty = static_cast<const lightc::FunctionType*>(func->type);
+                call_type = fty->return_type();
+            }
             // Capture return value from ABI return register
             ArgLoc ret_loc;
             if (abi_)
-                ret_loc = abi_->assign_return(node->ir_node ? node->ir_node->type : nullptr);
+                ret_loc = abi_->assign_return(call_type);
             bool ret_fp = (ret_loc.kind == ArgLoc::REG_SSE);
             int vd = mf_->new_vreg();
             MInsn mov_ret;
             mov_ret.op = ret_fp ? MOP_FMOV_REG : MOP_MOV_REG;
             mov_ret.vd = vd;
             mov_ret.vs[0] = -1;
+            if (call_type && call_type->is_integer())
+                mov_ret.op_size = call_type->size();
+            else if (call_type && call_type->is_pointer())
+                mov_ret.op_size = 8;
             if (ret_loc.kind == ArgLoc::REG_GP) {
                 mov_ret.abi_reg = ABI_RETURN_GP;
             } else if (ret_loc.kind == ArgLoc::REG_SSE) {
@@ -1260,12 +1523,15 @@ private:
 
         switch (code) {
         case INTEGER_CST: {
-            int val = (int)((anode_int_cst*)expr)->int_cst;
+            int64_t val = (int64_t)((anode_int_cst*)expr)->int_cst;
             int vd = mf_->new_vreg();
             MInsn insn;
             insn.op = MOP_MOV_IMM;
             insn.vd = vd;
             insn.imm = val;
+            insn.op_size = get_op_size(expr);
+            if (insn.op_size < 8 && (val > INT32_MAX || val < INT32_MIN))
+                insn.op_size = 8;
             mf_->emit(insn);
             return vd;
         }
@@ -1293,12 +1559,19 @@ private:
                 insn.vd = vd;
                 anode nm = decl_name(expr);
                 insn.label = nm ? IDENTIFIER_POINTER(nm) : "unknown";
-                insn.ptr_sz = true;
+                insn.op_size = get_op_size(expr);
+                insn.is_unsigned = is_type_unsigned(expr);
+                if (expr->type && expr->type->is_pointer())
+                    insn.ptr_sz = true;
             } else {
                 locs_.alloc(expr);
                 insn.op = is_fp ? MOP_FLOAD : MOP_LOAD;
                 insn.vd = vd;
                 insn.fp_offset = locs_.get_offset(expr);
+                insn.op_size = get_op_size(expr);
+                insn.is_unsigned = is_type_unsigned(expr);
+                if (expr->type && expr->type->is_pointer())
+                    insn.ptr_sz = true;
             }
             insn.is_fp = is_fp;
             insn.is_double = is_fp && is_double_expr(expr);
@@ -1318,6 +1591,10 @@ private:
             insn.is_fp = is_fp;
             insn.is_double = is_fp && is_double_expr(expr);
             insn.op_size = get_op_size(expr);
+            if (!is_fp && has_pointer_operand(expr)) {
+                insn.op_size = 8;
+                insn.ptr_sz = true;
+            }
             mf_->emit(insn);
             return vd;
         }
@@ -1334,6 +1611,10 @@ private:
             insn.is_fp = is_fp;
             insn.is_double = is_fp && is_double_expr(expr);
             insn.op_size = get_op_size(expr);
+            if (!is_fp && has_pointer_operand(expr)) {
+                insn.op_size = 8;
+                insn.ptr_sz = true;
+            }
             mf_->emit(insn);
             return vd;
         }
@@ -1366,6 +1647,7 @@ private:
             insn.is_fp = is_fp;
             insn.is_double = is_fp && is_double_expr(expr);
             insn.op_size = get_op_size(expr);
+            insn.is_unsigned = is_type_unsigned(ANODE_OPERAND(expr, 0));
             mf_->emit(insn);
             return vd;
         }
@@ -1389,6 +1671,7 @@ private:
             cmp.op = MOP_CMP;
             cmp.vs[0] = va;
             cmp.vs[1] = emit_zero_vreg();
+            cmp.op_size = get_op_size(ANODE_OPERAND(expr, 0));
             mf_->emit(cmp);
             int vd = mf_->new_vreg();
             MInsn setcc;
@@ -1402,10 +1685,10 @@ private:
         case TRUTH_AND_EXPR: {
             int va = emit_direct(ANODE_OPERAND(expr, 0));
             int vb = emit_direct(ANODE_OPERAND(expr, 1));
-            MInsn cmp_l; cmp_l.op = MOP_CMP; cmp_l.vs[0] = va; cmp_l.vs[1] = emit_zero_vreg(); mf_->emit(cmp_l);
+            MInsn cmp_l; cmp_l.op = MOP_CMP; cmp_l.vs[0] = va; cmp_l.vs[1] = emit_zero_vreg(); cmp_l.op_size = get_op_size(ANODE_OPERAND(expr, 0)); mf_->emit(cmp_l);
             int vl = mf_->new_vreg();
             MInsn s_l; s_l.op = MOP_SETCC; s_l.vd = vl; s_l.cc = CC_NE; mf_->emit(s_l);
-            MInsn cmp_r; cmp_r.op = MOP_CMP; cmp_r.vs[0] = vb; cmp_r.vs[1] = emit_zero_vreg(); mf_->emit(cmp_r);
+            MInsn cmp_r; cmp_r.op = MOP_CMP; cmp_r.vs[0] = vb; cmp_r.vs[1] = emit_zero_vreg(); cmp_r.op_size = get_op_size(ANODE_OPERAND(expr, 1)); mf_->emit(cmp_r);
             int vr = mf_->new_vreg();
             MInsn s_r; s_r.op = MOP_SETCC; s_r.vd = vr; s_r.cc = CC_NE; mf_->emit(s_r);
             int vd = mf_->new_vreg();
@@ -1416,10 +1699,10 @@ private:
         case TRUTH_OR_EXPR: {
             int va = emit_direct(ANODE_OPERAND(expr, 0));
             int vb = emit_direct(ANODE_OPERAND(expr, 1));
-            MInsn cmp_l; cmp_l.op = MOP_CMP; cmp_l.vs[0] = va; cmp_l.vs[1] = emit_zero_vreg(); mf_->emit(cmp_l);
+            MInsn cmp_l; cmp_l.op = MOP_CMP; cmp_l.vs[0] = va; cmp_l.vs[1] = emit_zero_vreg(); cmp_l.op_size = get_op_size(ANODE_OPERAND(expr, 0)); mf_->emit(cmp_l);
             int vl = mf_->new_vreg();
             MInsn s_l; s_l.op = MOP_SETCC; s_l.vd = vl; s_l.cc = CC_NE; mf_->emit(s_l);
-            MInsn cmp_r; cmp_r.op = MOP_CMP; cmp_r.vs[0] = vb; cmp_r.vs[1] = emit_zero_vreg(); mf_->emit(cmp_r);
+            MInsn cmp_r; cmp_r.op = MOP_CMP; cmp_r.vs[0] = vb; cmp_r.vs[1] = emit_zero_vreg(); cmp_r.op_size = get_op_size(ANODE_OPERAND(expr, 1)); mf_->emit(cmp_r);
             int vr = mf_->new_vreg();
             MInsn s_r; s_r.op = MOP_SETCC; s_r.vd = vr; s_r.cc = CC_NE; mf_->emit(s_r);
             int vd = mf_->new_vreg();
@@ -1446,7 +1729,12 @@ private:
             int vb = emit_direct(ANODE_OPERAND(expr, 1));
             int vd = mf_->new_vreg();
             MInsn insn;
-            insn.op = (code == LSHIFT_EXPR) ? MOP_SHL : MOP_SHR;
+            if (code == LSHIFT_EXPR)
+                insn.op = MOP_SHL;
+            else if (is_type_unsigned(ANODE_OPERAND(expr, 0)))
+                insn.op = MOP_SHR;
+            else
+                insn.op = MOP_SAR;
             insn.vd = vd; insn.vs[0] = va; insn.vs[1] = vb;
             insn.op_size = get_op_size(expr);
             mf_->emit(insn);
@@ -1467,9 +1755,10 @@ private:
             int vb = emit_direct(ANODE_OPERAND(expr, 1));
             int vd = mf_->new_vreg();
             MInsn insn;
-            insn.op = MOP_DIV; // DIV produces remainder in edx
+            insn.op = MOP_MOD;
             insn.vd = vd; insn.vs[0] = va; insn.vs[1] = vb;
             insn.op_size = get_op_size(expr);
+            insn.is_unsigned = is_type_unsigned(ANODE_OPERAND(expr, 0));
             mf_->emit(insn);
             return vd;
         }
@@ -1505,6 +1794,27 @@ private:
                         return vd;
                     }
                 }
+                if (!src_fp && !dst_fp && expr->type) {
+                    int dst_sz = expr->type->size();
+                    int src_sz = 4;
+                    if (src && src->type)
+                        src_sz = src->type->size();
+                    if (dst_sz != src_sz && (dst_sz == 1 || dst_sz == 2 || dst_sz == 4 || dst_sz == 8)) {
+                        int vd = mf_->new_vreg();
+                        MInsn insn;
+                        insn.op = MOP_MOV_REG;
+                        insn.vd = vd;
+                        insn.vs[0] = va;
+                        insn.op_size = dst_sz;
+                        insn.src_size = src_sz;
+                        if (dst_sz < src_sz)
+                            insn.is_unsigned = is_type_unsigned(expr);
+                        else
+                            insn.is_unsigned = (src && src->type) ? is_type_unsigned(src) : is_type_unsigned(expr);
+                        mf_->emit(insn);
+                        return vd;
+                    }
+                }
                 return va;
             }
             if (!src_fp && dst_fp) {
@@ -1533,13 +1843,21 @@ private:
         case ADDR_EXPR: {
             // &x — compute address of variable (lea)
             anode operand = ANODE_OPERAND(expr, 0);
-            if (operand && anode_code(operand) == VAR_DECL) {
-                locs_.alloc(operand);
+            if (operand && (anode_code(operand) == VAR_DECL || anode_code(operand) == PARM_DECL)) {
                 int vd = mf_->new_vreg();
                 MInsn insn;
-                insn.op = MOP_LEA;
-                insn.vd = vd;
-                insn.fp_offset = locs_.get_offset(operand);
+                if (g_global_vars.count(operand)) {
+                    insn.op = MOP_LEA_LABEL;
+                    insn.vd = vd;
+                    anode nm = decl_name(operand);
+                    insn.label = nm ? IDENTIFIER_POINTER(nm) : "unknown";
+                    insn.ptr_sz = true;
+                } else {
+                    locs_.alloc(operand);
+                    insn.op = MOP_LEA;
+                    insn.vd = vd;
+                    insn.fp_offset = locs_.get_offset(operand);
+                }
                 mf_->emit(insn);
                 return vd;
             }
@@ -1561,6 +1879,12 @@ private:
                 insn.op = MOP_LOAD_IND;
                 insn.vd = vd;
                 insn.vs[0] = vbase;
+                if (expr->type) {
+                    insn.op_size = expr->type->size();
+                    insn.is_unsigned = is_type_unsigned(expr);
+                    if (expr->type->is_pointer())
+                        insn.ptr_sz = true;
+                }
                 mf_->emit(insn);
                 return vd;
             } else {
@@ -1585,6 +1909,12 @@ private:
                 load.op = MOP_LOAD_IND;
                 load.vd = vd;
                 load.vs[0] = vaddr;
+                if (expr->type) {
+                    load.op_size = expr->type->size();
+                    load.is_unsigned = is_type_unsigned(expr);
+                    if (expr->type->is_pointer())
+                        load.ptr_sz = true;
+                }
                 mf_->emit(load);
                 return vd;
             }
@@ -1608,16 +1938,27 @@ private:
             call.op = MOP_CALL;
             call.label = strdup(fn_name ? fn_name : "");
             mf_->emit(call);
+            // Determine return type from CALL_EXPR type or from function declaration
+            const lightc::Type *ret_type = expr->type;
+            if (!ret_type && func && func->type && func->type->is_function()) {
+                auto *fty = static_cast<const lightc::FunctionType*>(func->type);
+                ret_type = fty->return_type();
+            }
+
             // Capture return value from ABI return register
             ArgLoc ret_loc;
             if (abi_)
-                ret_loc = abi_->assign_return(expr->type);
+                ret_loc = abi_->assign_return(ret_type);
             bool ret_fp = (ret_loc.kind == ArgLoc::REG_SSE);
             int vd = mf_->new_vreg();
             MInsn mov_ret;
             mov_ret.op = ret_fp ? MOP_FMOV_REG : MOP_MOV_REG;
             mov_ret.vd = vd;
             mov_ret.vs[0] = -1;
+            if (ret_type && ret_type->is_integer())
+                mov_ret.op_size = ret_type->size();
+            else if (ret_type && ret_type->is_pointer())
+                mov_ret.op_size = 8;
             if (ret_loc.kind == ArgLoc::REG_GP) {
                 mov_ret.abi_reg = ABI_RETURN_GP;
             } else if (ret_loc.kind == ArgLoc::REG_SSE) {

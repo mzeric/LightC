@@ -325,6 +325,10 @@ DEFTREECODE (CASE_LABEL, "case_label", 'e', 3)
 DEFTREECODE (STMT_EXPR, "stmt_expr", 'e', 1)
 DEFTREECODE (COMPOUND_LITERAL_EXPR, "compound_literal_expr", 'e', 1)
 
+/* Brace-enclosed initializer list: { init1, init2, ... }
+   Operand 0 is the linked list of elements (ANODE_LIST chain). */
+DEFTREECODE (CONSTRUCTOR, "constructor", 'e', 1)
+
 /* assign (lhs, subcode, rhs1[,rhs2..] */
 DEFTREECODE (IR_ASSIGN, "ir_assign", 'e', 0)
 DEFTREECODE (IR_PHI, "ir_phi", 'e', 0)

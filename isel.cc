@@ -60,12 +60,16 @@ int ISelContext::emit_expr(anode expr) {
 
     switch (code) {
     case INTEGER_CST: {
-        int val = (int)((anode_int_cst*)expr)->int_cst;
+        int64_t val = (int64_t)((anode_int_cst*)expr)->int_cst;
         int vd = mf_.new_vreg();
         MInsn insn;
         insn.op = MOP_MOV_IMM;
         insn.vd = vd;
         insn.imm = val;
+        if (expr->type)
+            insn.op_size = expr->type->size();
+        if (insn.op_size < 8 && (val > INT32_MAX || val < INT32_MIN))
+            insn.op_size = 8;
         mf_.emit(insn);
         return vd;
     }
@@ -360,7 +364,9 @@ void ISelContext::emit_statement(anode stmt) {
     switch (code) {
     case DECL_STMT: {
         anode decl_list = ANODE_OPERAND(stmt, 0);
-        for (anode d = ANODE_VALUE(decl_list); d; d = ANODE_CHAIN(d)) {
+        for (anode tl_iter = decl_list; tl_iter; tl_iter = ANODE_CHAIN(tl_iter)) {
+            anode d = ANODE_VALUE(tl_iter);
+            if (!d) continue;
             anode var = d;
             // Unwrap IR_SSA_NAME to get the underlying VAR_DECL
             if (anode_code(d) == IR_SSA_NAME)
@@ -569,7 +575,9 @@ void select_instructions_mf(basic_block_t *start, LocationManager &locs, Machine
 
             if (anode_code(stmt) == DECL_STMT) {
                 anode decl_list = ANODE_OPERAND(stmt, 0);
-                for (anode d = ANODE_VALUE(decl_list); d; d = ANODE_CHAIN(d)) {
+                for (anode tl_iter = decl_list; tl_iter; tl_iter = ANODE_CHAIN(tl_iter)) {
+                    anode d = ANODE_VALUE(tl_iter);
+                    if (!d) continue;
                     if (anode_code(d) == VAR_DECL) {
                         locs.alloc(d);
                     }
@@ -616,8 +624,11 @@ string ISelContext::emit_expr_asm(anode expr) {
 
     switch (code) {
     case INTEGER_CST: {
-        int val = (int)((anode_int_cst*)expr)->int_cst;
-        printf("    movl $%d, %%eax\n", val);
+        int64_t val = (int64_t)((anode_int_cst*)expr)->int_cst;
+        if (val > INT32_MAX || val < INT32_MIN)
+            printf("    movabsq $%lld, %%rax\n", (long long)val);
+        else
+            printf("    movl $%d, %%eax\n", (int)val);
         return "%eax";
     }
     case VAR_DECL: {
@@ -726,7 +737,9 @@ void ISelContext::emit_statement_asm(anode stmt) {
     switch (code) {
     case DECL_STMT: {
         anode decl_list = ANODE_OPERAND(stmt, 0);
-        for (anode d = ANODE_VALUE(decl_list); d; d = ANODE_CHAIN(d)) {
+        for (anode tl_iter = decl_list; tl_iter; tl_iter = ANODE_CHAIN(tl_iter)) {
+            anode d = ANODE_VALUE(tl_iter);
+            if (!d) continue;
             if (anode_code(d) == VAR_DECL) {
                 locs_.alloc(d);
             }
@@ -889,7 +902,9 @@ void select_instructions(basic_block_t *start, LocationManager &locs) {
             if (!stmt) continue;
             if (anode_code(stmt) == DECL_STMT) {
                 anode decl_list = ANODE_OPERAND(stmt, 0);
-                for (anode d = ANODE_VALUE(decl_list); d; d = ANODE_CHAIN(d)) {
+                for (anode tl_iter = decl_list; tl_iter; tl_iter = ANODE_CHAIN(tl_iter)) {
+                    anode d = ANODE_VALUE(tl_iter);
+                    if (!d) continue;
                     if (anode_code(d) == VAR_DECL) {
                         locs.alloc(d);
                     }

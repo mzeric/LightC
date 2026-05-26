@@ -11,18 +11,11 @@ make clean && make
 
 ### Dependencies
 - **Required**: bison, flex, C++ compiler
-- **Optional**: Lua (5.2/5.3/5.4/luajit) — auto-detected via pkg-config, enables SSA scripting
-- **Optional**: Guile (2.0/2.2/3.0) — auto-detected via pkg-config, enables Scheme AST dump
 
-Without Lua/Guile, the core pipeline (parse → CFG → lower → codegen) compiles and runs fine. The `HAVE_LUA`/`HAVE_GUILE` ifdef guards provide stub functions.
-
-### To enable Lua/Guile on macOS
-```bash
-brew install lua pkg-config
-# Makefile auto-detects; rebuild with: make clean && make
-```
 
 ## Architecture & Pipeline
+
+aim to support C99，should pass csmith
 
 ```
 Source → Lexer(token.l) → Parser(parse.y) → AST → CFG → Simplify → Lower → SSA → SSA Deconstruct → Instruction Selection → RA → Code Emission

@@ -24,7 +24,26 @@ void comment(void);
 int column = 0;
 int line = 1;
 static int _float_suffix = 0;  // set by lexer, exposed via get_float_suffix()
+static int _int_suffix = 0;  // 0=none, 1=U, 2=L, 3=UL, 4=LL, 5=ULL
 extern "C" int get_float_suffix() { return _float_suffix; }
+extern "C" int get_int_suffix() { return _int_suffix; }
+
+static void parse_int_suffix(const char *text) {
+    const char *p = text;
+    while (*p && ((*p >= '0' && *p <= '9') || (*p >= 'a' && *p <= 'f') || (*p >= 'A' && *p <= 'F') || *p == 'x' || *p == 'X')) p++;
+    int has_u = 0, long_count = 0;
+    while (*p) {
+        if (*p == 'u' || *p == 'U') has_u = 1;
+        else if (*p == 'l' || *p == 'L') long_count++;
+        p++;
+    }
+    if (has_u && long_count >= 2) _int_suffix = 5;      // ULL
+    else if (!has_u && long_count >= 2) _int_suffix = 4; // LL
+    else if (has_u && long_count == 1) _int_suffix = 3;  // UL
+    else if (!has_u && long_count == 1) _int_suffix = 2; // L
+    else if (has_u) _int_suffix = 1;                     // U
+    else _int_suffix = 0;                                // none
+}
 #define LINE_LEN 8192
 char line_buf[LINE_LEN+1];
 int line_len = 0;
@@ -104,10 +123,10 @@ int line_len = 0;
                                         return(TYPE_NAME);
                                 return(IDENTIFIER);
                         }
-0[xX]{H}+{IS}?          { count(); yylval.num = strtoull(yytext, NULL, 16); return(CONSTANT_INT); }
-0{D}+{IS}?              { count(); yylval.num = strtoll(yytext, NULL, 8); return(CONSTANT_INT); }
+0[xX]{H}+{IS}?          { count(); parse_int_suffix(yytext); yylval.num = strtoull(yytext, NULL, 16); return(CONSTANT_INT); }
+0{D}+{IS}?              { count(); parse_int_suffix(yytext); yylval.num = strtoll(yytext, NULL, 8); return(CONSTANT_INT); }
 {D}+{IS}?               { count();
-				yylval.num = strtoull(yytext, NULL, 10);
+				parse_int_suffix(yytext); yylval.num = strtoull(yytext, NULL, 10);
                                 return(CONSTANT_INT);
                         }
 L?'(\\.|[^\\'\n])+'     { count();
