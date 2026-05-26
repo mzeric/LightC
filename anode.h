@@ -197,11 +197,69 @@ class anode_string_cst : public anode_node{
 public:
 	anode_string_cst(char *str){
 		code = STRING_CST;
-		pointer = strdup(str);
-		length = strlen(str);
+		// Strip surrounding quotes and process escape sequences
+		int slen = strlen(str);
+		if (slen >= 2 && str[0] == '"' && str[slen-1] == '"') {
+			slen -= 2;
+			str++;
+		}
+		char *buf = new char[slen * 2 + 1];
+		int j = 0;
+		for (int i = 0; i < slen; i++) {
+			if (str[i] == '\\' && i + 1 < slen) {
+				char next = str[i+1];
+				switch (next) {
+				case 'n':  buf[j++] = '\n'; i++; break;
+				case 't':  buf[j++] = '\t'; i++; break;
+				case 'r':  buf[j++] = '\r'; i++; break;
+				case '0':  buf[j++] = '\0'; i++; break;
+				case '\\': buf[j++] = '\\'; i++; break;
+				case '"':  buf[j++] = '"';  i++; break;
+				case '\'': buf[j++] = '\''; i++; break;
+				case 'a':  buf[j++] = '\a'; i++; break;
+				case 'b':  buf[j++] = '\b'; i++; break;
+				case 'f':  buf[j++] = '\f'; i++; break;
+				case 'v':  buf[j++] = '\v'; i++; break;
+				case 'x': {
+					i++;
+					int val = 0;
+					while (i + 1 < slen && isxdigit((unsigned char)str[i+1])) {
+						i++;
+						char c = str[i];
+						val = val * 16 + (c >= '0' && c <= '9' ? c - '0' :
+						                  c >= 'a' && c <= 'f' ? c - 'a' + 10 :
+						                  c >= 'A' && c <= 'F' ? c - 'A' + 10 : 0);
+					}
+					buf[j++] = (char)val;
+					break;
+				}
+				default:
+					if (next >= '0' && next <= '7') {
+						int val = next - '0';
+						i++;
+						if (i + 1 < slen && str[i+1] >= '0' && str[i+1] <= '7') {
+							val = val * 8 + (str[i+1] - '0');
+							i++;
+						}
+						if (i + 1 < slen && str[i+1] >= '0' && str[i+1] <= '7') {
+							val = val * 8 + (str[i+1] - '0');
+							i++;
+						}
+						buf[j++] = (char)val;
+					} else {
+						buf[j++] = str[i];
+					}
+				}
+			} else {
+				buf[j++] = str[i];
+			}
+		}
+		buf[j] = '\0';
+		pointer = buf;
+		length = j;
 	}
 	~anode_string_cst(){
-		free((void*)pointer);
+		delete[] (char*)pointer;
 	}
 public:
         int length;
