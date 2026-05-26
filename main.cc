@@ -56,7 +56,7 @@ static void emit_global_init_value(anode init, const lightc::Type *ty, int &str_
                 int remaining = (arr_len - idx) * elem_sz;
                 printf("    .zero %d\n", remaining);
             }
-        } else if (ty && ty->is_struct()) {
+        } else if (ty && ty->is_aggregate()) {
             auto *st = static_cast<const lightc::StructType*>(ty);
             auto &fields = st->fields();
             int idx = 0;

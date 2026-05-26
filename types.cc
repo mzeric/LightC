@@ -19,6 +19,11 @@ bool Type::is_union() const {
     return static_cast<const StructType*>(this)->is_union();
 }
 
+bool Type::is_struct() const {
+    if (kind_ != TypeKind::STRUCT) return false;
+    return !static_cast<const StructType*>(this)->is_union();
+}
+
 bool Type::is_signed_integer() const {
     if (kind_ != TypeKind::INTEGER) return false;
     return !static_cast<const IntegerType*>(this)->is_unsigned();
@@ -362,10 +367,10 @@ bool TypeContext::is_convertible(const Type *from, const Type *to) {
 
     // GCC extension: union ↔ scalar (csmith treats single-field unions as scalars)
     // Also allow same-sized struct/union ↔ struct/union
-    if (from->is_struct() && to->is_scalar() && from->is_union()) return true;
-    if (from->is_scalar() && to->is_struct() && to->is_union()) return true;
+    if (from->is_aggregate() && to->is_scalar() && from->is_union()) return true;
+    if (from->is_scalar() && to->is_aggregate() && to->is_union()) return true;
     // Struct/union ↔ struct/union: allow only if same kind and same size
-    if (from->is_struct() && to->is_struct()) {
+    if (from->is_aggregate() && to->is_aggregate()) {
         if (from == to) return true;  // same type identity
         if (from->size() == to->size()) return true;
     }

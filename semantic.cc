@@ -315,8 +315,8 @@ const lightc::Type *SemanticAnalyzer::analyze_binary(anode expr) {
     if (!lt || !rt) return nullptr;
 
     // Treat struct/union as int for arithmetic (GCC extension used by csmith)
-    if (lt->is_struct()) lt = ctx_->int_ty;
-    if (rt->is_struct()) rt = ctx_->int_ty;
+    if (lt->is_aggregate()) lt = ctx_->int_ty;
+    if (rt->is_aggregate()) rt = ctx_->int_ty;
 
     // Pointer arithmetic: ptr + int or ptr - int
     if (lt->is_pointer() && rt->is_arithmetic()) {
@@ -365,7 +365,7 @@ const lightc::Type *SemanticAnalyzer::analyze_unary(anode expr) {
     if (!t) return nullptr;
 
     // Treat struct/union as int for unary arithmetic (GCC extension used by csmith)
-    if (t->is_struct()) {
+    if (t->is_aggregate()) {
         insert_conversion(&ANODE_OPERAND(expr, 0), ctx_->int_ty);
         t = ctx_->int_ty;
     }
@@ -505,8 +505,8 @@ const lightc::Type *SemanticAnalyzer::analyze_comparison(anode expr) {
     if (!lt || !rt) return nullptr;
 
     // Treat struct/union as int for comparison (GCC extension used by csmith)
-    if (lt->is_struct()) { insert_conversion(&ANODE_OPERAND(expr, 0), ctx_->int_ty); lt = ctx_->int_ty; }
-    if (rt->is_struct()) { insert_conversion(&ANODE_OPERAND(expr, 1), ctx_->int_ty); rt = ctx_->int_ty; }
+    if (lt->is_aggregate()) { insert_conversion(&ANODE_OPERAND(expr, 0), ctx_->int_ty); lt = ctx_->int_ty; }
+    if (rt->is_aggregate()) { insert_conversion(&ANODE_OPERAND(expr, 1), ctx_->int_ty); rt = ctx_->int_ty; }
 
     // Pointer comparisons are valid
     if (lt->is_pointer() && rt->is_pointer()) {
@@ -596,7 +596,7 @@ const lightc::Type *SemanticAnalyzer::analyze_postincdec(anode expr) {
     const lightc::Type *t = analyze_expr(op);
     if (!t) return nullptr;
 
-    if (!t->is_scalar() && !t->is_struct()) {
+    if (!t->is_scalar() && !t->is_aggregate()) {
         error("invalid type argument for %s (%s)",
               anode_code_name(ANODE_CODE(expr)),
               t->to_string().c_str());
@@ -604,7 +604,7 @@ const lightc::Type *SemanticAnalyzer::analyze_postincdec(anode expr) {
     }
 
     // Treat struct/union as int for inc/dec (GCC extension used by csmith)
-    if (t->is_struct()) {
+    if (t->is_aggregate()) {
         set_type(expr, ctx_->int_ty);
         return ctx_->int_ty;
     }
@@ -699,11 +699,11 @@ bool SemanticAnalyzer::check_arithmetic(anode expr, const char *op) {
     const lightc::Type *lt = get_type(lhs);
     const lightc::Type *rt = get_type(rhs);
 
-    if (lt && !lt->is_arithmetic() && !lt->is_pointer() && !lt->is_struct()) {
+    if (lt && !lt->is_arithmetic() && !lt->is_pointer() && !lt->is_aggregate()) {
         error("invalid type (%s) for %s", lt->to_string().c_str(), op);
         return false;
     }
-    if (rt && !rt->is_arithmetic() && !rt->is_pointer() && !rt->is_struct()) {
+    if (rt && !rt->is_arithmetic() && !rt->is_pointer() && !rt->is_aggregate()) {
         error("invalid type (%s) for %s", rt->to_string().c_str(), op);
         return false;
     }

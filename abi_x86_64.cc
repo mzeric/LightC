@@ -70,7 +70,7 @@ ArgLoc X86_64ABI::assign_arg(ABICumulative &cum, const lightc::Type *type) const
     }
 
     // Struct → TODO: classify_argument. For now, treat as GP arg.
-    if (type->is_struct()) {
+    if (type->is_aggregate()) {
         // TODO: proper struct classification per ABI
         if (cum.gp_used < max_gp) {
             loc.kind = ArgLoc::REG_GP;

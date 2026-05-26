@@ -202,7 +202,7 @@ int get_field_offset(anode base, anode field_name) {
     if (field_name && ANODE_CODE(field_name) == IDENTIFIER_NODE)
         fname = IDENTIFIER_POINTER(field_name);
     if (!fname) return 0;
-    if (base->type && base->type->is_struct()) {
+    if (base->type && base->type->is_aggregate()) {
         auto *st = static_cast<const lightc::StructType*>(base->type);
         auto *fd = st->find_field(fname);
         if (fd) return fd->offset;
@@ -217,7 +217,7 @@ static int get_field_bitwidth(anode base, anode field_name, bool &is_signed) {
     if (field_name && ANODE_CODE(field_name) == IDENTIFIER_NODE)
         fname = IDENTIFIER_POINTER(field_name);
     if (!fname) return 0;
-    if (base->type && base->type->is_struct()) {
+    if (base->type && base->type->is_aggregate()) {
         auto *st = static_cast<const lightc::StructType*>(base->type);
         auto *fd = st->find_field(fname);
         if (fd && fd->bit_width > 0) {
@@ -239,7 +239,7 @@ int get_arrow_offset(anode expr) {
     if (!fname) return 0;
     if (base->type && base->type->is_pointer()) {
         auto *pt = static_cast<const lightc::PointerType*>(base->type);
-        if (pt->pointee() && pt->pointee()->is_struct()) {
+        if (pt->pointee() && pt->pointee()->is_aggregate()) {
             auto *st = static_cast<const lightc::StructType*>(pt->pointee());
             auto *fd = st->find_field(fname);
             if (fd) return fd->offset;
@@ -809,7 +809,7 @@ static void lower_constructor_init(anode var, anode ctor, anode_seq *pre) {
                 lower_and_add(store, pre);
             }
         }
-    } else if (var_type && var_type->is_struct()) {
+    } else if (var_type && var_type->is_aggregate()) {
         auto *st = static_cast<const lightc::StructType*>(var_type);
         anode base_addr;
         if (ANODE_CODE(var) == MEM_REF)
@@ -829,7 +829,7 @@ static void lower_constructor_init(anode var, anode ctor, anode_seq *pre) {
             int fld_size = fld_ty ? fld_ty->size() : 4;
 
             if (ANODE_CODE(val) == CONSTRUCTOR && fld_ty &&
-                (fld_ty->is_array() || fld_ty->is_struct())) {
+                (fld_ty->is_array() || fld_ty->is_aggregate())) {
                 anode addr;
                 if (fld_offset == 0) {
                     addr = base_addr;

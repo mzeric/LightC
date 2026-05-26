@@ -48,7 +48,8 @@ public:
     bool is_pointer() const  { return kind_ == TypeKind::POINTER; }
     bool is_array() const    { return kind_ == TypeKind::ARRAY; }
     bool is_function() const { return kind_ == TypeKind::FUNCTION; }
-    bool is_struct() const   { return kind_ == TypeKind::STRUCT; }
+    bool is_struct() const;     // true only for struct (not union)
+    bool is_aggregate() const   { return kind_ == TypeKind::STRUCT; } // struct or union
     bool is_enum() const     { return kind_ == TypeKind::ENUM; }
 
     bool is_arithmetic() const { return is_integer() || is_float(); }
