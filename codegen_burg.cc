@@ -862,6 +862,41 @@ private:
                     jcc.label = true_label;
                     jcc.is_fp = is_fp;
                     mf_->emit(jcc);
+                } else {
+                    // Non-comparison condition: test cond != 0
+                    int va = emit_expr(cond);
+                    bool is_fp = is_float_expr(cond);
+                    MInsn cmp;
+                    cmp.op = is_fp ? MOP_FCMP : MOP_CMP;
+                    cmp.vs[0] = va;
+                    if (is_fp) {
+                        int zero = mf_->new_vreg();
+                        MInsn zf;
+                        zf.op = MOP_MOV_IMM;
+                        zf.vd = zero;
+                        zf.imm = 0;
+                        zf.is_fp = true;
+                        zf.is_double = is_double_expr(cond);
+                        mf_->emit(zf);
+                        cmp.vs[1] = zero;
+                    } else {
+                        int zero = mf_->new_vreg();
+                        MInsn zf;
+                        zf.op = MOP_MOV_IMM;
+                        zf.vd = zero;
+                        zf.imm = 0;
+                        mf_->emit(zf);
+                        cmp.vs[1] = zero;
+                    }
+                    cmp.is_fp = is_fp;
+                    cmp.is_double = is_fp && is_double_expr(cond);
+                    mf_->emit(cmp);
+                    MInsn jcc;
+                    jcc.op = MOP_JCC;
+                    jcc.cc = CC_NE;
+                    jcc.label = true_label;
+                    jcc.is_fp = is_fp;
+                    mf_->emit(jcc);
                 }
             }
             MInsn jmp;
