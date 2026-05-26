@@ -1146,8 +1146,20 @@ void emit_final_assembly(MachineFunction &mf, MFRegisterAllocator *ra, TargetABI
 
             case MOP_ADD_SCALED: {
                 // vd = vs[0] + vs[1] * scale
-                const char *base = preg_name_64(insn.ps[0] >= 0 ? insn.ps[0] : 0);
-                const char *idx = preg_name_64(insn.ps[1] >= 0 ? insn.ps[1] : 0);
+                int base_preg = insn.ps[0] >= 0 ? insn.ps[0] : 0;
+                int idx_preg = insn.ps[1] >= 0 ? insn.ps[1] : 1;
+                if (insn.vs[0] >= 0 && ra->is_spilled(insn.vs[0])) {
+                    printf("    movq %d(%%rbp), %s\n",
+                           spill_offset(ra->get_spill_slot(insn.vs[0]), var_stack),
+                           preg_name_64(base_preg));
+                }
+                if (insn.vs[1] >= 0 && ra->is_spilled(insn.vs[1])) {
+                    printf("    movq %d(%%rbp), %s\n",
+                           spill_offset(ra->get_spill_slot(insn.vs[1]), var_stack),
+                           preg_name_64(idx_preg));
+                }
+                const char *base = preg_name_64(base_preg);
+                const char *idx = preg_name_64(idx_preg);
                 const char *dst = preg_name_64(insn.pd >= 0 ? insn.pd : 0);
                 int sc = insn.scale > 0 ? insn.scale : 1;
                 printf("    leaq (%s,%s,%d), %s\n", base, idx, sc, dst);
@@ -1185,9 +1197,17 @@ void emit_final_assembly(MachineFunction &mf, MFRegisterAllocator *ra, TargetABI
             case MOP_STORE_GLOBAL: {
                 int sz = insn.op_size > 0 ? insn.op_size : (insn.ptr_sz ? 8 : 4);
                 const char *mn = mov_mnemonic(sz);
-                const char *src = preg_name_by_size(insn.ps[0] >= 0 ? insn.ps[0] : 0, sz);
+                int src_preg = insn.ps[0] >= 0 ? insn.ps[0] : 0;
                 const char *name = insn.label ? insn.label : "unknown";
-                printf("    %s %s, %s(%%rip)\n", mn, src, name);
+                if (insn.vs[0] >= 0 && ra->is_spilled(insn.vs[0])) {
+                    const char *tmp = preg_name_by_size(src_preg, sz);
+                    printf("    %s %d(%%rbp), %s\n", mn,
+                           spill_offset(ra->get_spill_slot(insn.vs[0]), var_stack), tmp);
+                    printf("    %s %s, %s(%%rip)\n", mn, tmp, name);
+                } else {
+                    const char *src = preg_name_by_size(src_preg, sz);
+                    printf("    %s %s, %s(%%rip)\n", mn, src, name);
+                }
                 break;
             }
 
