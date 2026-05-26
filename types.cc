@@ -360,12 +360,15 @@ bool TypeContext::is_convertible(const Type *from, const Type *to) {
         return types_equal(arr->element(), ptr->pointee());
     }
 
-    // Struct/union <-> scalar conversion (GCC extension used by csmith)
-    bool from_aggr = from->is_struct();
-    bool to_aggr = to->is_struct();
-    if (from_aggr && to->is_scalar()) return true;
-    if (from->is_scalar() && to_aggr) return true;
-    if (from_aggr && to_aggr) return true;
+    // GCC extension: union ↔ scalar (csmith treats single-field unions as scalars)
+    // Also allow same-sized struct/union ↔ struct/union
+    if (from->is_struct() && to->is_scalar() && from->is_union()) return true;
+    if (from->is_scalar() && to->is_struct() && to->is_union()) return true;
+    // Struct/union ↔ struct/union: allow only if same kind and same size
+    if (from->is_struct() && to->is_struct()) {
+        if (from == to) return true;  // same type identity
+        if (from->size() == to->size()) return true;
+    }
 
     return false;
 }
