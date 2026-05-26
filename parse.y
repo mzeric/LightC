@@ -1152,6 +1152,7 @@ declarator
 	}
 	| direct_declarator {
 		$$ = $1;
+		((anode_decl*)$$)->pointer_depth = 0;
 	}
 	| pointer direct_declarator trailing_attributes {
 		$$ = $2;
@@ -1159,6 +1160,7 @@ declarator
 	}
 	| direct_declarator trailing_attributes {
 		$$ = $1;
+		((anode_decl*)$$)->pointer_depth = 0;
 	}
 	;
 
@@ -1599,6 +1601,12 @@ function_definition
 		// Mid-rule action: set function type and stash params for compound_statement
 		anode fn = $2;
 		const lightc::Type *ret_ty = $1;
+		// Apply pointer depth from declarator to return type
+		if (fn && ANODE_CODE(fn) == FUNCTION_DECL && ret_ty) {
+			int pd = ((anode_decl*)fn)->pointer_depth;
+			for (int i = 0; i < pd; i++)
+				ret_ty = g_type_ctx->get_pointer_type(ret_ty);
+		}
 		if (fn && ANODE_CODE(fn) == FUNCTION_DECL && ret_ty) {
 			std::vector<const lightc::Type*> param_types;
 			bool is_variadic = false;

@@ -1534,6 +1534,10 @@ private:
                 mov_ret.op_size = call_type->size();
             else if (call_type && call_type->is_pointer())
                 mov_ret.op_size = 8;
+            else if (call_type && call_type->is_aggregate())
+                mov_ret.op_size = 8;
+            else if (!call_type)
+                mov_ret.op_size = 8; // unknown type — default 8 for safety
             if (ret_loc.kind == ArgLoc::REG_GP) {
                 mov_ret.abi_reg = ABI_RETURN_GP;
             } else if (ret_loc.kind == ArgLoc::REG_SSE) {
