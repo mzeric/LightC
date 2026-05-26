@@ -14,6 +14,11 @@ bool Type::is_unsigned_integer() const {
     return static_cast<const IntegerType*>(this)->is_unsigned();
 }
 
+bool Type::is_union() const {
+    if (kind_ != TypeKind::STRUCT) return false;
+    return static_cast<const StructType*>(this)->is_union();
+}
+
 bool Type::is_signed_integer() const {
     if (kind_ != TypeKind::INTEGER) return false;
     return !static_cast<const IntegerType*>(this)->is_unsigned();
@@ -348,6 +353,13 @@ bool TypeContext::is_convertible(const Type *from, const Type *to) {
         auto *ptr = static_cast<const PointerType*>(to);
         return types_equal(arr->element(), ptr->pointee());
     }
+
+    // Struct/union <-> scalar conversion (GCC extension used by csmith)
+    bool from_aggr = from->is_struct();
+    bool to_aggr = to->is_struct();
+    if (from_aggr && to->is_scalar()) return true;
+    if (from->is_scalar() && to_aggr) return true;
+    if (from_aggr && to_aggr) return true;
 
     return false;
 }

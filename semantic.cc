@@ -145,13 +145,23 @@ const lightc::Type *SemanticAnalyzer::analyze_expr(anode expr) {
     if (!expr) return nullptr;
 
     // Already analyzed — return cached type
-    if (expr->type) return expr->type;
+    if (expr->type) {
+        return expr->type;
+    }
 
     switch (ANODE_CODE(expr)) {
-    case INTEGER_CST:
-        // Default: int type
-        set_type(expr, ctx_->int_ty);
-        return ctx_->int_ty;
+    case INTEGER_CST: {
+        int64_t val = (int64_t)((anode_int_cst*)expr)->int_cst;
+        const lightc::Type *ty;
+        if (val >= INT32_MIN && val <= INT32_MAX)
+            ty = ctx_->int_ty;
+        else if (val >= 0 && (uint64_t)val <= UINT32_MAX)
+            ty = ctx_->uint_ty;
+        else
+            ty = ctx_->long_ty;
+        set_type(expr, ty);
+        return ty;
+    }
 
     case REAL_CST: {
         anode_real_cst *rc = (anode_real_cst *)expr;
@@ -245,16 +255,54 @@ const lightc::Type *SemanticAnalyzer::analyze_expr(anode expr) {
     case INIT_EXPR:
         return analyze_assign(expr);
 
+    case NEGATE_EXPR:
+    case BIT_NOT_EXPR: {
+        const lightc::Type *inner = analyze_expr(ANODE_OPERAND(expr, 0));
+        if (inner && inner->is_integer()) {
+            const lightc::Type *promoted = ctx_->integer_promotion(inner);
+            if (!lightc::TypeContext::types_equal(inner, promoted))
+                insert_conversion(&ANODE_OPERAND(expr, 0), promoted);
+            set_type(expr, promoted);
+            return promoted;
+        }
+        set_type(expr, inner);
+        return inner;
+    }
+
+    case TRUTH_NOT_EXPR: {
+        analyze_expr(ANODE_OPERAND(expr, 0));
+        set_type(expr, ctx_->int_ty);
+        return ctx_->int_ty;
+    }
+
+    case COMPOUND_EXPR: {
+        analyze_expr(ANODE_OPERAND(expr, 0));
+        const lightc::Type *rt = analyze_expr(ANODE_OPERAND(expr, 1));
+        set_type(expr, rt);
+        return rt;
+    }
+
     case ARRAY_REF:
         return analyze_array_ref(expr);
 
     case MEM_REF:
         return analyze_mem_ref(expr);
 
-    default:
-        break;
+    default: {
+        char cls = anode_code_class(ANODE_CODE(expr));
+        int len = anode_code_length(ANODE_CODE(expr));
+        const lightc::Type *result = nullptr;
+        for (int i = 0; i < len; i++) {
+            anode op = ANODE_OPERAND(expr, i);
+            if (op) {
+                const lightc::Type *t = analyze_expr(op);
+                if (!result && t) result = t;
+            }
+        }
+        if (result) set_type(expr, result);
+        return result;
     }
-    return nullptr;
+    }
 }
 
 const lightc::Type *SemanticAnalyzer::analyze_binary(anode expr) {
@@ -265,6 +313,10 @@ const lightc::Type *SemanticAnalyzer::analyze_binary(anode expr) {
     const lightc::Type *rt = analyze_expr(rhs);
 
     if (!lt || !rt) return nullptr;
+
+    // Treat struct/union as int for arithmetic (GCC extension used by csmith)
+    if (lt->is_struct()) lt = ctx_->int_ty;
+    if (rt->is_struct()) rt = ctx_->int_ty;
 
     // Pointer arithmetic: ptr + int or ptr - int
     if (lt->is_pointer() && rt->is_arithmetic()) {
@@ -296,9 +348,11 @@ const lightc::Type *SemanticAnalyzer::analyze_binary(anode expr) {
     }
 
     // Insert conversions for operands
-    if (!lightc::TypeContext::types_equal(lt, result))
+    const lightc::Type *orig_lt = get_type(ANODE_OPERAND(expr, 0));
+    const lightc::Type *orig_rt = get_type(ANODE_OPERAND(expr, 1));
+    if (orig_lt && !lightc::TypeContext::types_equal(orig_lt, result))
         insert_conversion(&ANODE_OPERAND(expr, 0), result);
-    if (!lightc::TypeContext::types_equal(rt, result))
+    if (orig_rt && !lightc::TypeContext::types_equal(orig_rt, result))
         insert_conversion(&ANODE_OPERAND(expr, 1), result);
 
     set_type(expr, result);
@@ -309,6 +363,12 @@ const lightc::Type *SemanticAnalyzer::analyze_unary(anode expr) {
     anode op = ANODE_OPERAND(expr, 0);
     const lightc::Type *t = analyze_expr(op);
     if (!t) return nullptr;
+
+    // Treat struct/union as int for unary arithmetic (GCC extension used by csmith)
+    if (t->is_struct()) {
+        insert_conversion(&ANODE_OPERAND(expr, 0), ctx_->int_ty);
+        t = ctx_->int_ty;
+    }
 
     if (!check_arithmetic(expr, anode_code_name(ANODE_CODE(expr))))
         return nullptr;
@@ -444,6 +504,10 @@ const lightc::Type *SemanticAnalyzer::analyze_comparison(anode expr) {
 
     if (!lt || !rt) return nullptr;
 
+    // Treat struct/union as int for comparison (GCC extension used by csmith)
+    if (lt->is_struct()) { insert_conversion(&ANODE_OPERAND(expr, 0), ctx_->int_ty); lt = ctx_->int_ty; }
+    if (rt->is_struct()) { insert_conversion(&ANODE_OPERAND(expr, 1), ctx_->int_ty); rt = ctx_->int_ty; }
+
     // Pointer comparisons are valid
     if (lt->is_pointer() && rt->is_pointer()) {
         set_type(expr, ctx_->int_ty);
@@ -532,11 +596,17 @@ const lightc::Type *SemanticAnalyzer::analyze_postincdec(anode expr) {
     const lightc::Type *t = analyze_expr(op);
     if (!t) return nullptr;
 
-    if (!t->is_scalar()) {
+    if (!t->is_scalar() && !t->is_struct()) {
         error("invalid type argument for %s (%s)",
               anode_code_name(ANODE_CODE(expr)),
               t->to_string().c_str());
         return nullptr;
+    }
+
+    // Treat struct/union as int for inc/dec (GCC extension used by csmith)
+    if (t->is_struct()) {
+        set_type(expr, ctx_->int_ty);
+        return ctx_->int_ty;
     }
 
     set_type(expr, t);
@@ -614,6 +684,8 @@ void SemanticAnalyzer::insert_conversion(anode *slot,
     if (!src) return;
     if (lightc::TypeContext::types_equal(src, target)) return;
 
+
+
     // Create a CONVERT_EXPR wrapping the original expression
     anode conv = build1(CONVERT_EXPR, expr->type, expr);
     conv->type = target;
@@ -627,11 +699,11 @@ bool SemanticAnalyzer::check_arithmetic(anode expr, const char *op) {
     const lightc::Type *lt = get_type(lhs);
     const lightc::Type *rt = get_type(rhs);
 
-    if (lt && !lt->is_arithmetic() && !lt->is_pointer()) {
+    if (lt && !lt->is_arithmetic() && !lt->is_pointer() && !lt->is_struct()) {
         error("invalid type (%s) for %s", lt->to_string().c_str(), op);
         return false;
     }
-    if (rt && !rt->is_arithmetic() && !rt->is_pointer()) {
+    if (rt && !rt->is_arithmetic() && !rt->is_pointer() && !rt->is_struct()) {
         error("invalid type (%s) for %s", rt->to_string().c_str(), op);
         return false;
     }

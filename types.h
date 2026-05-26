@@ -53,6 +53,7 @@ public:
 
     bool is_arithmetic() const { return is_integer() || is_float(); }
     bool is_scalar() const     { return is_integer() || is_float() || is_pointer(); }
+    bool is_union() const;
 
     bool is_unsigned_integer() const;
     bool is_signed_integer() const;
