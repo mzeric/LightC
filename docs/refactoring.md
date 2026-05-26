@@ -4,6 +4,17 @@
 
 csmith_full.c compiles and runs correctly with checksum CE48DB53 (matches GCC).
 
+### csmith Batch Test Results (seeds 1-200)
+
+| Level | Features | Pass | Wrong | Crash | Rate |
+|-------|----------|------|-------|-------|------|
+| 0 | scalar-only | 179 | 4 | 0 | 94.2% |
+| 1 | +pointers | 164 | 19 | 0 | 87.7% |
+| 2 | +arrays | 148 | 26 | 0 | 81.8% |
+| 3 | +structs | 99 | 73 | 0 | 55.9% |
+
+Zero crashes at all levels. Test script: `./test/run_csmith_batch.sh [start] [end] [level]`
+
 ### Completed
 
 #### P0 — Correctness Fixes (all done)
