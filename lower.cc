@@ -475,6 +475,21 @@ anode lower_rvalue(anode expr, anode_seq *pre) {
             return expr;
         }
         anode lowered = normalize_lhs(operand, pre);
+        // ADDR_EXPR(MEM_REF(addr, offset)) simplifies to addr + offset
+        if (lowered && ANODE_CODE(lowered) == MEM_REF) {
+            anode addr = ANODE_OPERAND(lowered, 0);
+            anode off = ANODE_OPERAND(lowered, 1);
+            if (off && anode_code(off) == INTEGER_CST) {
+                long long off_val = (long long)((anode_int_cst*)off)->int_cst;
+                if (off_val == 0) {
+                    return addr; // just the address
+                }
+                // addr + offset
+                anode add = build_stmt(PLUS_EXPR, addr, off);
+                add->type = expr->type;
+                return add;
+            }
+        }
         ANODE_OPERAND(expr, 0) = lowered;
         return expr;
     }
@@ -1123,6 +1138,15 @@ static anode normalize_expr(anode expr) {
     }
     case ADDR_EXPR: {
         ANODE_OPERAND(expr, 0) = normalize_expr(ANODE_OPERAND(expr, 0));
+        // ADDR_EXPR(MEM_REF(addr, 0)) → addr
+        anode child = ANODE_OPERAND(expr, 0);
+        if (child && ANODE_CODE(child) == MEM_REF) {
+            anode off = ANODE_OPERAND(child, 1);
+            if (off && anode_code(off) == INTEGER_CST &&
+                (long long)((anode_int_cst*)off)->int_cst == 0) {
+                return ANODE_OPERAND(child, 0);
+            }
+        }
         return expr;
     }
     default: {
