@@ -9,6 +9,28 @@
 static std::vector<anode_label*> break_label_stack;
 static std::vector<anode_label*> continue_label_stack;
 
+// RAII guard for break/continue label stacks
+struct LoopLabelGuard {
+    LoopLabelGuard(anode_label *break_lbl, anode_label *continue_lbl) {
+        break_label_stack.push_back(break_lbl);
+        continue_label_stack.push_back(continue_lbl);
+    }
+    ~LoopLabelGuard() {
+        break_label_stack.pop_back();
+        continue_label_stack.pop_back();
+    }
+};
+
+// RAII guard for switch (break only, no continue)
+struct SwitchLabelGuard {
+    SwitchLabelGuard(anode_label *break_lbl) {
+        break_label_stack.push_back(break_lbl);
+    }
+    ~SwitchLabelGuard() {
+        break_label_stack.pop_back();
+    }
+};
+
 static const char *safe_decl_name(anode node) {
 	anode dn = decl_name(node);
 	return dn ? IDENTIFIER_POINTER(dn) : "?";
@@ -279,12 +301,11 @@ basic_block_t *build_while_cfg(anode while_stmt, basic_block_t *list, basic_bloc
 		cond_bb->succ->flag = EDGE_TRUE;
 
 	current_decl_context = old_c;
-	break_label_stack.push_back(label_while_exit);
-	continue_label_stack.push_back(label_while_cond);
 	basic_block_t *body_save = cond_bb->next;
-	body_bb = build_cfg(while_body, cond_bb, cond_bb, "while body");
-	continue_label_stack.pop_back();
-	break_label_stack.pop_back();
+	{
+		LoopLabelGuard guard(label_while_exit, label_while_cond);
+		body_bb = build_cfg(while_body, cond_bb, cond_bb, "while body");
+	}
 	// Label goes on the first block of body (not the last returned by build_cfg)
 	if (cond_bb->next && cond_bb->next != body_save)
 		bb_insert_first(cond_bb->next, label_while_body);
@@ -314,11 +335,10 @@ basic_block_t *build_do_while_cfg(anode do_stmt, basic_block_t *list, basic_bloc
 
 	// Body comes first in do-while
 	current_decl_context = old_c;
-	break_label_stack.push_back(label_do_exit);
-	continue_label_stack.push_back(label_do_cond);
-	basic_block_t *body_bb = build_cfg(do_body, list, before, "do_body");
-	continue_label_stack.pop_back();
-	break_label_stack.pop_back();
+		basic_block_t *body_bb = build_cfg(do_body, list, before, "do_body");
+	{
+		LoopLabelGuard guard(label_do_exit, label_do_cond);
+	}
 
 	// Label the first block of body
 	if (list->next && list->next != body_bb)
@@ -391,12 +411,11 @@ basic_block_t *build_for_cfg(anode for_stmt, basic_block_t *list, basic_block_t 
 
 	/* 3. Build body block */
 	current_decl_context = old_c;
-	break_label_stack.push_back(label_for_exit);
-	continue_label_stack.push_back(label_for_incr);
-	basic_block_t *body_first = cond_bb->next;  // save position before build_cfg
-	body_bb = build_cfg(for_body, cond_bb, cond_bb, "for_body");
-	continue_label_stack.pop_back();
-	break_label_stack.pop_back();
+	basic_block_t *body_first = cond_bb->next;
+	{
+		LoopLabelGuard guard(label_for_exit, label_for_incr);
+		body_bb = build_cfg(for_body, cond_bb, cond_bb, "for_body");
+	}
 	// Label goes on the first block of the body (not the last returned by build_cfg)
 	if (cond_bb->next && cond_bb->next != body_first)
 		bb_insert_first(cond_bb->next, label_for_body);
@@ -470,9 +489,7 @@ basic_block_t *build_switch_cfg(anode switch_stmt, basic_block_t *list, basic_bl
 
 	anode_label *exit_label = new anode_label("switch_exit");
 
-	// Push exit label so BREAK_STMT inside switch body resolves correctly
-	break_label_stack.push_back(exit_label);
-
+	SwitchLabelGuard switch_guard(exit_label);
 	// Collect non-default case indices
 	std::vector<int> case_indices;
 	for (int i = 0; i < (int)cases.size(); i++) {
@@ -545,7 +562,6 @@ basic_block_t *build_switch_cfg(anode switch_stmt, basic_block_t *list, basic_bl
 		make_edge(be, exit_bb, EDGE_PASSTHOUGH);
 	}
 
-	break_label_stack.pop_back();
 	return exit_bb;
 }
 
