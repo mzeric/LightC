@@ -606,14 +606,19 @@ public:
             }
         }
 
-        // 2. Build conflict graph
-        for (auto& kv1 : intervals_) {
-            for (auto& kv2 : intervals_) {
-                if (kv1.first == kv2.first) continue;
-                if (kv1.second.overlaps(kv2.second)) {
-                    conflict_graph_[kv1.first].insert(kv2.first);
-                    conflict_graph_[kv2.first].insert(kv1.first);
-                }
+        // 2. Build conflict graph (sorted sweep: O(n log n + k) instead of O(n²))
+        std::vector<LiveInterval*> sorted_intervals;
+        for (auto& kv : intervals_)
+            sorted_intervals.push_back(&kv.second);
+        std::sort(sorted_intervals.begin(), sorted_intervals.end(),
+                  [](LiveInterval* a, LiveInterval* b) { return a->start < b->start; });
+
+        for (size_t i = 0; i < sorted_intervals.size(); i++) {
+            for (size_t j = i + 1; j < sorted_intervals.size(); j++) {
+                if (!sorted_intervals[i]->overlaps(*sorted_intervals[j]))
+                    break;  // sorted by start, so no further j can overlap
+                conflict_graph_[sorted_intervals[i]->vreg].insert(sorted_intervals[j]->vreg);
+                conflict_graph_[sorted_intervals[j]->vreg].insert(sorted_intervals[i]->vreg);
             }
         }
 
