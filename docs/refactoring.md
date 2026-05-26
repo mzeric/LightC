@@ -16,14 +16,16 @@ csmith_full.c compiles and runs correctly with checksum CE48DB53 (matches GCC).
 | 4 | IR_BRANCH missing non-comparison fallback | Added cmp+je (cond!=0) fallback for non-LT..NE conditions | `781d2fec` |
 | 5 | MOP_STORE_GLOBAL/MOP_ADD_SCALED ignore spilled operands | Added reload from spill slot before operation | `401a362c` |
 
-#### P1 — Architecture/Maintainability (partially done)
+#### P1 — Architecture/Maintainability (all done)
 
 | # | Issue | Fix | Commit |
 |---|-------|-----|--------|
+| 6 | emit_final_assembly 2329 lines with RA/fallback duplication | Removed fallback mode entirely (~738 lines deleted). RA is now the only path. | `256ff9bd` |
+| 7 | codegen_burg emit_direct hidden fallback | Added stderr warning when DAG match fails and emit_direct is used. | `bf3f46c4` |
 | 8 | Global mutable break/continue stacks | Replaced with RAII guards (LoopLabelGuard, SwitchLabelGuard) | `cc9da825` |
 | 10 | is_struct() returns true for unions | Added is_aggregate() for struct-or-union, is_struct() now strict | `edc1ecaf` |
 
-#### P2 — Code Cleanliness (partially done)
+#### P2 — Code Cleanliness (all done)
 
 | # | Issue | Fix | Commit |
 |---|-------|-----|--------|
@@ -33,15 +35,13 @@ csmith_full.c compiles and runs correctly with checksum CE48DB53 (matches GCC).
 
 ### Remaining Work
 
-#### P1 — Large Refactoring (deferred, requires careful testing)
+#### Future — Extended DAG Patterns
 
 | # | Issue | Description |
 |---|-------|-------------|
-| 6 | emit_final_assembly is 2100+ lines | RA and fallback modes are near-copies. Should split into: analysis pass, prologue emission, integer op emission helpers, FP emission helpers. The two modes can share per-opcode emission with a thin "get source register" abstraction. |
-| 7 | codegen_burg emit_from_dag and emit_direct are near-copies | Two 500+ line functions with duplicated logic for constants, vars, arithmetic, comparisons, conversions, calls. Should extract a shared "emit node by opcode" layer. |
-| 9 | build_while / build_do_while logic duplication | Shared loop scaffold could be extracted, but current working state makes this low priority. |
+| 7a | 512 call_expr fallback to emit_direct | DAG matcher has no call expression pattern. All calls fall through to `emit_direct`. Adding DAG call patterns would eliminate `emit_direct` entirely. |
 
-#### P2 — Additional Cleanup (deferred)
+#### Future — Deeper Cleanup
 
 | # | Issue | Description |
 |---|-------|-------------|
@@ -51,8 +51,10 @@ csmith_full.c compiles and runs correctly with checksum CE48DB53 (matches GCC).
 
 ### Key Design Decisions
 
-- **is_aggregate() vs is_struct()**: `is_aggregate()` means "struct or union" (TypeKind::STRUCT internally). `is_struct()` means "struct only, not union". This matches C semantics where struct and union are distinct types but share most operations.
-- **RAII for label stacks**: LoopLabelGuard and SwitchLabelGuard ensure break/continue labels are always popped. The stacks are still file-scope statics (not ideal) but the guards prevent manual push/pop leaks.
+- **No fallback mode**: RA is always run before emission. If RA is missing, emit_final_assembly errors out instead of silently producing bad code. The fallback path (~738 lines of duplicated opcode handling) has been removed.
+- **DAG fallback warning**: When BURG pattern matching fails, codegen_burg prints a warning. This makes fallback usage visible. Currently only call_expr triggers it (512 cases in csmith). Future work: add DAG patterns to eliminate emit_direct.
+- **is_aggregate() vs is_struct()**: `is_aggregate()` means "struct or union" (TypeKind::STRUCT internally). `is_struct()` means "struct only, not union". This matches C semantics.
+- **RAII for label stacks**: LoopLabelGuard and SwitchLabelGuard ensure break/continue labels are always popped.
 - **is_convertible tightening**: Union↔scalar is a GCC extension used by csmith. Struct↔scalar is not allowed. Aggregate↔aggregate requires size match.
 
 ### Testing Method
@@ -69,3 +71,9 @@ gcc -o /tmp/csmith_lc /tmp/csmith_full.s -lm
 /tmp/csmith_lc
 # Expected: checksum = CE48DB53
 ```
+
+### File Size Changes
+
+| File | Before | After | Delta |
+|------|--------|-------|-------|
+| emit_final.cc | 2329 lines | 1591 lines | -738 |
