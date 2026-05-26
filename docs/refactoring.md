@@ -77,3 +77,14 @@ gcc -o /tmp/csmith_lc /tmp/csmith_full.s -lm
 | File | Before | After | Delta |
 |------|--------|-------|-------|
 | emit_final.cc | 2329 lines | 1591 lines | -738 |
+
+### Performance Optimizations
+
+csmith_full.c compilation time: **32s → 4.0s** (8× faster)
+
+| Optimization | Time | Speedup |
+|-------------|------|---------|
+| Baseline | 32s | — |
+| IRA conflict graph O(n²) → O(n log n) | 8s | 4× |
+| vector<bool> → vector<char> in phi copy ordering | 4.9s | 1.6× |
+| Copy ordering O(n²) scan → O(n log n) set lookup | 4.0s | 1.2× |
