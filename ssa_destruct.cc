@@ -66,7 +66,7 @@ static void order_copies_for_pred(vector<Copy> &copies, basic_block_t *pred) {
     // topological sort suffices.
 
     int n = copies.size();
-    vector<bool> done(n, false);
+    vector<char> done(n, 0);
     vector<Copy> ordered;
     ordered.reserve(n);
 
