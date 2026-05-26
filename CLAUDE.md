@@ -177,9 +177,45 @@ pipeline.run(ENTRY_BLOCK_PTR->next);
 - Strategy pattern: InstructionSelector, MFRegisterAllocator, CodeEmitter are swappable
 - Scripting dependencies (Lua/Guile) are optional — core pipeline works without them
 
+## Csmith Testing
+
+```bash
+# Batch test csmith seeds (100-400 range)
+for s in $(seq 100 400); do
+    csmith -s $s --concise --no-packed-struct --no-unions --no-bitfields \
+      --no-volatiles --no-volatile-pointers --no-arrays --no-structs --no-pointers \
+      --max-funcs 2 --max-block-depth 2 --max-expr-complexity 3 > /tmp/csm_$s.c 2>/dev/null
+    gcc -w -O0 -o /tmp/csm_gcc_$s /tmp/csm_$s.c -I/path/to/csmith/include
+    ./lc < /tmp/csm_$s.c > /tmp/csm_$s.s 2>/dev/null && gcc -o /tmp/csm_lc_$s /tmp/csm_$s.s
+    # Compare checksums
+done
+```
+
+Current: 120/179 testable seeds pass at struct level (67.0%). Level 0 scalar: 98.4%.
+
+## Active Bugs
+
+### Large struct (>16 bytes) stack passing not implemented
+Structs larger than 16 bytes should be passed on the stack per x86-64 SysV ABI. Currently `assign_arg` returns `ArgLoc::STACK` but neither caller nor callee handles it. Many level 3 failures involve large structs.
+
+### Verbose mode segfault in csmith programs
+printf with 64-bit values causes segfault — likely argument passing issue.
+
+## Previously Fixed (csmith-related)
+- PARM_DECL as store target (codegen_burg.cc)
+- Sign extension for narrow call args (emit_final.cc + codegen_burg.cc)
+- GNU statement expressions `({ })` (lower.cc)
+- Div/mod register clobber / FPE (emit_final.cc)
+- Goto/label broken (codegen_burg.cc + parse.y)
+- Continue in for loops → infinite loop (ssa_cons.cc)
+- int64_t return truncated to 32-bit (codegen_burg.cc)
+- int32_t return not sign-extended to int64_t (codegen_burg.cc)
+
 ## Known Issues & WIP
 
-- No C99 features: pointers, arrays, structs, function calls, global variables not yet supported
+- C99 features partially supported: pointers, arrays, structs (≤16 bytes) now work; unions, bitfields, volatiles, large struct stack passing not yet
+- ~57 wrong-answer csmith seeds at struct level (many involve large structs)
 - Parser: tree check errors on some constructs
 - Braun v2 SSA has bugs, not production-ready
 - `rebuild()` function not enabled — incremental SSA update unavailable
+- Session history: `docs/session_history_csmith_debug.md`

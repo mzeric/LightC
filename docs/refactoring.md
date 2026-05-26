@@ -8,12 +8,22 @@ csmith_full.c compiles and runs correctly with checksum CE48DB53 (matches GCC).
 
 | Level | Features | Pass | Wrong | Crash | Rate |
 |-------|----------|------|-------|-------|------|
-| 0 | scalar-only | 179 | 4 | 0 | 94.2% |
-| 1 | +pointers | 164 | 19 | 0 | 87.7% |
-| 2 | +arrays | 148 | 26 | 0 | 81.8% |
-| 3 | +structs | 99 | 73 | 0 | 55.9% |
+| 0 | scalar-only | 188 | 3 | 0 | 98.4% |
+| 1 | +pointers | 171 | 17 | 0 | 90.5% |
+| 2 | +arrays | 155 | 26 | 0 | 85.6% |
+| 3 | +structs | 120 | 57 | 0 | 67.0% |
 
-Zero crashes at all levels. Test script: `./test/run_csmith_batch.sh [start] [end] [level]`
+Zero compilation crashes at all levels. Test script: `./test/run_csmith_batch.sh [start] [end] [level]`
+
+#### Recent Fixes (2026-05-26)
+
+| # | Issue | Fix |
+|---|-------|-----|
+| 1 | struct field type leak: `int` after `short` treated as `short` | Reset type specifiers between struct field declarations (`parse.y`) |
+| 2 | x86-64 ABI: structs passed in 1 register instead of 2 | Classify struct eightbytes, assign 2 GP regs for 9-16 byte structs (`abi_x86_64.cc`, `codegen_burg.cc`) |
+| 3 | COMPONENT_REF field type lost: stores used 8 bytes instead of field size | Compute field type from struct definition in lowering (`lower.cc`) |
+| 4 | STORE_IND offset!=0 missing op_size: field stores via computed address used wrong size | Set `op_size` from MEM_REF type in both STORE_IND paths (`codegen_burg.cc`) |
+| 5 | LOAD_GLOBAL missing offset support: struct eightbytes couldn't load from global+offset | Support `fp_offset` as global label offset in `MOP_LOAD_GLOBAL` (`emit_final.cc`) |
 
 ### Completed
 
