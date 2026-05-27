@@ -642,7 +642,7 @@ private:
                         base_var = ((anode_ssa_name*)arg)->var;
                     int acode = anode_code(base_var);
 
-                    for (int i = num_words - 1; i >= 0; i--) {
+                    for (int i = 0; i < num_words; i++) {
                         int vreg = mf_->new_vreg();
                         if (acode == VAR_DECL && g_global_vars.count(base_var)) {
                             MInsn load;

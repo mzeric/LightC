@@ -24,6 +24,51 @@ extern void build_ssa_legacy(basic_block_t *p);
 // Global variable tracking: set of VAR_DECL anodes that are at file scope
 std::set<anode> g_global_vars;
 
+// Resolve ADDR_EXPR target to (base_symbol_name, byte_offset).
+// Returns true if successfully resolved, false if unsupported.
+static bool resolve_static_addr(anode target, std::string &sym, long long &offset) {
+    if (!target) return false;
+    if (ANODE_CODE(target) == VAR_DECL) {
+        sym = IDENTIFIER_POINTER(decl_name(target));
+        offset = 0;
+        return true;
+    }
+    if (ANODE_CODE(target) == ARRAY_REF) {
+        anode arr_base = ANODE_OPERAND(target, 0);
+        anode arr_idx = ANODE_OPERAND(target, 1);
+        if (!resolve_static_addr(arr_base, sym, offset)) return false;
+        if (arr_idx && ANODE_CODE(arr_idx) == INTEGER_CST) {
+            int elem_sz = 4;
+            if (arr_base->type && arr_base->type->is_array()) {
+                auto *at = static_cast<const lightc::ArrayType*>(arr_base->type);
+                if (at->element()) elem_sz = at->element()->size();
+            }
+            offset += (long long)((anode_int_cst*)arr_idx)->int_cst * elem_sz;
+            return true;
+        }
+        return false;
+    }
+    if (ANODE_CODE(target) == COMPONENT_REF) {
+        anode base = ANODE_OPERAND(target, 0);
+        anode field_id = ANODE_OPERAND(target, 1);
+        if (!resolve_static_addr(base, sym, offset)) return false;
+        if (field_id && ANODE_CODE(field_id) == IDENTIFIER_NODE) {
+            const char *fname = IDENTIFIER_POINTER(field_id);
+            const lightc::Type *base_ty = base->type;
+            if (base_ty && base_ty->is_aggregate()) {
+                auto *st = static_cast<const lightc::StructType*>(base_ty);
+                const lightc::FieldDecl *fd = st->find_field(fname);
+                if (fd) {
+                    offset += fd->offset;
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+    return false;
+}
+
 static void emit_global_init_value(anode init, const lightc::Type *ty, int &str_label) {
     if (!init) {
         int sz = ty ? ty->size() : 4;
@@ -141,25 +186,13 @@ static void emit_global_init_value(anode init, const lightc::Type *ty, int &str_
         printf("\"\n");
     } else if (ANODE_CODE(init) == ADDR_EXPR) {
         anode target = ANODE_OPERAND(init, 0);
-        if (target && ANODE_CODE(target) == VAR_DECL) {
-            const char *tname = IDENTIFIER_POINTER(decl_name(target));
-            printf("    .quad %s\n", tname);
-        } else if (target && ANODE_CODE(target) == ARRAY_REF) {
-            anode arr_base = ANODE_OPERAND(target, 0);
-            anode arr_idx = ANODE_OPERAND(target, 1);
-            if (arr_base && ANODE_CODE(arr_base) == VAR_DECL &&
-                arr_idx && ANODE_CODE(arr_idx) == INTEGER_CST) {
-                const char *bname = IDENTIFIER_POINTER(decl_name(arr_base));
-                int elem_sz = 4;
-                if (arr_base->type && arr_base->type->is_array()) {
-                    auto *at = static_cast<const lightc::ArrayType*>(arr_base->type);
-                    if (at->element()) elem_sz = at->element()->size();
-                }
-                long long offset = (long long)((anode_int_cst*)arr_idx)->int_cst * elem_sz;
-                printf("    .quad %s+%lld\n", bname, offset);
-            } else {
-                printf("    .quad 0\n");
-            }
+        std::string sym;
+        long long off = 0;
+        if (resolve_static_addr(target, sym, off)) {
+            if (off == 0)
+                printf("    .quad %s\n", sym.c_str());
+            else
+                printf("    .quad %s+%lld\n", sym.c_str(), off);
         } else {
             printf("    .quad 0\n");
         }
