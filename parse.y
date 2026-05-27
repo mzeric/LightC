@@ -363,9 +363,9 @@ primary_expression /* operand of a expression */
 		int isuf = get_int_suffix();
 		long long v = $1;
 		if (isuf == 5)      $$->type = g_type_ctx->ulong_ty;  // ULL
-		else if (isuf == 4) $$->type = g_type_ctx->long_ty;   // LL
+		else if (isuf == 4) $$->type = ((uint64_t)v > (uint64_t)0x7FFFFFFFFFFFFFFFULL) ? g_type_ctx->ulong_ty : g_type_ctx->long_ty;  // LL — unsigned if exceeds LLONG_MAX
 		else if (isuf == 3) $$->type = g_type_ctx->ulong_ty;  // UL
-		else if (isuf == 2) $$->type = g_type_ctx->long_ty;   // L
+		else if (isuf == 2) $$->type = ((uint64_t)v > (uint64_t)0x7FFFFFFFFFFFFFFFULL) ? g_type_ctx->ulong_ty : g_type_ctx->long_ty;  // L — unsigned if exceeds LONG_MAX
 		else if (isuf == 1) $$->type = g_type_ctx->uint_ty;   // U
 		else if ((uint64_t)v > 0x7FFFFFFFULL) $$->type = g_type_ctx->long_ty;
 		else $$->type = g_type_ctx->int_ty;

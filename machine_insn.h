@@ -74,6 +74,11 @@ enum MOp {
     // Calling convention
     MOP_SET_ARG,      // move vs[0] to integer arg register (imm = arg index 0-5)
     MOP_SET_FARG,     // move vs[0] to float arg register (imm = arg index 0-7)
+    MOP_PUSH_ARG,     // push vs[0] onto stack for stack arguments (imm = size in bytes)
+    MOP_STORE_SRET,   // store vs[0] to sret pointer (fp_offset = offset in struct)
+    MOP_ADJSP,        // adjust stack pointer: imm > 0 = sub (allocate), imm < 0 = add (deallocate)
+    MOP_RET_STRUCT2,  // return 2-eightbyte struct: load from fp_offset+%rax, fp_offset+8→%rdx
+    MOP_CAPTURE_STRUCT2, // caller capture: store %rax→fp_offset, %rdx→fp_offset+8 after call
 };
 
 // Condition codes for CMP/JCC
@@ -85,7 +90,8 @@ enum ABIRegKind {
     ABI_GP_ARG,     // source is n-th GP argument register
     ABI_SSE_ARG,    // source is n-th SSE argument register
     ABI_RETURN_GP,  // result from call in GP return register
-    ABI_RETURN_SSE  // result from call in SSE return register
+    ABI_RETURN_SSE, // result from call in SSE return register
+    ABI_SRET_PTR    // callee sret: first param is hidden return pointer
 };
 
 // One machine instruction (virtual registers before RA, physical after)
@@ -406,6 +412,21 @@ public:
             break;
         case MOP_SET_FARG:
             fprintf(out, "SET_FARG v%d -> farg%lld\n", insn.vs[0], (long long)insn.imm);
+            break;
+        case MOP_PUSH_ARG:
+            fprintf(out, "PUSH_ARG v%d (size=%lld)\n", insn.vs[0], (long long)insn.imm);
+            break;
+        case MOP_STORE_SRET:
+            fprintf(out, "STORE_SRET v%d [%d(sret)]\n", insn.vs[0], insn.fp_offset);
+            break;
+        case MOP_ADJSP:
+            fprintf(out, "ADJSP %lld\n", (long long)insn.imm);
+            break;
+        case MOP_RET_STRUCT2:
+            fprintf(out, "RET_STRUCT2 [%d(rbp)]\n", insn.fp_offset);
+            break;
+        case MOP_CAPTURE_STRUCT2:
+            fprintf(out, "CAPTURE_STRUCT2 [%d(rbp)]\n", insn.fp_offset);
             break;
         case MOP_ASM:
             fprintf(out, "ASM \"%s\"\n", insn.label ? insn.label : "");

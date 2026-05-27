@@ -133,9 +133,29 @@ ArgLoc X86_64ABI::assign_return(const lightc::Type *type) const {
         return loc;
     }
 
-    // Integer, pointer, small struct → %rax
-    // TODO: large struct → HIDDEN_PTR
+    // Struct/union return: ≤16 bytes in %rax (+ %rdx), >16 bytes via sret
+    if (type->is_aggregate()) {
+        int sz = type->size();
+        int num_eb = (sz + 7) / 8;
+        if (num_eb > 2) {
+            // Large struct: caller passes hidden pointer as first arg
+            loc.kind = ArgLoc::HIDDEN_PTR;
+            loc.num_regs = 1;
+            loc.index = REG_RAX;  // callee returns pointer in %rax
+            return loc;
+        }
+        // ≤16 bytes: return in %rax (and %rdx if 2 eightbytes)
+        loc.kind = ArgLoc::REG_GP;
+        loc.num_regs = num_eb;
+        loc.regs[0] = REG_RAX;
+        if (num_eb > 1) loc.regs[1] = REG_RDX;
+        loc.index = REG_RAX;
+        return loc;
+    }
+
+    // Integer, pointer → %rax
     loc.kind = ArgLoc::REG_GP;
+    loc.num_regs = 1;
     loc.index = REG_RAX;
     return loc;
 }

@@ -26,10 +26,12 @@ class BurgCodegen : public Codegen {
     int label_counter_;
     static int string_label_counter_;
     TargetABI *abi_;
+    int sret_vreg_;  // vreg holding sret pointer (-1 if not sret function)
+    int struct_ret_dest_;  // target stack offset for struct call results (-1 = use temp)
 
 public:
     BurgCodegen(LocationManager &locs, TargetABI *abi = nullptr)
-        : locs_(locs), mf_(NULL), label_counter_(0), abi_(abi) {
+        : locs_(locs), mf_(NULL), label_counter_(0), abi_(abi), sret_vreg_(-1), struct_ret_dest_(-1) {
         init_burg_rules(matcher_);
     }
 
@@ -48,8 +50,30 @@ public:
 
         // Emit parameter loading from ABI registers
         if (mf_->func_params && abi_) {
+            // Check if this function uses sret return
+            ArgLoc ret_loc = abi_->assign_return(mf_->func_ret_type);
+            bool is_sret = (ret_loc.kind == ArgLoc::HIDDEN_PTR);
+
             ABICumulative cum;
             abi_->init_cumulative(cum, false, false);
+
+            // If sret, the hidden pointer is the first parameter
+            if (is_sret) {
+                sret_vreg_ = mf_->new_vreg();
+                MInsn mov;
+                mov.op = MOP_MOV_REG;
+                mov.vd = sret_vreg_;
+                mov.vs[0] = -1;
+                mov.abi_reg = ABI_SRET_PTR;
+                mov.abi_index = 0;  // first GP arg register (%rdi)
+                mov.ptr_sz = true;
+                mf_->emit(mov);
+                // Consume one GP arg register for the hidden pointer
+                ArgLoc dummy;
+                dummy.kind = ArgLoc::REG_GP;
+                abi_->assign_arg(cum, nullptr);  // consume one GP reg
+            }
+
             for (anode pr = mf_->func_params; pr; pr = ANODE_CHAIN(pr)) {
                 anode val = ANODE_VALUE(pr);
                 if (!val) break;
@@ -123,8 +147,57 @@ public:
                         store.op_size = get_op_size(val);
                         mf_->emit(store);
                     }
+                } else if (loc.kind == ArgLoc::STACK) {
+                    // Stack argument: load from caller's stack frame
+                    // Stack args are at 8(%rbp) + index*8 (past return address + old %rbp)
+                    // On entry: [ret_addr] is at (%rsp), old %rbp pushed, so args start at 16(%rbp)
+                    bool is_agg = val->type && val->type->is_aggregate();
+                    int sz = val->type ? val->type->size() : 8;
+                    int num_words = is_agg ? ((sz + 7) / 8) : 1;
+                    int base_off = 16 + loc.index * 8;  // offset from %rbp to stack arg
+
+                    if (is_agg && num_words > 1) {
+                        // Multi-word struct on stack: load each eightbyte
+                        int dest_off = locs_.get_offset(val);
+                        for (int i = 0; i < num_words; i++) {
+                            int vreg = mf_->new_vreg();
+                            MInsn load;
+                            load.op = MOP_LOAD;
+                            load.vd = vreg;
+                            load.fp_offset = base_off + i * 8;
+                            load.ptr_sz = true;
+                            load.abi_reg = ABI_NONE;
+                            mf_->emit(load);
+
+                            MInsn store;
+                            store.op = MOP_STORE;
+                            store.vs[0] = vreg;
+                            store.fp_offset = dest_off + i * 8;
+                            store.ptr_sz = true;
+                            mf_->emit(store);
+                        }
+                    } else {
+                        int vreg = mf_->new_vreg();
+                        MInsn load;
+                        load.op = MOP_LOAD;
+                        load.vd = vreg;
+                        load.fp_offset = base_off;
+                        load.abi_reg = ABI_NONE;
+                        bool is_ptr = val->type && (val->type->is_pointer() || val->type->is_array());
+                        bool is_64 = is_ptr || sz == 8;
+                        load.ptr_sz = is_64;
+                        load.op_size = sz < 8 ? sz : 0;
+                        mf_->emit(load);
+
+                        MInsn store;
+                        store.op = MOP_STORE;
+                        store.vs[0] = vreg;
+                        store.fp_offset = locs_.get_offset(val);
+                        store.ptr_sz = is_64;
+                        store.op_size = get_op_size(val);
+                        mf_->emit(store);
+                    }
                 }
-                // TODO: ArgLoc::STACK — load from caller's stack area
             }
         }
 
@@ -509,10 +582,47 @@ private:
     }
 
     // Emit call arguments using ABI to assign registers/stack
-    void emit_call_args(anode args) {
-        if (!args || !abi_) return;
+    // Returns number of stack bytes pushed (for stack adjustment after call)
+    int emit_call_args(anode args, bool sret_call, int sret_offset) {
+        if (!args && !sret_call) return 0;
+        if (!abi_ && !sret_call) return 0;
+
         ABICumulative cum;
-        abi_->init_cumulative(cum, false, true);
+        if (abi_) abi_->init_cumulative(cum, false, true);
+
+        // If sret, pass hidden pointer as first argument
+        if (sret_call) {
+            // Load address of sret buffer (from fp_offset on stack)
+            int addr_vr = mf_->new_vreg();
+            MInsn lea;
+            lea.op = MOP_LEA;
+            lea.vd = addr_vr;
+            lea.fp_offset = sret_offset;
+            mf_->emit(lea);
+
+            // Set as first GP arg register (%rdi)
+            MInsn set_arg;
+            set_arg.op = MOP_SET_ARG;
+            set_arg.vs[0] = addr_vr;
+            set_arg.imm = abi_ ? abi_->gp_arg_reg(0) : 5;  // %rdi
+            set_arg.ptr_sz = true;
+            mf_->emit(set_arg);
+
+            // Consume one GP arg register
+            if (abi_) {
+                ArgLoc dummy;
+                dummy.kind = ArgLoc::REG_GP;
+                abi_->assign_arg(cum, nullptr);
+            }
+        }
+
+        if (!args || !abi_) return 0;
+
+        // First pass: collect stack args to compute total and push in reverse order
+        // We need to emit SET_ARG for register args, and collect stack args
+        struct StackArg { int vreg; int size_bytes; };
+        std::vector<StackArg> stack_args;
+
         for (anode a = args; a; a = ANODE_CHAIN(a)) {
             anode arg = ANODE_VALUE(a);
             if (!arg) continue;
@@ -520,9 +630,47 @@ private:
             bool is_agg = arg_type && arg_type->is_aggregate();
             ArgLoc loc = abi_->assign_arg(cum, arg_type);
 
-            if (is_agg && loc.kind == ArgLoc::REG_GP && loc.num_regs > 1) {
+            if (loc.kind == ArgLoc::STACK) {
+                // Stack argument: emit expr and collect for push
+                int arg_sz = is_agg ? arg_type->size() : (arg_type ? arg_type->size() : 8);
+                int num_words = (arg_sz + 7) / 8;
+
+                if (is_agg && num_words > 1) {
+                    // Multi-word struct on stack
+                    anode base_var = arg;
+                    if (anode_code(arg) == IR_SSA_NAME)
+                        base_var = ((anode_ssa_name*)arg)->var;
+                    int acode = anode_code(base_var);
+
+                    for (int i = num_words - 1; i >= 0; i--) {
+                        int vreg = mf_->new_vreg();
+                        if (acode == VAR_DECL && g_global_vars.count(base_var)) {
+                            MInsn load;
+                            load.op = MOP_LOAD_GLOBAL;
+                            load.vd = vreg;
+                            anode nm = decl_name(base_var);
+                            load.label = nm ? IDENTIFIER_POINTER(nm) : "unknown";
+                            load.ptr_sz = true;
+                            load.fp_offset = i * 8;
+                            mf_->emit(load);
+                        } else {
+                            locs_.alloc(base_var);
+                            MInsn load;
+                            load.op = MOP_LOAD;
+                            load.vd = vreg;
+                            load.fp_offset = locs_.get_offset(base_var) + i * 8;
+                            load.ptr_sz = true;
+                            mf_->emit(load);
+                        }
+                        stack_args.push_back({vreg, 8});
+                    }
+                } else {
+                    // Scalar stack arg
+                    int vr = emit_expr(arg);
+                    stack_args.push_back({vr, 8});
+                }
+            } else if (is_agg && loc.kind == ArgLoc::REG_GP && loc.num_regs > 1) {
                 // Struct arg passed in multiple registers: load each eightbyte
-                // Determine source: local/global VAR_DECL or PARM_DECL
                 anode base_var = arg;
                 if (anode_code(arg) == IR_SSA_NAME)
                     base_var = ((anode_ssa_name*)arg)->var;
@@ -531,7 +679,6 @@ private:
                 for (int i = 0; i < loc.num_regs; i++) {
                     int vreg = mf_->new_vreg();
                     if (acode == VAR_DECL && g_global_vars.count(base_var)) {
-                        // Global struct: load eightbyte from global label
                         MInsn load;
                         load.op = MOP_LOAD_GLOBAL;
                         load.vd = vreg;
@@ -541,7 +688,6 @@ private:
                         load.fp_offset = i * 8;
                         mf_->emit(load);
                     } else {
-                        // Local/param struct: load eightbyte from stack
                         locs_.alloc(base_var);
                         MInsn load;
                         load.op = MOP_LOAD;
@@ -582,8 +728,20 @@ private:
                     mf_->emit(set_arg);
                 }
             }
-            // TODO: ArgLoc::STACK — push onto stack
         }
+
+        // Push stack args in reverse order (rightmost first)
+        int total_stack_bytes = 0;
+        for (int i = (int)stack_args.size() - 1; i >= 0; i--) {
+            MInsn push;
+            push.op = MOP_PUSH_ARG;
+            push.vs[0] = stack_args[i].vreg;
+            push.imm = stack_args[i].size_bytes;
+            mf_->emit(push);
+            total_stack_bytes += 8;
+        }
+
+        return total_stack_bytes;
     }
 
     void emit_stmt(anode stmt, map<string,string>& label_map) {
@@ -626,43 +784,125 @@ private:
             anode rhs = ANODE_OPERAND(stmt, 1);
             if (!lhs || !rhs) break;
 
+            // Unwrap SSA names to get the underlying variable
+            anode lhs_var = lhs;
+            if (anode_code(lhs) == IR_SSA_NAME)
+                lhs_var = ((anode_ssa_name*)lhs)->var;
+
+            // Check if this is a multi-eightbyte struct assignment
+            bool lhs_is_agg = lhs->type && lhs->type->is_aggregate();
+            int lhs_sz = lhs->type ? lhs->type->size() : 0;
+            int num_eb = (lhs_sz + 7) / 8;
+            bool is_struct_call = lhs_is_agg && num_eb > 1 &&
+                (anode_code(lhs_var) == VAR_DECL || anode_code(lhs_var) == PARM_DECL) &&
+                anode_code(rhs) == CALL_EXPR;
+            bool is_struct_copy = lhs_is_agg && num_eb > 1 &&
+                (anode_code(lhs_var) == VAR_DECL || anode_code(lhs_var) == PARM_DECL) &&
+                anode_code(rhs) != CALL_EXPR;
+
+            if (is_struct_call) {
+                locs_.alloc(lhs_var);
+                struct_ret_dest_ = locs_.get_offset(lhs_var);
+
+            }
+
             int vr = emit_expr(rhs);
+
+            if (is_struct_call) {
+                struct_ret_dest_ = -1;
+                (void)vr;
+                break;
+            }
 
             // LHS is already normalized by lower.cc: VAR_DECL, PARM_DECL, or MEM_REF
             if (anode_code(lhs) == VAR_DECL || anode_code(lhs) == PARM_DECL) {
-                bool is_fp = is_float_expr(lhs);
-                // Fallback: if LHS has no type info, check RHS
-                if (!is_fp) is_fp = is_float_expr(rhs);
-                // Override: comparison/logical ops always produce integer
-                int rhs_code = anode_code(rhs);
-                if (rhs_code == LT_EXPR || rhs_code == LE_EXPR || rhs_code == GT_EXPR ||
-                    rhs_code == GE_EXPR || rhs_code == EQ_EXPR || rhs_code == NE_EXPR ||
-                    rhs_code == TRUTH_AND_EXPR || rhs_code == TRUTH_OR_EXPR ||
-                    rhs_code == TRUTH_ANDIF_EXPR || rhs_code == TRUTH_ORIF_EXPR ||
-                    rhs_code == TRUTH_NOT_EXPR || rhs_code == TRUTH_XOR_EXPR)
-                    is_fp = false;
-                MInsn store;
-                // Check if this is a global variable
-                if (g_global_vars.count(lhs)) {
-                    store.op = MOP_STORE_GLOBAL;
-                    store.vs[0] = vr;
-                    anode nm = decl_name(lhs);
-                    store.label = nm ? IDENTIFIER_POINTER(nm) : "unknown";
-                    store.op_size = get_op_size(lhs);
-                    if (lhs->type && lhs->type->is_pointer())
-                        store.ptr_sz = true;
+                if (is_struct_copy) {
+                    // Multi-eightbyte struct copy: copy each eightbyte from rhs to lhs
+                    locs_.alloc(lhs_var);
+                    int lhs_off = locs_.get_offset(lhs_var);
+
+                    // Determine source variable
+                    anode rhs_var = rhs;
+                    if (anode_code(rhs) == IR_SSA_NAME)
+                        rhs_var = ((anode_ssa_name*)rhs)->var;
+
+                    int rhs_off = -1;
+                    if (anode_code(rhs_var) == VAR_DECL && g_global_vars.count(rhs_var)) {
+                        // Copy from global: load each eightbyte then store
+                        for (int i = 0; i < num_eb; i++) {
+                            int vreg = mf_->new_vreg();
+                            MInsn load;
+                            load.op = MOP_LOAD_GLOBAL;
+                            load.vd = vreg;
+                            anode nm = decl_name(rhs_var);
+                            load.label = nm ? IDENTIFIER_POINTER(nm) : "unknown";
+                            load.fp_offset = i * 8;
+                            load.ptr_sz = true;
+                            mf_->emit(load);
+
+                            MInsn store;
+                            store.op = MOP_STORE;
+                            store.vs[0] = vreg;
+                            store.fp_offset = lhs_off + i * 8;
+                            store.ptr_sz = true;
+                            mf_->emit(store);
+                        }
+                    } else {
+                        // Copy from local: load each eightbyte then store
+                        locs_.alloc(rhs_var);
+                        rhs_off = locs_.get_offset(rhs_var);
+                        for (int i = 0; i < num_eb; i++) {
+                            int vreg = mf_->new_vreg();
+                            MInsn load;
+                            load.op = MOP_LOAD;
+                            load.vd = vreg;
+                            load.fp_offset = rhs_off + i * 8;
+                            load.ptr_sz = true;
+                            mf_->emit(load);
+
+                            MInsn store;
+                            store.op = MOP_STORE;
+                            store.vs[0] = vreg;
+                            store.fp_offset = lhs_off + i * 8;
+                            store.ptr_sz = true;
+                            mf_->emit(store);
+                        }
+                    }
                 } else {
-                    locs_.alloc(lhs);
-                    store.op = is_fp ? MOP_FSTORE : MOP_STORE;
-                    store.vs[0] = vr;
-                    store.fp_offset = locs_.get_offset(lhs);
-                    store.op_size = get_op_size(lhs);
-                    if (lhs->type && lhs->type->is_pointer())
-                        store.ptr_sz = true;
+                    bool is_fp = is_float_expr(lhs);
+                    // Fallback: if LHS has no type info, check RHS
+                    if (!is_fp) is_fp = is_float_expr(rhs);
+                    // Override: comparison/logical ops always produce integer
+                    int rhs_code = anode_code(rhs);
+                    if (rhs_code == LT_EXPR || rhs_code == LE_EXPR || rhs_code == GT_EXPR ||
+                        rhs_code == GE_EXPR || rhs_code == EQ_EXPR || rhs_code == NE_EXPR ||
+                        rhs_code == TRUTH_AND_EXPR || rhs_code == TRUTH_OR_EXPR ||
+                        rhs_code == TRUTH_ANDIF_EXPR || rhs_code == TRUTH_ORIF_EXPR ||
+                        rhs_code == TRUTH_NOT_EXPR || rhs_code == TRUTH_XOR_EXPR)
+                        is_fp = false;
+                    MInsn store;
+                    // Check if this is a global variable
+                    if (g_global_vars.count(lhs)) {
+                        store.op = MOP_STORE_GLOBAL;
+                        store.vs[0] = vr;
+                        anode nm = decl_name(lhs);
+                        store.label = nm ? IDENTIFIER_POINTER(nm) : "unknown";
+                        store.op_size = get_op_size(lhs);
+                        if (lhs->type && lhs->type->is_pointer())
+                            store.ptr_sz = true;
+                    } else {
+                        locs_.alloc(lhs);
+                        store.op = is_fp ? MOP_FSTORE : MOP_STORE;
+                        store.vs[0] = vr;
+                        store.fp_offset = locs_.get_offset(lhs);
+                        store.op_size = get_op_size(lhs);
+                        if (lhs->type && lhs->type->is_pointer())
+                            store.ptr_sz = true;
+                    }
+                    store.is_fp = is_fp;
+                    store.is_double = is_fp && is_double_expr(lhs);
+                    mf_->emit(store);
                 }
-                store.is_fp = is_fp;
-                store.is_double = is_fp && is_double_expr(lhs);
-                mf_->emit(store);
             } else if (anode_code(lhs) == MEM_REF) {
                 // Store through pointer: *ptr = value
                 anode base = ANODE_OPERAND(lhs, 0);
@@ -771,11 +1011,18 @@ private:
             if (builtin_result == -2) break; // no-return builtin (unreachable/trap)
             if (builtin_result >= 0) break;  // builtin handled, result in vreg
             // Normal call
-            emit_call_args(args);
+            int stack_bytes = emit_call_args(args, false, 0);
             MInsn call;
             call.op = MOP_CALL;
             call.label = strdup(fn_name ? fn_name : "");
             mf_->emit(call);
+            // Clean up stack if we pushed arguments
+            if (stack_bytes > 0) {
+                MInsn adjsp;
+                adjsp.op = MOP_ADJSP;
+                adjsp.imm = -stack_bytes;
+                mf_->emit(adjsp);
+            }
             break;
         }
         case IR_GOTO: {
@@ -805,7 +1052,93 @@ private:
         }
         case RETURN_EXPR: {
             anode retval = ANODE_OPERAND(stmt, 0);
-            if (retval) {
+
+            // Determine return ABI location from function return type
+            ArgLoc ret_loc;
+            if (abi_ && mf_->func_ret_type)
+                ret_loc = abi_->assign_return(mf_->func_ret_type);
+
+            if (retval && ret_loc.kind == ArgLoc::HIDDEN_PTR) {
+                // sret: write return value to hidden pointer, return pointer in %rax
+                // Determine source variable (struct value to return)
+                anode src_var = retval;
+                if (anode_code(retval) == IR_SSA_NAME)
+                    src_var = ((anode_ssa_name*)retval)->var;
+                int src_sz = retval->type ? retval->type->size() : 8;
+                int num_eb = (src_sz + 7) / 8;
+
+                locs_.alloc(src_var);
+                int src_off = locs_.get_offset(src_var);
+
+                // Store each eightbyte from local to sret pointer
+                for (int i = 0; i < num_eb; i++) {
+                    // Load eightbyte from local
+                    int vreg = mf_->new_vreg();
+                    MInsn load;
+                    load.op = MOP_LOAD;
+                    load.vd = vreg;
+                    load.fp_offset = src_off + i * 8;
+                    load.ptr_sz = true;
+                    mf_->emit(load);
+
+                    // Store to sret pointer with offset via ADD+SPLIT_IND
+                    if (i == 0) {
+                        // First eightbyte: store directly (offset 0)
+                        MInsn store;
+                        store.op = MOP_STORE_IND;
+                        store.vs[0] = sret_vreg_;
+                        store.vs[1] = vreg;
+                        store.ptr_sz = true;
+                        mf_->emit(store);
+                    } else {
+                        // Non-zero offset: add offset to sret ptr, then store
+                        int voff = mf_->new_vreg();
+                        MInsn mov_off;
+                        mov_off.op = MOP_MOV_IMM;
+                        mov_off.vd = voff;
+                        mov_off.imm = i * 8;
+                        mf_->emit(mov_off);
+
+                        int vaddr = mf_->new_vreg();
+                        MInsn add;
+                        add.op = MOP_ADD;
+                        add.vd = vaddr;
+                        add.vs[0] = sret_vreg_;
+                        add.vs[1] = voff;
+                        mf_->emit(add);
+
+                        MInsn store;
+                        store.op = MOP_STORE_IND;
+                        store.vs[0] = vaddr;
+                        store.vs[1] = vreg;
+                        store.ptr_sz = true;
+                        mf_->emit(store);
+                    }
+                }
+
+                // Return sret pointer in %rax (x86-64 ABI: callee returns %rdi in %rax)
+                MInsn mov_ret;
+                mov_ret.op = MOP_MOV_REG;
+                mov_ret.vd = mf_->new_vreg();
+                mov_ret.vs[0] = sret_vreg_;
+                mov_ret.abi_reg = ABI_RETURN_GP;
+                mov_ret.ptr_sz = true;
+                mf_->emit(mov_ret);
+            } else if (retval && ret_loc.kind == ArgLoc::REG_GP && ret_loc.num_regs > 1) {
+                // Two-register struct return: emit dedicated MOP_RET_STRUCT2
+                anode src_var = retval;
+                if (anode_code(retval) == IR_SSA_NAME)
+                    src_var = ((anode_ssa_name*)retval)->var;
+
+                locs_.alloc(src_var);
+                int src_off = locs_.get_offset(src_var);
+
+                MInsn ret2;
+                ret2.op = MOP_RET_STRUCT2;
+                ret2.fp_offset = src_off;
+                mf_->emit(ret2);
+            } else if (retval) {
+                // Normal scalar return (integer, pointer, single-register, float)
                 int vr = emit_expr(retval);
                 // Truncate or extend return value to function return type if needed
                 if (mf_->func_ret_type && mf_->func_ret_type->is_integer()) {
@@ -814,7 +1147,6 @@ private:
                     bool ret_unsigned = mf_->func_ret_type->is_integer() &&
                         static_cast<const lightc::IntegerType*>(mf_->func_ret_type)->is_unsigned();
                     if (ret_sz < val_sz && (ret_sz == 1 || ret_sz == 2)) {
-                        // Truncate: narrow return value
                         int vt = mf_->new_vreg();
                         MInsn trunc;
                         trunc.op = MOP_MOV_REG;
@@ -826,7 +1158,6 @@ private:
                         mf_->emit(trunc);
                         vr = vt;
                     } else if (ret_sz > val_sz && (val_sz == 1 || val_sz == 2 || val_sz == 4)) {
-                        // Extend: widen return value (sign-extend for signed, zero-extend for unsigned)
                         int vt = mf_->new_vreg();
                         MInsn ext;
                         ext.op = MOP_MOV_REG;
@@ -834,15 +1165,17 @@ private:
                         ext.vs[0] = vr;
                         ext.op_size = ret_sz;
                         ext.src_size = val_sz;
-                        ext.is_unsigned = ret_unsigned;
+                        bool val_unsigned = (retval->type && retval->type->is_integer()) ?
+                            static_cast<const lightc::IntegerType*>(retval->type)->is_unsigned() : false;
+                        ext.is_unsigned = val_unsigned;
                         mf_->emit(ext);
                         vr = vt;
                     }
                 }
-                ArgLoc ret_loc;
+                ArgLoc scalar_ret_loc;
                 if (abi_)
-                    ret_loc = abi_->assign_return(retval->type);
-                bool ret_fp = (ret_loc.kind == ArgLoc::REG_SSE);
+                    scalar_ret_loc = abi_->assign_return(retval->type);
+                bool ret_fp = (scalar_ret_loc.kind == ArgLoc::REG_SSE);
                 MInsn mov_ret;
                 mov_ret.op = ret_fp ? MOP_FMOV_REG : MOP_MOV_REG;
                 mov_ret.vd = mf_->new_vreg();
@@ -851,12 +1184,12 @@ private:
                     mov_ret.op_size = mf_->func_ret_type->size();
                 else if (mf_->func_ret_type && mf_->func_ret_type->is_pointer())
                     mov_ret.op_size = 8;
-                if (ret_loc.kind == ArgLoc::REG_GP) {
+                if (scalar_ret_loc.kind == ArgLoc::REG_GP) {
                     mov_ret.abi_reg = ABI_RETURN_GP;
-                } else if (ret_loc.kind == ArgLoc::REG_SSE) {
+                } else if (scalar_ret_loc.kind == ArgLoc::REG_SSE) {
                     mov_ret.abi_reg = ABI_RETURN_SSE;
                     mov_ret.is_fp = true;
-                    mov_ret.is_double = ret_loc.is_double;
+                    mov_ret.is_double = scalar_ret_loc.is_double;
                 }
                 mf_->emit(mov_ret);
             }
@@ -880,20 +1213,43 @@ private:
                 anode lhs = ANODE_OPERAND(expr, 0);
                 anode rhs = ANODE_OPERAND(expr, 1);
                 if (lhs && rhs) {
-                    int vr = emit_expr(rhs);
-                    if (anode_code(lhs) == VAR_DECL || anode_code(lhs) == PARM_DECL) {
+                    // Unwrap SSA names to get underlying variable
+                    anode lhs_var = lhs;
+                    if (anode_code(lhs) == IR_SSA_NAME)
+                        lhs_var = ((anode_ssa_name*)lhs)->var;
+                    bool lhs_is_agg = lhs->type && lhs->type->is_aggregate();
+                    int lhs_sz = lhs->type ? lhs->type->size() : 0;
+                    int num_eb = (lhs_sz + 7) / 8;
+                    int lhs_code = anode_code(lhs_var);
+                    int rhs_code = anode_code(rhs);
+
+
+                    if (lhs_is_agg && num_eb > 1 &&
+                        (lhs_code == VAR_DECL || lhs_code == PARM_DECL) &&
+                        rhs_code == CALL_EXPR) {
+                        // Multi-eightbyte struct from call: set dest so CAPTURE_STRUCT2
+                        // stores directly to lhs's stack location
                         locs_.alloc(lhs);
-                        bool is_fp = is_float_expr(lhs);
-                        MInsn store;
-                        store.op = is_fp ? MOP_FSTORE : MOP_STORE;
-                        store.vs[0] = vr;
-                        store.fp_offset = locs_.get_offset(lhs);
-                        store.is_fp = is_fp;
-                        store.is_double = is_fp && is_double_expr(lhs);
-                        store.op_size = get_op_size(lhs);
-                        if (lhs->type && lhs->type->is_pointer())
-                            store.ptr_sz = true;
-                        mf_->emit(store);
+                        struct_ret_dest_ = locs_.get_offset(lhs);
+                        int vr = emit_expr(rhs);
+                        struct_ret_dest_ = -1;  // reset
+                        (void)vr;  // CAPTURE_STRUCT2 already stored both eightbytes
+                    } else {
+                        int vr = emit_expr(rhs);
+                        if (anode_code(lhs) == VAR_DECL || anode_code(lhs) == PARM_DECL) {
+                            locs_.alloc(lhs);
+                            bool is_fp = is_float_expr(lhs);
+                            MInsn store;
+                            store.op = is_fp ? MOP_FSTORE : MOP_STORE;
+                            store.vs[0] = vr;
+                            store.fp_offset = locs_.get_offset(lhs);
+                            store.is_fp = is_fp;
+                            store.is_double = is_fp && is_double_expr(lhs);
+                            store.op_size = get_op_size(lhs);
+                            if (lhs->type && lhs->type->is_pointer())
+                                store.ptr_sz = true;
+                            mf_->emit(store);
+                        }
                     }
                 }
             } else {
@@ -1577,47 +1933,113 @@ private:
             // Try builtin first
             int builtin_result = emit_builtin_call(fn_name, args, node->ir_node);
             if (builtin_result >= 0) return builtin_result;
-            // Normal call
-            emit_call_args(args);
-            MInsn call;
-            call.op = MOP_CALL;
-            call.label = strdup(fn_name ? fn_name : "");
-            mf_->emit(call);
             // Determine return type from CALL_EXPR type or from function declaration
             const lightc::Type *call_type = node->ir_node ? node->ir_node->type : nullptr;
             if (!call_type && func && func->type && func->type->is_function()) {
                 auto *fty = static_cast<const lightc::FunctionType*>(func->type);
                 call_type = fty->return_type();
             }
-            // Capture return value from ABI return register
+            // Check if sret return needed
             ArgLoc ret_loc;
             if (abi_)
                 ret_loc = abi_->assign_return(call_type);
-            bool ret_fp = (ret_loc.kind == ArgLoc::REG_SSE);
-            int vd = mf_->new_vreg();
-            MInsn mov_ret;
-            mov_ret.op = ret_fp ? MOP_FMOV_REG : MOP_MOV_REG;
-            mov_ret.vd = vd;
-            mov_ret.vs[0] = -1;
-            if (call_type && call_type->is_integer())
-                mov_ret.op_size = call_type->size();
-            else if (call_type && call_type->is_pointer())
-                mov_ret.op_size = 8;
-            else if (call_type && call_type->is_aggregate())
-                mov_ret.op_size = 8;
-            else if (!call_type)
-                mov_ret.op_size = 8; // unknown type — default 8 for safety
-            if (ret_loc.kind == ArgLoc::REG_GP) {
-                mov_ret.abi_reg = ABI_RETURN_GP;
-            } else if (ret_loc.kind == ArgLoc::REG_SSE) {
-                mov_ret.abi_reg = ABI_RETURN_SSE;
-                mov_ret.is_fp = true;
-                mov_ret.is_double = ret_loc.is_double;
+            bool is_sret_call = (ret_loc.kind == ArgLoc::HIDDEN_PTR);
+            int sret_offset = 0;
+
+            if (is_sret_call) {
+                // Allocate space for sret buffer on stack
+                // We use a temporary stack slot — but we need to know the size
+                int ret_sz = call_type ? call_type->size() : 16;
+                // Alloc a dummy var to get a stack offset
+                int sret_vreg = mf_->new_vreg();
+                // Use the LocationManager to allocate space
+                // We'll store at a fixed offset — allocate by bumping stack_slots
+                int align_words = (ret_sz + 7) / 8;
+                mf_->stack_slots += align_words;
+                sret_offset = -(mf_->stack_slots * 8);
             }
-            mf_->emit(mov_ret);
-            return vd;
-        }
-        default:
+
+            // Normal call
+            int stack_bytes = emit_call_args(args, is_sret_call, sret_offset);
+            MInsn call;
+            call.op = MOP_CALL;
+            call.label = strdup(fn_name ? fn_name : "");
+            mf_->emit(call);
+            // Clean up stack if we pushed arguments
+            if (stack_bytes > 0) {
+                MInsn adjsp;
+                adjsp.op = MOP_ADJSP;
+                adjsp.imm = -stack_bytes;
+                mf_->emit(adjsp);
+            }
+
+            // Capture return value
+            if (is_sret_call) {
+                // sret: result is already written to sret_offset, return a placeholder
+                // The sret pointer was in %rax after call — we don't need it
+                // The struct data is at sret_offset on our stack
+                // Caller should use sret_offset directly for subsequent loads
+                // For now, return a vreg that loads from sret_offset
+                int vd = mf_->new_vreg();
+                MInsn load;
+                load.op = MOP_LOAD;
+                load.vd = vd;
+                load.fp_offset = sret_offset;
+                load.ptr_sz = true;
+                mf_->emit(load);
+                return vd;
+            } else if (ret_loc.kind == ArgLoc::REG_GP && ret_loc.num_regs > 1) {
+                // Two-register struct return: capture %rax/%rdx
+                int dest_off = struct_ret_dest_;
+
+                if (dest_off == -1) {
+                    int ret_sz = call_type ? call_type->size() : 16;
+                    int align_words = (ret_sz + 7) / 8;
+                    mf_->stack_slots += align_words;
+                    dest_off = -(mf_->stack_slots * 8);
+                }
+
+                MInsn cap;
+                cap.op = MOP_CAPTURE_STRUCT2;
+                cap.fp_offset = dest_off;
+
+                mf_->emit(cap);
+
+                int vd = mf_->new_vreg();
+                MInsn load;
+                load.op = MOP_LOAD;
+                load.vd = vd;
+                load.fp_offset = dest_off;
+                load.ptr_sz = true;
+                mf_->emit(load);
+                return vd;
+            } else {
+                // Normal scalar return
+                bool ret_fp = (ret_loc.kind == ArgLoc::REG_SSE);
+                int vd = mf_->new_vreg();
+                MInsn mov_ret;
+                mov_ret.op = ret_fp ? MOP_FMOV_REG : MOP_MOV_REG;
+                mov_ret.vd = vd;
+                mov_ret.vs[0] = -1;
+                if (call_type && call_type->is_integer())
+                    mov_ret.op_size = call_type->size();
+                else if (call_type && call_type->is_pointer())
+                    mov_ret.op_size = 8;
+                else if (call_type && call_type->is_aggregate())
+                    mov_ret.op_size = 8;
+                else if (!call_type)
+                    mov_ret.op_size = 8;
+                if (ret_loc.kind == ArgLoc::REG_GP) {
+                    mov_ret.abi_reg = ABI_RETURN_GP;
+                } else if (ret_loc.kind == ArgLoc::REG_SSE) {
+                    mov_ret.abi_reg = ABI_RETURN_SSE;
+                    mov_ret.is_fp = true;
+                    mov_ret.is_double = ret_loc.is_double;
+                }
+                mf_->emit(mov_ret);
+                return vd;
+            }
+        }        default:
             return mf_->new_vreg();
         }
     }
@@ -2037,42 +2459,91 @@ private:
             // Try builtin first
             int builtin_result = emit_builtin_call(fn_name, args, expr);
             if (builtin_result >= 0) return builtin_result;
-            // Normal call
-            emit_call_args(args);
-            MInsn call;
-            call.op = MOP_CALL;
-            call.label = strdup(fn_name ? fn_name : "");
-            mf_->emit(call);
-            // Determine return type from CALL_EXPR type or from function declaration
+            // Determine return type
             const lightc::Type *ret_type = expr->type;
             if (!ret_type && func && func->type && func->type->is_function()) {
                 auto *fty = static_cast<const lightc::FunctionType*>(func->type);
                 ret_type = fty->return_type();
             }
-
-            // Capture return value from ABI return register
             ArgLoc ret_loc;
             if (abi_)
                 ret_loc = abi_->assign_return(ret_type);
-            bool ret_fp = (ret_loc.kind == ArgLoc::REG_SSE);
-            int vd = mf_->new_vreg();
-            MInsn mov_ret;
-            mov_ret.op = ret_fp ? MOP_FMOV_REG : MOP_MOV_REG;
-            mov_ret.vd = vd;
-            mov_ret.vs[0] = -1;
-            if (ret_type && ret_type->is_integer())
-                mov_ret.op_size = ret_type->size();
-            else if (ret_type && ret_type->is_pointer())
-                mov_ret.op_size = 8;
-            if (ret_loc.kind == ArgLoc::REG_GP) {
-                mov_ret.abi_reg = ABI_RETURN_GP;
-            } else if (ret_loc.kind == ArgLoc::REG_SSE) {
-                mov_ret.abi_reg = ABI_RETURN_SSE;
-                mov_ret.is_fp = true;
-                mov_ret.is_double = ret_loc.is_double;
+            bool is_sret_call = (ret_loc.kind == ArgLoc::HIDDEN_PTR);
+            int sret_offset = 0;
+
+            if (is_sret_call) {
+                int ret_sz = ret_type ? ret_type->size() : 16;
+                int align_words = (ret_sz + 7) / 8;
+                mf_->stack_slots += align_words;
+                sret_offset = -(mf_->stack_slots * 8);
             }
-            mf_->emit(mov_ret);
-            return vd;
+
+            // Normal call
+            int stack_bytes = emit_call_args(args, is_sret_call, sret_offset);
+            MInsn call;
+            call.op = MOP_CALL;
+            call.label = strdup(fn_name ? fn_name : "");
+            mf_->emit(call);
+            if (stack_bytes > 0) {
+                MInsn adjsp;
+                adjsp.op = MOP_ADJSP;
+                adjsp.imm = -stack_bytes;
+                mf_->emit(adjsp);
+            }
+
+            if (is_sret_call) {
+                int vd = mf_->new_vreg();
+                MInsn load;
+                load.op = MOP_LOAD;
+                load.vd = vd;
+                load.fp_offset = sret_offset;
+                load.ptr_sz = true;
+                mf_->emit(load);
+                return vd;
+            } else if (ret_loc.kind == ArgLoc::REG_GP && ret_loc.num_regs > 1) {
+                int dest_off = struct_ret_dest_;
+
+                if (dest_off == -1) {
+                    int ret_sz = ret_type ? ret_type->size() : 16;
+                    int align_words = (ret_sz + 7) / 8;
+                    mf_->stack_slots += align_words;
+                    dest_off = -(mf_->stack_slots * 8);
+                }
+
+                MInsn cap;
+                cap.op = MOP_CAPTURE_STRUCT2;
+                cap.fp_offset = dest_off;
+                mf_->emit(cap);
+
+                int vd = mf_->new_vreg();
+                MInsn load;
+                load.op = MOP_LOAD;
+                load.vd = vd;
+                load.fp_offset = dest_off;
+                load.ptr_sz = true;
+                mf_->emit(load);
+                return vd;
+            } else {
+                bool ret_fp = (ret_loc.kind == ArgLoc::REG_SSE);
+                int vd = mf_->new_vreg();
+                MInsn mov_ret;
+                mov_ret.op = ret_fp ? MOP_FMOV_REG : MOP_MOV_REG;
+                mov_ret.vd = vd;
+                mov_ret.vs[0] = -1;
+                if (ret_type && ret_type->is_integer())
+                    mov_ret.op_size = ret_type->size();
+                else if (ret_type && ret_type->is_pointer())
+                    mov_ret.op_size = 8;
+                if (ret_loc.kind == ArgLoc::REG_GP) {
+                    mov_ret.abi_reg = ABI_RETURN_GP;
+                } else if (ret_loc.kind == ArgLoc::REG_SSE) {
+                    mov_ret.abi_reg = ABI_RETURN_SSE;
+                    mov_ret.is_fp = true;
+                    mov_ret.is_double = ret_loc.is_double;
+                }
+                mf_->emit(mov_ret);
+                return vd;
+            }
         }
         default:
             return mf_->new_vreg();

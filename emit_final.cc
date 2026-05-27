@@ -390,7 +390,7 @@ void emit_final_assembly(MachineFunction &mf, MFRegisterAllocator *ra, TargetABI
                 int sz = insn.op_size > 0 ? insn.op_size : (insn.ptr_sz ? 8 : 4);
                 const char* mn = mov_mnemonic(sz);
                 auto pn = [&](int r) -> const char* { return preg_name_by_size(r, sz); };
-                if (insn.abi_reg == ABI_GP_ARG) {
+                if (insn.abi_reg == ABI_GP_ARG || insn.abi_reg == ABI_SRET_PTR) {
                     // Callee loads param from ABI GP register to vreg
                     const char* src = (sz == 8) ? preg_name_64_by_id(insn.abi_index)
                                            : preg_name_32_by_id(insn.abi_index);
@@ -401,21 +401,24 @@ void emit_final_assembly(MachineFunction &mf, MFRegisterAllocator *ra, TargetABI
                                spill_offset(ra->get_spill_slot(insn.vd), var_stack));
                     }
                 } else if (insn.abi_reg == ABI_RETURN_GP) {
+                    // abi_index: 0 = %rax, 1 = %rdx (for two-register struct returns)
+                    int ret_reg = (insn.abi_index == 1) ? 3 : 0;  // 3 = %rdx
                     if (insn.vs[0] >= 0) {
-                        // Return: move source into return register (%rax)
-                        const char* ret = pn(0);
+                        // Return: move source into return register
+                        const char* ret = pn(ret_reg);
                         if (ra->is_spilled(insn.vs[0])) {
                             printf("    %s %d(%%rbp), %s\n", mn,
                                    spill_offset(ra->get_spill_slot(insn.vs[0]), var_stack), ret);
-                        } else if (insn.ps[0] >= 0 && insn.ps[0] != 0) {
+                        } else if (insn.ps[0] >= 0 && insn.ps[0] != ret_reg) {
                             printf("    %s %s, %s\n", mn, pn(insn.ps[0]), ret);
                         }
                     } else {
-                        if (insn.pd >= 0 && insn.pd != 0)
-                            printf("    %s %s, %s\n", mn, pn(0), pn(insn.pd));
+                        // Caller: capture return value from register
+                        if (insn.pd >= 0 && insn.pd != ret_reg)
+                            printf("    %s %s, %s\n", mn, pn(ret_reg), pn(insn.pd));
                         if (insn.vd >= 0 && ra->is_spilled(insn.vd)) {
                             printf("    %s %s, %d(%%rbp)\n", mn,
-                                   pn(insn.pd >= 0 ? insn.pd : 0),
+                                   pn(insn.pd >= 0 ? insn.pd : ret_reg),
                                    spill_offset(ra->get_spill_slot(insn.vd), var_stack));
                         }
                     }
@@ -495,12 +498,18 @@ void emit_final_assembly(MachineFunction &mf, MFRegisterAllocator *ra, TargetABI
             case MOP_LOAD: {
                 int sz = insn.op_size > 0 ? insn.op_size : (insn.ptr_sz ? 8 : 4);
                 if (sz <= 2) {
-                    const char* mn = insn.is_unsigned ? movzx_mnemonic(sz, 4) : movsx_mnemonic(sz, 4);
+                    // Always sign/zero-extend to 64-bit to preserve the value
+                    // when used in wider operations (e.g., int8 in uint64 XOR).
+                    // 32-bit ops zero the upper 32 bits of the register, so we
+                    // must extend to 64 bits for signed values.
+                    int ext_sz = insn.is_unsigned ? 4 : 8;
+                    const char* mn = insn.is_unsigned ? movzx_mnemonic(sz, ext_sz) : movsx_mnemonic(sz, ext_sz);
                     int preg_d = insn.pd >= 0 ? insn.pd : 0;
-                    const char* dst = preg_name_by_size(preg_d, 4);
+                    const char* dst = preg_name_by_size(preg_d, ext_sz);
                     printf("    %s %d(%%rbp), %s\n", mn, insn.fp_offset, dst);
                     if (insn.vd >= 0 && ra->is_spilled(insn.vd)) {
-                        printf("    movl %s, %d(%%rbp)\n", dst,
+                        const char* store_mn = ext_sz == 8 ? "movq" : "movl";
+                        printf("    %s %s, %d(%%rbp)\n", store_mn, dst,
                                spill_offset(ra->get_spill_slot(insn.vd), var_stack));
                     }
                 } else {
@@ -1049,6 +1058,60 @@ void emit_final_assembly(MachineFunction &mf, MFRegisterAllocator *ra, TargetABI
             case MOP_RET:
             case MOP_NOP:
                 break;
+
+            case MOP_PUSH_ARG: {
+                // Push argument onto stack before call
+                if (insn.vs[0] >= 0 && ra->is_spilled(insn.vs[0])) {
+                    printf("    pushq %d(%%rbp)\n",
+                           spill_offset(ra->get_spill_slot(insn.vs[0]), var_stack));
+                } else if (insn.ps[0] >= 0) {
+                    printf("    pushq %s\n", preg_name_64(insn.ps[0]));
+                }
+                break;
+            }
+
+            case MOP_STORE_SRET: {
+                // Store to sret buffer: *(sret_ptr + fp_offset) = vs[0]
+                // sret pointer is in %rdi (first arg) — but callee may have saved it
+                // We use indirect store: the sret ptr is expected in a vreg
+                // For now, emit as indirect store from a known register
+                int off = insn.fp_offset;
+                if (insn.vs[0] >= 0 && ra->is_spilled(insn.vs[0])) {
+                    // Load spilled value to a temp, then store indirect
+                    printf("    movq %d(%%rbp), %%rax\n",
+                           spill_offset(ra->get_spill_slot(insn.vs[0]), var_stack));
+                    printf("    movq %%rax, %d(%%rdi)\n", off);
+                } else if (insn.ps[0] >= 0) {
+                    const char *src = preg_name_64(insn.ps[0]);
+                    printf("    movq %s, %d(%%rdi)\n", src, off);
+                }
+                break;
+            }
+
+            case MOP_ADJSP: {
+                // Adjust stack pointer after call with stack args
+                if (insn.imm > 0) {
+                    printf("    subq $%lld, %%rsp\n", (long long)insn.imm);
+                } else if (insn.imm < 0) {
+                    printf("    addq $%lld, %%rsp\n", -(long long)insn.imm);
+                }
+                break;
+            }
+
+            case MOP_RET_STRUCT2: {
+                // Return 2-eightbyte struct from stack: load directly to %rax/%rdx
+                // Use %rax as temp for second eightbyte to avoid dependency
+                printf("    movq %d(%%rbp), %%rdx\n", insn.fp_offset + 8);
+                printf("    movq %d(%%rbp), %%rax\n", insn.fp_offset);
+                break;
+            }
+
+            case MOP_CAPTURE_STRUCT2: {
+                // Caller capture: after call, store %rax → fp_offset, %rdx → fp_offset+8
+                printf("    movq %%rax, %d(%%rbp)\n", insn.fp_offset);
+                printf("    movq %%rdx, %d(%%rbp)\n", insn.fp_offset + 8);
+                break;
+            }
 
             case MOP_ASM:
                 if (insn.label) {
