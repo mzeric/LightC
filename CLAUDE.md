@@ -191,15 +191,17 @@ for s in $(seq 100 400); do
 done
 ```
 
-Current: 120/179 testable seeds pass at struct level (67.0%). Level 0 scalar: 98.4%.
+Current: Level 0 (scalar): 100%, Level 1 (structs+ptrs): 88%, Level 2 (structs+ptrs+arrays): 78%.
 
 ## Active Bugs
 
-### Large struct (>16 bytes) stack passing not implemented
-Structs larger than 16 bytes should be passed on the stack per x86-64 SysV ABI. Currently `assign_arg` returns `ArgLoc::STACK` but neither caller nor callee handles it. Many level 3 failures involve large structs.
-
 ### Verbose mode segfault in csmith programs
 printf with 64-bit values causes segfault — likely argument passing issue.
+
+### Remaining csmith failures
+- Seed 107: segfault in func_1 with large nested structs + pointers
+- Seed 112: wrong checksum in goto loop with struct stack args
+- Level 2: ~4 additional wrong-answer/crash seeds
 
 ## Previously Fixed (csmith-related)
 - PARM_DECL as store target (codegen_burg.cc)
@@ -210,11 +212,16 @@ printf with 64-bit values causes segfault — likely argument passing issue.
 - Continue in for loops → infinite loop (ssa_cons.cc)
 - int64_t return truncated to 32-bit (codegen_burg.cc)
 - int32_t return not sign-extended to int64_t (codegen_burg.cc)
+- Global struct field pointer initializer (main.cc: resolve_static_addr)
+- Multi-word struct stack arg push order (codegen_burg.cc)
+- sret pointer loaded from wrong register %rax instead of %rdi (codegen_burg.cc)
+- sret pointer clobbered by function calls — spill to stack (codegen_burg.cc)
 
 ## Known Issues & WIP
 
 - C99 features partially supported: pointers, arrays, structs (≤16 bytes) now work; unions, bitfields, volatiles, large struct stack passing not yet
-- ~57 wrong-answer csmith seeds at struct level (many involve large structs)
+- C99 features partially supported: pointers, arrays, structs (≤16B return, >16B sret), stack args now work; unions, bitfields, volatiles not yet
+- ~5 wrong-answer csmith seeds at level 1-2 (struct + pointer interactions)
 - Parser: tree check errors on some constructs
 - Braun v2 SSA has bugs, not production-ready
 - `rebuild()` function not enabled — incremental SSA update unavailable
