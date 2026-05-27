@@ -27,11 +27,12 @@ class BurgCodegen : public Codegen {
     static int string_label_counter_;
     TargetABI *abi_;
     int sret_vreg_;  // vreg holding sret pointer (-1 if not sret function)
+    int sret_spill_off_;  // stack offset where sret pointer is spilled (-1 if not sret)
     int struct_ret_dest_;  // target stack offset for struct call results (-1 = use temp)
 
 public:
     BurgCodegen(LocationManager &locs, TargetABI *abi = nullptr)
-        : locs_(locs), mf_(NULL), label_counter_(0), abi_(abi), sret_vreg_(-1), struct_ret_dest_(-1) {
+        : locs_(locs), mf_(NULL), label_counter_(0), abi_(abi), sret_vreg_(-1), sret_spill_off_(-1), struct_ret_dest_(-1) {
         init_burg_rules(matcher_);
     }
 
@@ -65,9 +66,25 @@ public:
                 mov.vd = sret_vreg_;
                 mov.vs[0] = -1;
                 mov.abi_reg = ABI_SRET_PTR;
-                mov.abi_index = 0;  // first GP arg register (%rdi)
+                mov.abi_index = abi_->gp_arg_reg(0);  // first GP arg register (%rdi)
                 mov.ptr_sz = true;
                 mf_->emit(mov);
+
+                // Immediately spill sret pointer to a fixed stack slot
+                // so it survives across function calls.
+                // Allocate via a unique sentinel identifier.
+                static int sret_counter = 0;
+                char sret_buf[32];
+                snprintf(sret_buf, sizeof(sret_buf), "__sret_%d__", sret_counter++);
+                anode sret_sentinel = (anode)new anode_identifier(sret_buf);
+                sret_spill_off_ = locs_.alloc(sret_sentinel);
+                MInsn spill;
+                spill.op = MOP_STORE;
+                spill.vs[0] = sret_vreg_;
+                spill.fp_offset = sret_spill_off_;
+                spill.ptr_sz = true;
+                mf_->emit(spill);
+
                 // Consume one GP arg register for the hidden pointer
                 ArgLoc dummy;
                 dummy.kind = ArgLoc::REG_GP;
@@ -1060,6 +1077,15 @@ private:
 
             if (retval && ret_loc.kind == ArgLoc::HIDDEN_PTR) {
                 // sret: write return value to hidden pointer, return pointer in %rax
+                // Reload sret pointer from spill slot (safe across calls)
+                int sret_vr = mf_->new_vreg();
+                MInsn reload;
+                reload.op = MOP_LOAD;
+                reload.vd = sret_vr;
+                reload.fp_offset = sret_spill_off_;
+                reload.ptr_sz = true;
+                mf_->emit(reload);
+
                 // Determine source variable (struct value to return)
                 anode src_var = retval;
                 if (anode_code(retval) == IR_SSA_NAME)
@@ -1086,7 +1112,7 @@ private:
                         // First eightbyte: store directly (offset 0)
                         MInsn store;
                         store.op = MOP_STORE_IND;
-                        store.vs[0] = sret_vreg_;
+                        store.vs[0] = sret_vr;
                         store.vs[1] = vreg;
                         store.ptr_sz = true;
                         mf_->emit(store);
@@ -1103,7 +1129,7 @@ private:
                         MInsn add;
                         add.op = MOP_ADD;
                         add.vd = vaddr;
-                        add.vs[0] = sret_vreg_;
+                        add.vs[0] = sret_vr;
                         add.vs[1] = voff;
                         mf_->emit(add);
 
@@ -1120,7 +1146,7 @@ private:
                 MInsn mov_ret;
                 mov_ret.op = MOP_MOV_REG;
                 mov_ret.vd = mf_->new_vreg();
-                mov_ret.vs[0] = sret_vreg_;
+                mov_ret.vs[0] = sret_vr;
                 mov_ret.abi_reg = ABI_RETURN_GP;
                 mov_ret.ptr_sz = true;
                 mf_->emit(mov_ret);
