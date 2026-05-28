@@ -999,7 +999,7 @@ private:
             bool is_struct_call = lhs_is_agg && num_eb > 1 &&
                 (anode_code(lhs_var) == VAR_DECL || anode_code(lhs_var) == PARM_DECL) &&
                 anode_code(rhs) == CALL_EXPR;
-            bool is_struct_copy = lhs_is_agg && num_eb > 1 &&
+            bool is_struct_copy = lhs_is_agg && lhs_sz > 4 &&
                 (anode_code(lhs_var) == VAR_DECL || anode_code(lhs_var) == PARM_DECL) &&
                 anode_code(rhs) != CALL_EXPR;
 
@@ -1247,7 +1247,7 @@ private:
                 if (offset_node && anode_code(offset_node) == INTEGER_CST)
                     offset = (int)((anode_int_cst*)offset_node)->int_cst;
 
-                if (lhs_is_agg && num_eb > 1) {
+                if (lhs_is_agg && lhs_sz > 4) {
                     // Multi-eightbyte struct copy through pointer
                     anode rhs_var = rhs;
                     if (anode_code(rhs) == IR_SSA_NAME)
