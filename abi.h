@@ -21,8 +21,8 @@ struct ArgLoc {
     };
     Kind kind = NONE;
     int  index = -1;       // register id or stack word offset (first reg for multi-reg)
-    int  num_regs = 1;     // number of GP registers consumed (1 or 2 for struct eightbytes)
-    int  regs[2] = {-1, -1}; // physical reg ids for up to 2 eightbytes
+    int  num_regs = 1;     // number of GP registers consumed (1..8 for struct eightbytes)
+    int  regs[8] = {-1, -1, -1, -1, -1, -1, -1, -1}; // physical reg ids for up to 8 eightbytes
     bool is_fp = false;
     bool is_double = false;
 };

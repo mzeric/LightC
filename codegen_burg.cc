@@ -508,9 +508,22 @@ private:
 
     // Get operand size in bytes from expression type (1=byte, 2=word, 4=dword, 8=qword)
     int get_op_size(anode expr) {
-        if (!expr || !expr->type) return 0; // 0 = default
-        int sz = expr->type->size();
-        if (sz == 1 || sz == 2 || sz == 4 || sz == 8) return sz;
+        if (!expr) return 0;
+        if (expr->type) {
+            int sz = expr->type->size();
+            if (sz == 1 || sz == 2 || sz == 4 || sz == 8) return sz;
+        }
+        // For MEM_REF with missing/invalid type, derive from pointer base's pointee
+        if (anode_code(expr) == MEM_REF) {
+            anode base = ANODE_OPERAND(expr, 0);
+            if (base && base->type && base->type->is_pointer()) {
+                auto *pt = static_cast<const lightc::PointerType*>(base->type);
+                if (pt->pointee()) {
+                    int sz = pt->pointee()->size();
+                    if (sz == 1 || sz == 2 || sz == 4 || sz == 8) return sz;
+                }
+            }
+        }
         return 0;
     }
 
@@ -522,6 +535,20 @@ private:
         int s1 = get_op_size(op1);
         int sz = s0 > s1 ? s0 : s1;
         // C integer promotion: sub-int types promote to int for comparison
+        if (sz > 0 && sz < 4) sz = 4;
+        return sz;
+    }
+
+    int get_binop_size(anode expr) {
+        int sz = get_op_size(expr);
+        if (expr && anode_code_length(ANODE_CODE(expr)) >= 2) {
+            anode op0 = ANODE_OPERAND(expr, 0);
+            anode op1 = ANODE_OPERAND(expr, 1);
+            int s0 = get_op_size(op0);
+            int s1 = get_op_size(op1);
+            int max_op = s0 > s1 ? s0 : s1;
+            if (max_op > sz) sz = max_op;
+        }
         if (sz > 0 && sz < 4) sz = 4;
         return sz;
     }
@@ -607,9 +634,11 @@ private:
         ABICumulative cum;
         if (abi_) abi_->init_cumulative(cum, false, true);
 
-        // If sret, pass hidden pointer as first argument
+        // If sret, prepare hidden pointer as first argument
+        // Compute LEA and spill to stack so it survives Phase 1 arg evaluation.
+        // The actual SET_ARG is deferred to Phase 3.
+        int sret_spill_fp = 0;
         if (sret_call) {
-            // Load address of sret buffer (from fp_offset on stack)
             int addr_vr = mf_->new_vreg();
             MInsn lea;
             lea.op = MOP_LEA;
@@ -617,13 +646,18 @@ private:
             lea.fp_offset = sret_offset;
             mf_->emit(lea);
 
-            // Set as first GP arg register (%rdi)
-            MInsn set_arg;
-            set_arg.op = MOP_SET_ARG;
-            set_arg.vs[0] = addr_vr;
-            set_arg.imm = abi_ ? abi_->gp_arg_reg(0) : 5;  // %rdi
-            set_arg.ptr_sz = true;
-            mf_->emit(set_arg);
+            static int sret_call_counter = 0;
+            char buf[32];
+            snprintf(buf, sizeof(buf), "__sret_call_%d__", sret_call_counter++);
+            anode sentinel = (anode)new anode_identifier(buf);
+            sret_spill_fp = locs_.alloc(sentinel);
+
+            MInsn spill;
+            spill.op = MOP_STORE;
+            spill.vs[0] = addr_vr;
+            spill.fp_offset = sret_spill_fp;
+            spill.ptr_sz = true;
+            mf_->emit(spill);
 
             // Consume one GP arg register
             if (abi_) {
@@ -633,13 +667,50 @@ private:
             }
         }
 
-        if (!args || !abi_) return 0;
+        if ((!args || !abi_) && !sret_call) return 0;
+        if (!abi_) {
+            if (sret_call) {
+                int reload_vr = mf_->new_vreg();
+                MInsn reload;
+                reload.op = MOP_LOAD;
+                reload.vd = reload_vr;
+                reload.fp_offset = sret_spill_fp;
+                reload.ptr_sz = true;
+                mf_->emit(reload);
+                MInsn set_arg;
+                set_arg.op = MOP_SET_ARG;
+                set_arg.vs[0] = reload_vr;
+                set_arg.imm = 5;  // %rdi
+                set_arg.ptr_sz = true;
+                mf_->emit(set_arg);
+            }
+            return 0;
+        }
 
-        // First pass: collect stack args to compute total and push in reverse order
-        // We need to emit SET_ARG for register args, and collect stack args
-        struct StackArg { int vreg; int size_bytes; };
+        // Two-phase approach: compute all arg values first, then emit SET_ARGs.
+        // This prevents RA from clobbering arg registers during value computation.
+
+        struct StackArg {
+            int vreg;
+            int fp_offset;
+            int size_bytes;
+            bool is_global;
+            std::string label;
+            int global_off;
+        };
+        struct RegArg {
+            int vreg;
+            int reg_index;
+            int op_size;
+            bool is_unsigned;
+            bool ptr_sz;
+            bool is_sse;
+            bool is_double;
+        };
         std::vector<StackArg> stack_args;
+        std::vector<RegArg> reg_args;
 
+        // Phase 1: compute all argument values into vregs
         for (anode a = args; a; a = ANODE_CHAIN(a)) {
             anode arg = ANODE_VALUE(a);
             if (!arg) continue;
@@ -648,46 +719,43 @@ private:
             ArgLoc loc = abi_->assign_arg(cum, arg_type);
 
             if (loc.kind == ArgLoc::STACK) {
-                // Stack argument: emit expr and collect for push
                 int arg_sz = is_agg ? arg_type->size() : (arg_type ? arg_type->size() : 8);
                 int num_words = (arg_sz + 7) / 8;
 
                 if (is_agg && num_words > 1) {
-                    // Multi-word struct on stack
                     anode base_var = arg;
                     if (anode_code(arg) == IR_SSA_NAME)
                         base_var = ((anode_ssa_name*)arg)->var;
                     int acode = anode_code(base_var);
 
                     for (int i = 0; i < num_words; i++) {
-                        int vreg = mf_->new_vreg();
+                        StackArg sa;
+                        sa.vreg = -1;
+                        sa.size_bytes = 8;
+                        sa.is_global = false;
+                        sa.global_off = 0;
                         if (acode == VAR_DECL && g_global_vars.count(base_var)) {
-                            MInsn load;
-                            load.op = MOP_LOAD_GLOBAL;
-                            load.vd = vreg;
                             anode nm = decl_name(base_var);
-                            load.label = nm ? IDENTIFIER_POINTER(nm) : "unknown";
-                            load.ptr_sz = true;
-                            load.fp_offset = i * 8;
-                            mf_->emit(load);
+                            sa.is_global = true;
+                            sa.label = nm ? IDENTIFIER_POINTER(nm) : "unknown";
+                            sa.global_off = i * 8;
                         } else {
                             locs_.alloc(base_var);
-                            MInsn load;
-                            load.op = MOP_LOAD;
-                            load.vd = vreg;
-                            load.fp_offset = locs_.get_offset(base_var) + i * 8;
-                            load.ptr_sz = true;
-                            mf_->emit(load);
+                            sa.fp_offset = locs_.get_offset(base_var) + i * 8;
                         }
-                        stack_args.push_back({vreg, 8});
+                        stack_args.push_back(sa);
                     }
                 } else {
-                    // Scalar stack arg
                     int vr = emit_expr(arg);
-                    stack_args.push_back({vr, 8});
+                    StackArg sa;
+                    sa.vreg = vr;
+                    sa.fp_offset = 0;
+                    sa.size_bytes = 8;
+                    sa.is_global = false;
+                    sa.global_off = 0;
+                    stack_args.push_back(sa);
                 }
             } else if (is_agg && loc.kind == ArgLoc::REG_GP && loc.num_regs > 1) {
-                // Struct arg passed in multiple registers: load each eightbyte
                 anode base_var = arg;
                 if (anode_code(arg) == IR_SSA_NAME)
                     base_var = ((anode_ssa_name*)arg)->var;
@@ -714,48 +782,113 @@ private:
                         mf_->emit(load);
                     }
 
-                    MInsn set_arg;
-                    set_arg.op = MOP_SET_ARG;
-                    set_arg.vs[0] = vreg;
-                    set_arg.imm = loc.regs[i];
-                    set_arg.ptr_sz = true;
-                    mf_->emit(set_arg);
+                    RegArg ra;
+                    ra.vreg = vreg;
+                    ra.reg_index = loc.regs[i];
+                    ra.op_size = 0;
+                    ra.is_unsigned = false;
+                    ra.ptr_sz = true;
+                    ra.is_sse = false;
+                    ra.is_double = false;
+                    reg_args.push_back(ra);
                 }
             } else {
-                // Scalar or single-register arg
                 int vr = emit_expr(arg);
+                RegArg ra;
+                ra.vreg = vr;
+                ra.op_size = 0;
+                ra.is_unsigned = false;
+                ra.ptr_sz = false;
+                ra.is_sse = false;
+                ra.is_double = false;
                 if (loc.kind == ArgLoc::REG_SSE) {
-                    MInsn set_arg;
-                    set_arg.op = MOP_SET_FARG;
-                    set_arg.vs[0] = vr;
-                    set_arg.imm = loc.index;
-                    set_arg.is_fp = true;
-                    set_arg.is_double = loc.is_double;
-                    mf_->emit(set_arg);
+                    ra.reg_index = loc.index;
+                    ra.is_sse = true;
+                    ra.is_double = loc.is_double;
                 } else if (loc.kind == ArgLoc::REG_GP) {
-                    MInsn set_arg;
-                    set_arg.op = MOP_SET_ARG;
-                    set_arg.vs[0] = vr;
-                    set_arg.imm = loc.index;
+                    ra.reg_index = loc.index;
                     int arg_sz = get_op_size(arg);
                     if (arg_sz > 0 && arg_sz < 8) {
-                        set_arg.op_size = arg_sz;
-                        set_arg.is_unsigned = is_type_unsigned(arg);
+                        ra.op_size = arg_sz;
+                        ra.is_unsigned = is_type_unsigned(arg);
                     }
-                    mf_->emit(set_arg);
                 }
+                reg_args.push_back(ra);
             }
         }
 
-        // Push stack args in reverse order (rightmost first)
+        // Phase 2: push stack args in reverse order (BEFORE SET_ARGs to avoid
+        // RA assigning stack-arg vregs to registers that SET_ARGs will clobber)
         int total_stack_bytes = 0;
         for (int i = (int)stack_args.size() - 1; i >= 0; i--) {
+            int vr = stack_args[i].vreg;
+            if (vr < 0) {
+                vr = mf_->new_vreg();
+                if (stack_args[i].is_global) {
+                    MInsn load;
+                    load.op = MOP_LOAD_GLOBAL;
+                    load.vd = vr;
+                    load.label = strdup(stack_args[i].label.c_str());
+                    load.ptr_sz = true;
+                    load.fp_offset = stack_args[i].global_off;
+                    mf_->emit(load);
+                } else {
+                    MInsn load;
+                    load.op = MOP_LOAD;
+                    load.vd = vr;
+                    load.fp_offset = stack_args[i].fp_offset;
+                    load.ptr_sz = true;
+                    mf_->emit(load);
+                }
+            }
             MInsn push;
             push.op = MOP_PUSH_ARG;
-            push.vs[0] = stack_args[i].vreg;
+            push.vs[0] = vr;
             push.imm = stack_args[i].size_bytes;
             mf_->emit(push);
             total_stack_bytes += 8;
+        }
+
+        // Phase 3: emit all SET_ARG/SET_FARG together (tight group before CALL)
+        // Emit sret SET_ARG first (hidden first argument in %rdi)
+        if (sret_call) {
+            int reload_vr = mf_->new_vreg();
+            MInsn reload;
+            reload.op = MOP_LOAD;
+            reload.vd = reload_vr;
+            reload.fp_offset = sret_spill_fp;
+            reload.ptr_sz = true;
+            mf_->emit(reload);
+
+            MInsn set_arg;
+            set_arg.op = MOP_SET_ARG;
+            set_arg.vs[0] = reload_vr;
+            set_arg.imm = abi_ ? abi_->gp_arg_reg(0) : 5;  // %rdi
+            set_arg.ptr_sz = true;
+            mf_->emit(set_arg);
+        }
+        for (auto &ra : reg_args) {
+            if (ra.is_sse) {
+                MInsn set_arg;
+                set_arg.op = MOP_SET_FARG;
+                set_arg.vs[0] = ra.vreg;
+                set_arg.imm = ra.reg_index;
+                set_arg.is_fp = true;
+                set_arg.is_double = ra.is_double;
+                mf_->emit(set_arg);
+            } else {
+                MInsn set_arg;
+                set_arg.op = MOP_SET_ARG;
+                set_arg.vs[0] = ra.vreg;
+                set_arg.imm = ra.reg_index;
+                if (ra.op_size > 0) {
+                    set_arg.op_size = ra.op_size;
+                    set_arg.is_unsigned = ra.is_unsigned;
+                }
+                if (ra.ptr_sz)
+                    set_arg.ptr_sz = true;
+                mf_->emit(set_arg);
+            }
         }
 
         return total_stack_bytes;
@@ -774,9 +907,52 @@ private:
                 if (anode_code(d) == IR_SSA_NAME)
                     var = ((anode_ssa_name*)d)->var;
                 if (anode_code(var) == VAR_DECL) {
-                    locs_.alloc(var);
-                    // Emit store for initializer if present
                     anode_decl *vd = (anode_decl*)var;
+                    if (vd->initial && var->type && var->type->is_aggregate()) {
+                        int sz = var->type->size();
+                        int num_eb = (sz + 7) / 8;
+                        if (num_eb > 1) {
+                            anode init_var = vd->initial;
+                            if (anode_code(init_var) == IR_SSA_NAME)
+                                init_var = ((anode_ssa_name*)init_var)->var;
+                            if (anode_code(init_var) == VAR_DECL) {
+                                locs_.alloc(var);
+                                int dst_off = locs_.get_offset(var);
+                                bool src_is_global = g_global_vars.count(init_var) > 0;
+                                int src_off = 0;
+                                if (!src_is_global) {
+                                    locs_.alloc(init_var);
+                                    src_off = locs_.get_offset(init_var);
+                                }
+                                for (int i = 0; i < num_eb; i++) {
+                                    int vreg = mf_->new_vreg();
+                                    MInsn load;
+                                    if (src_is_global) {
+                                        load.op = MOP_LOAD_GLOBAL;
+                                        load.vd = vreg;
+                                        anode nm = decl_name(init_var);
+                                        load.label = nm ? IDENTIFIER_POINTER(nm) : "unknown";
+                                        load.fp_offset = i * 8;
+                                        load.ptr_sz = true;
+                                    } else {
+                                        load.op = MOP_LOAD;
+                                        load.vd = vreg;
+                                        load.fp_offset = src_off + i * 8;
+                                        load.ptr_sz = true;
+                                    }
+                                    mf_->emit(load);
+                                    MInsn store;
+                                    store.op = MOP_STORE;
+                                    store.vs[0] = vreg;
+                                    store.fp_offset = dst_off + i * 8;
+                                    store.ptr_sz = true;
+                                    mf_->emit(store);
+                                }
+                                continue;
+                            }
+                        }
+                    }
+                    locs_.alloc(var);
                     if (vd->initial) {
                         int vr = emit_expr(vd->initial);
                         bool is_fp = is_float_expr(var);
@@ -807,8 +983,18 @@ private:
                 lhs_var = ((anode_ssa_name*)lhs)->var;
 
             // Check if this is a multi-eightbyte struct assignment
-            bool lhs_is_agg = lhs->type && lhs->type->is_aggregate();
-            int lhs_sz = lhs->type ? lhs->type->size() : 0;
+            // Also try lhs_var->type if lhs->type is NULL (SSA names may not carry type)
+            const lightc::Type *eff_lhs_type = lhs->type;
+            if (!eff_lhs_type && lhs_var) eff_lhs_type = lhs_var->type;
+            // For MEM_REF lhs with no type, infer from rhs
+            if (!eff_lhs_type && anode_code(lhs) == MEM_REF) {
+                anode rv = rhs;
+                if (anode_code(rv) == IR_SSA_NAME)
+                    rv = ((anode_ssa_name*)rv)->var;
+                if (rv && rv->type) eff_lhs_type = rv->type;
+            }
+            bool lhs_is_agg = eff_lhs_type && eff_lhs_type->is_aggregate();
+            int lhs_sz = eff_lhs_type ? eff_lhs_type->size() : 0;
             int num_eb = (lhs_sz + 7) / 8;
             bool is_struct_call = lhs_is_agg && num_eb > 1 &&
                 (anode_code(lhs_var) == VAR_DECL || anode_code(lhs_var) == PARM_DECL) &&
@@ -820,7 +1006,94 @@ private:
             if (is_struct_call) {
                 locs_.alloc(lhs_var);
                 struct_ret_dest_ = locs_.get_offset(lhs_var);
+            }
 
+            // Struct call result assigned to MEM_REF target (e.g., global array element)
+            bool is_memref_struct_call = !is_struct_call && lhs_is_agg && num_eb > 1 &&
+                anode_code(lhs) == MEM_REF && anode_code(rhs) == CALL_EXPR;
+            // Fallback: check rhs (CALL_EXPR) return type for struct
+            if (!is_memref_struct_call && !is_struct_call &&
+                anode_code(lhs) == MEM_REF && anode_code(rhs) == CALL_EXPR) {
+                const lightc::Type *call_ret = rhs->type;
+                if (!call_ret) {
+                    anode func = ANODE_OPERAND(rhs, 0);
+                    if (func && func->type && func->type->is_function()) {
+                        auto *fty = static_cast<const lightc::FunctionType*>(func->type);
+                        call_ret = fty->return_type();
+                    }
+                }
+                if (call_ret && call_ret->is_aggregate()) {
+                    int csz = call_ret->size();
+                    int ceb = (csz + 7) / 8;
+                    if (ceb > 1) {
+                        eff_lhs_type = call_ret;
+                        lhs_is_agg = true;
+                        lhs_sz = csz;
+                        num_eb = ceb;
+                        is_memref_struct_call = true;
+                    }
+                }
+            }
+            if (is_memref_struct_call) {
+                static int sret_memref_ctr = 0;
+                char buf[32];
+                snprintf(buf, sizeof(buf), "__sret_mr_%d__", sret_memref_ctr++);
+                anode temp = (anode)new anode_identifier(buf);
+                temp->type = eff_lhs_type;
+                locs_.alloc(temp);
+                struct_ret_dest_ = locs_.get_offset(temp);
+
+                emit_expr(rhs);
+                struct_ret_dest_ = -1;
+
+                anode base = ANODE_OPERAND(lhs, 0);
+                anode offset_node = ANODE_OPERAND(lhs, 1);
+                int vbase = emit_expr(base);
+                int off = 0;
+                if (offset_node && anode_code(offset_node) == INTEGER_CST)
+                    off = (int)((anode_int_cst*)offset_node)->int_cst;
+
+                int temp_off = locs_.get_offset(temp);
+                for (int eb = 0; eb < num_eb; eb++) {
+                    int vreg = mf_->new_vreg();
+                    MInsn load;
+                    load.op = MOP_LOAD;
+                    load.vd = vreg;
+                    load.fp_offset = temp_off + eb * 8;
+                    load.ptr_sz = true;
+                    mf_->emit(load);
+
+                    int store_off = off + eb * 8;
+                    if (store_off == 0) {
+                        MInsn store;
+                        store.op = MOP_STORE_IND;
+                        store.vs[0] = vbase;
+                        store.vs[1] = vreg;
+                        store.ptr_sz = true;
+                        mf_->emit(store);
+                    } else {
+                        int voff = mf_->new_vreg();
+                        MInsn mov_off;
+                        mov_off.op = MOP_MOV_IMM;
+                        mov_off.vd = voff;
+                        mov_off.imm = store_off;
+                        mf_->emit(mov_off);
+                        int vaddr = mf_->new_vreg();
+                        MInsn add;
+                        add.op = MOP_ADD;
+                        add.vd = vaddr;
+                        add.vs[0] = vbase;
+                        add.vs[1] = voff;
+                        mf_->emit(add);
+                        MInsn store;
+                        store.op = MOP_STORE_IND;
+                        store.vs[0] = vaddr;
+                        store.vs[1] = vreg;
+                        store.ptr_sz = true;
+                        mf_->emit(store);
+                    }
+                }
+                break;
             }
 
             int vr = emit_expr(rhs);
@@ -835,55 +1108,100 @@ private:
             if (anode_code(lhs) == VAR_DECL || anode_code(lhs) == PARM_DECL) {
                 if (is_struct_copy) {
                     // Multi-eightbyte struct copy: copy each eightbyte from rhs to lhs
-                    locs_.alloc(lhs_var);
-                    int lhs_off = locs_.get_offset(lhs_var);
+                    bool lhs_is_global = (anode_code(lhs_var) == VAR_DECL &&
+                                          g_global_vars.count(lhs_var) > 0);
+                    int lhs_off = 0;
+                    const char *lhs_gname = nullptr;
+                    if (lhs_is_global) {
+                        anode nm = decl_name(lhs_var);
+                        lhs_gname = nm ? IDENTIFIER_POINTER(nm) : "unknown";
+                    } else {
+                        locs_.alloc(lhs_var);
+                        lhs_off = locs_.get_offset(lhs_var);
+                    }
 
                     // Determine source variable
                     anode rhs_var = rhs;
                     if (anode_code(rhs) == IR_SSA_NAME)
                         rhs_var = ((anode_ssa_name*)rhs)->var;
-
-                    int rhs_off = -1;
-                    if (anode_code(rhs_var) == VAR_DECL && g_global_vars.count(rhs_var)) {
-                        // Copy from global: load each eightbyte then store
-                        for (int i = 0; i < num_eb; i++) {
-                            int vreg = mf_->new_vreg();
-                            MInsn load;
-                            load.op = MOP_LOAD_GLOBAL;
-                            load.vd = vreg;
-                            anode nm = decl_name(rhs_var);
-                            load.label = nm ? IDENTIFIER_POINTER(nm) : "unknown";
-                            load.fp_offset = i * 8;
-                            load.ptr_sz = true;
-                            mf_->emit(load);
-
-                            MInsn store;
-                            store.op = MOP_STORE;
-                            store.vs[0] = vreg;
-                            store.fp_offset = lhs_off + i * 8;
-                            store.ptr_sz = true;
-                            mf_->emit(store);
-                        }
+                    bool rhs_is_global = (anode_code(rhs_var) == VAR_DECL &&
+                                          g_global_vars.count(rhs_var) > 0);
+                    bool rhs_is_memref = (anode_code(rhs_var) == MEM_REF ||
+                                          anode_code(rhs) == MEM_REF);
+                    int rhs_off = 0;
+                    const char *rhs_gname = nullptr;
+                    int rhs_vbase_ptr = -1;
+                    int rhs_const_off = 0;
+                    if (rhs_is_global) {
+                        anode nm = decl_name(rhs_var);
+                        rhs_gname = nm ? IDENTIFIER_POINTER(nm) : "unknown";
+                    } else if (rhs_is_memref) {
+                        anode rhs_mr = (anode_code(rhs) == MEM_REF) ? rhs : rhs_var;
+                        anode rhs_base_node = ANODE_OPERAND(rhs_mr, 0);
+                        anode rhs_off_node = ANODE_OPERAND(rhs_mr, 1);
+                        rhs_vbase_ptr = emit_expr(rhs_base_node);
+                        if (rhs_off_node && anode_code(rhs_off_node) == INTEGER_CST)
+                            rhs_const_off = (int)((anode_int_cst*)rhs_off_node)->int_cst;
                     } else {
-                        // Copy from local: load each eightbyte then store
                         locs_.alloc(rhs_var);
                         rhs_off = locs_.get_offset(rhs_var);
-                        for (int i = 0; i < num_eb; i++) {
-                            int vreg = mf_->new_vreg();
-                            MInsn load;
+                    }
+
+                    for (int i = 0; i < num_eb; i++) {
+                        int vreg = mf_->new_vreg();
+                        MInsn load;
+                        if (rhs_is_global) {
+                            load.op = MOP_LOAD_GLOBAL;
+                            load.vd = vreg;
+                            load.label = rhs_gname;
+                            load.fp_offset = i * 8;
+                            load.ptr_sz = true;
+                        } else if (rhs_is_memref) {
+                            int total_off = rhs_const_off + i * 8;
+                            int load_from;
+                            if (total_off == 0) {
+                                load_from = rhs_vbase_ptr;
+                            } else {
+                                int voff = mf_->new_vreg();
+                                MInsn mov_off;
+                                mov_off.op = MOP_MOV_IMM;
+                                mov_off.vd = voff;
+                                mov_off.imm = total_off;
+                                mf_->emit(mov_off);
+                                load_from = mf_->new_vreg();
+                                MInsn add_insn;
+                                add_insn.op = MOP_ADD;
+                                add_insn.vd = load_from;
+                                add_insn.vs[0] = rhs_vbase_ptr;
+                                add_insn.vs[1] = voff;
+                                mf_->emit(add_insn);
+                            }
+                            load.op = MOP_LOAD_IND;
+                            load.vd = vreg;
+                            load.vs[0] = load_from;
+                            load.ptr_sz = true;
+                        } else {
                             load.op = MOP_LOAD;
                             load.vd = vreg;
                             load.fp_offset = rhs_off + i * 8;
                             load.ptr_sz = true;
-                            mf_->emit(load);
+                        }
+                        mf_->emit(load);
 
-                            MInsn store;
+                        MInsn store;
+                        if (lhs_is_global) {
+                            store.op = MOP_STORE_GLOBAL;
+                            store.vs[0] = vreg;
+                            store.label = lhs_gname;
+                            store.fp_offset = i * 8;
+                            store.ptr_sz = true;
+                        } else {
                             store.op = MOP_STORE;
                             store.vs[0] = vreg;
                             store.fp_offset = lhs_off + i * 8;
                             store.ptr_sz = true;
-                            mf_->emit(store);
                         }
+                        mf_->emit(store);
                     }
                 } else {
                     bool is_fp = is_float_expr(lhs);
@@ -929,7 +1247,108 @@ private:
                 if (offset_node && anode_code(offset_node) == INTEGER_CST)
                     offset = (int)((anode_int_cst*)offset_node)->int_cst;
 
-                if (offset == 0) {
+                if (lhs_is_agg && num_eb > 1) {
+                    // Multi-eightbyte struct copy through pointer
+                    anode rhs_var = rhs;
+                    if (anode_code(rhs) == IR_SSA_NAME)
+                        rhs_var = ((anode_ssa_name*)rhs)->var;
+
+                    // Determine rhs source: global, MEM_REF, or local
+                    bool rhs_is_global = (anode_code(rhs_var) == VAR_DECL &&
+                                          g_global_vars.count(rhs_var) > 0);
+                    bool rhs_is_memref = (anode_code(rhs_var) == MEM_REF ||
+                                          anode_code(rhs) == MEM_REF);
+                    int rhs_vbase_ptr = -1;
+                    int rhs_const_off = 0;
+                    if (rhs_is_memref) {
+                        anode rhs_mr = (anode_code(rhs) == MEM_REF) ? rhs : rhs_var;
+                        anode rhs_base_node = ANODE_OPERAND(rhs_mr, 0);
+                        anode rhs_off_node = ANODE_OPERAND(rhs_mr, 1);
+                        rhs_vbase_ptr = emit_expr(rhs_base_node);
+                        if (rhs_off_node && anode_code(rhs_off_node) == INTEGER_CST)
+                            rhs_const_off = (int)((anode_int_cst*)rhs_off_node)->int_cst;
+                    }
+
+                    for (int eb = 0; eb < num_eb; eb++) {
+                        int vreg = mf_->new_vreg();
+                        if (rhs_is_global) {
+                            MInsn load;
+                            load.op = MOP_LOAD_GLOBAL;
+                            load.vd = vreg;
+                            anode nm = decl_name(rhs_var);
+                            load.label = nm ? IDENTIFIER_POINTER(nm) : "unknown";
+                            load.fp_offset = eb * 8;
+                            load.ptr_sz = true;
+                            mf_->emit(load);
+                        } else if (rhs_is_memref) {
+                            int total_off = rhs_const_off + eb * 8;
+                            int load_from;
+                            if (total_off == 0) {
+                                load_from = rhs_vbase_ptr;
+                            } else {
+                                int voff = mf_->new_vreg();
+                                MInsn mov_off;
+                                mov_off.op = MOP_MOV_IMM;
+                                mov_off.vd = voff;
+                                mov_off.imm = total_off;
+                                mf_->emit(mov_off);
+                                load_from = mf_->new_vreg();
+                                MInsn add_insn;
+                                add_insn.op = MOP_ADD;
+                                add_insn.vd = load_from;
+                                add_insn.vs[0] = rhs_vbase_ptr;
+                                add_insn.vs[1] = voff;
+                                mf_->emit(add_insn);
+                            }
+                            MInsn load;
+                            load.op = MOP_LOAD_IND;
+                            load.vd = vreg;
+                            load.vs[0] = load_from;
+                            load.ptr_sz = true;
+                            mf_->emit(load);
+                        } else {
+                            locs_.alloc(rhs_var);
+                            MInsn load;
+                            load.op = MOP_LOAD;
+                            load.vd = vreg;
+                            load.fp_offset = locs_.get_offset(rhs_var) + eb * 8;
+                            load.ptr_sz = true;
+                            mf_->emit(load);
+                        }
+
+                        int store_off = offset + eb * 8;
+                        if (store_off == 0) {
+                            MInsn store;
+                            store.op = MOP_STORE_IND;
+                            store.vs[0] = vbase;
+                            store.vs[1] = vreg;
+                            store.ptr_sz = true;
+                            mf_->emit(store);
+                        } else {
+                            int voff = mf_->new_vreg();
+                            MInsn mov_off;
+                            mov_off.op = MOP_MOV_IMM;
+                            mov_off.vd = voff;
+                            mov_off.imm = store_off;
+                            mf_->emit(mov_off);
+
+                            int vaddr = mf_->new_vreg();
+                            MInsn add_insn;
+                            add_insn.op = MOP_ADD;
+                            add_insn.vd = vaddr;
+                            add_insn.vs[0] = vbase;
+                            add_insn.vs[1] = voff;
+                            mf_->emit(add_insn);
+
+                            MInsn store;
+                            store.op = MOP_STORE_IND;
+                            store.vs[0] = vaddr;
+                            store.vs[1] = vreg;
+                            store.ptr_sz = true;
+                            mf_->emit(store);
+                        }
+                    }
+                } else if (offset == 0) {
                     MInsn store;
                     store.op = MOP_STORE_IND;
                     store.vs[0] = vbase;
@@ -1093,18 +1512,69 @@ private:
                 int src_sz = retval->type ? retval->type->size() : 8;
                 int num_eb = (src_sz + 7) / 8;
 
-                locs_.alloc(src_var);
-                int src_off = locs_.get_offset(src_var);
+                bool src_is_global = (anode_code(src_var) == VAR_DECL &&
+                                      g_global_vars.count(src_var) > 0);
+                bool src_is_memref = (anode_code(src_var) == MEM_REF ||
+                                      anode_code(retval) == MEM_REF);
+                int src_off = 0;
+                int src_vbase_ptr = -1;
+                int src_const_off = 0;
+                if (src_is_global) {
+                    // handled per-eightbyte below
+                } else if (src_is_memref) {
+                    anode src_mr = (anode_code(retval) == MEM_REF) ? retval : src_var;
+                    anode src_base = ANODE_OPERAND(src_mr, 0);
+                    anode src_off_node = ANODE_OPERAND(src_mr, 1);
+                    src_vbase_ptr = emit_expr(src_base);
+                    if (src_off_node && anode_code(src_off_node) == INTEGER_CST)
+                        src_const_off = (int)((anode_int_cst*)src_off_node)->int_cst;
+                } else {
+                    locs_.alloc(src_var);
+                    src_off = locs_.get_offset(src_var);
+                }
 
-                // Store each eightbyte from local to sret pointer
+                // Store each eightbyte from source to sret pointer
                 for (int i = 0; i < num_eb; i++) {
-                    // Load eightbyte from local
+                    // Load eightbyte from source
                     int vreg = mf_->new_vreg();
                     MInsn load;
-                    load.op = MOP_LOAD;
-                    load.vd = vreg;
-                    load.fp_offset = src_off + i * 8;
-                    load.ptr_sz = true;
+                    if (src_is_global) {
+                        load.op = MOP_LOAD_GLOBAL;
+                        load.vd = vreg;
+                        anode nm = decl_name(src_var);
+                        load.label = nm ? IDENTIFIER_POINTER(nm) : "unknown";
+                        load.fp_offset = i * 8;
+                        load.ptr_sz = true;
+                    } else if (src_is_memref) {
+                        int total_off = src_const_off + i * 8;
+                        int load_from;
+                        if (total_off == 0) {
+                            load_from = src_vbase_ptr;
+                        } else {
+                            int voff = mf_->new_vreg();
+                            MInsn mov_off;
+                            mov_off.op = MOP_MOV_IMM;
+                            mov_off.vd = voff;
+                            mov_off.imm = total_off;
+                            mf_->emit(mov_off);
+                            load_from = mf_->new_vreg();
+                            MInsn add_insn;
+                            add_insn.op = MOP_ADD;
+                            add_insn.vd = load_from;
+                            add_insn.vs[0] = src_vbase_ptr;
+                            add_insn.vs[1] = voff;
+                            mf_->emit(add_insn);
+                        }
+                        load.op = MOP_LOAD_IND;
+                        load.vd = vreg;
+                        load.vs[0] = load_from;
+                        load.ptr_sz = true;
+                    } else {
+                        load.op = MOP_LOAD;
+                        load.vd = vreg;
+                        load.fp_offset = src_off + i * 8;
+                        load.ptr_sz = true;
+                    }
                     mf_->emit(load);
 
                     // Store to sret pointer with offset via ADD+SPLIT_IND
@@ -1156,8 +1626,39 @@ private:
                 if (anode_code(retval) == IR_SSA_NAME)
                     src_var = ((anode_ssa_name*)retval)->var;
 
-                locs_.alloc(src_var);
-                int src_off = locs_.get_offset(src_var);
+                bool src_is_global = (anode_code(src_var) == VAR_DECL &&
+                                      g_global_vars.count(src_var) > 0);
+                int src_off;
+                if (src_is_global) {
+                    static int ret2_tmp_counter = 0;
+                    char tmp_buf[32];
+                    snprintf(tmp_buf, sizeof(tmp_buf), "__ret2_tmp_%d__", ret2_tmp_counter++);
+                    anode sentinel = (anode)new anode_identifier(tmp_buf);
+                    sentinel->type = retval->type ? retval->type : src_var->type;
+                    src_off = locs_.alloc(sentinel);
+                    int sz = sentinel->type ? sentinel->type->size() : 16;
+                    int num_eb = (sz + 7) / 8;
+                    for (int i = 0; i < num_eb; i++) {
+                        int vreg = mf_->new_vreg();
+                        MInsn load;
+                        load.op = MOP_LOAD_GLOBAL;
+                        load.vd = vreg;
+                        anode nm = decl_name(src_var);
+                        load.label = nm ? IDENTIFIER_POINTER(nm) : "unknown";
+                        load.fp_offset = i * 8;
+                        load.ptr_sz = true;
+                        mf_->emit(load);
+                        MInsn store;
+                        store.op = MOP_STORE;
+                        store.vs[0] = vreg;
+                        store.fp_offset = src_off + i * 8;
+                        store.ptr_sz = true;
+                        mf_->emit(store);
+                    }
+                } else {
+                    locs_.alloc(src_var);
+                    src_off = locs_.get_offset(src_var);
+                }
 
                 MInsn ret2;
                 ret2.op = MOP_RET_STRUCT2;
@@ -1365,6 +1866,14 @@ private:
     int emit_expr(anode expr) {
         if (!expr) return -1;
 
+        // Handle COMPOUND_EXPR (comma operator): evaluate left for side effects, return right
+        if (anode_code(expr) == COMPOUND_EXPR) {
+            anode left = ANODE_OPERAND(expr, 0);
+            anode right = ANODE_OPERAND(expr, 1);
+            if (left) emit_expr(left);
+            return emit_expr(right);
+        }
+
         // Build DAG and try BURG match
         BurgNode* dag = matcher_.build_dag(expr);
         if (dag) {
@@ -1403,6 +1912,36 @@ private:
         } else {
             for (int k = 0; k < node->nkids; k++) {
                 if (node->kids[k]) emit_from_dag(node->kids[k]);
+            }
+        }
+
+        // Widen operands for binary ops when child size < operation size
+        if (code == PLUS_EXPR || code == MINUS_EXPR || code == MULT_EXPR ||
+            code == TRUNC_DIV_EXPR || code == TRUNC_MOD_EXPR ||
+            code == BIT_AND_EXPR || code == BIT_IOR_EXPR || code == BIT_XOR_EXPR ||
+            code == LSHIFT_EXPR || code == RSHIFT_EXPR) {
+            int op_sz = get_binop_size(node->ir_node);
+            if (op_sz == 8) {
+                auto widen = [&](int vreg, BurgNode* kid) -> int {
+                    if (!kid || vreg < 0) return vreg;
+                    int kid_sz = get_op_size(kid->ir_node);
+                    if (kid_sz > 0 && kid_sz < 8) {
+                        bool uns = is_type_unsigned(kid->ir_node);
+                        int vd = mf_->new_vreg();
+                        MInsn ext;
+                        ext.op = MOP_MOV_REG;
+                        ext.vd = vd;
+                        ext.vs[0] = vreg;
+                        ext.op_size = 8;
+                        ext.src_size = kid_sz;
+                        ext.is_unsigned = uns;
+                        mf_->emit(ext);
+                        return vd;
+                    }
+                    return vreg;
+                };
+                vleft = widen(vleft, node->kids[0]);
+                vright = widen(vright, node->kids[1]);
             }
         }
 
@@ -1550,7 +2089,7 @@ private:
             insn.vd = vd;
             insn.vs[0] = vleft;
             insn.vs[1] = vright;
-            insn.op_size = get_op_size(node->ir_node);
+            insn.op_size = get_binop_size(node->ir_node);
             mf_->emit(insn);
             return vd;
         }
@@ -1561,7 +2100,7 @@ private:
             insn.vd = vd;
             insn.vs[0] = vleft;
             insn.vs[1] = vright;
-            insn.op_size = get_op_size(node->ir_node);
+            insn.op_size = get_binop_size(node->ir_node);
             mf_->emit(insn);
             return vd;
         }
@@ -1572,7 +2111,7 @@ private:
             insn.vd = vd;
             insn.vs[0] = vleft;
             insn.vs[1] = vright;
-            insn.op_size = get_op_size(node->ir_node);
+            insn.op_size = get_binop_size(node->ir_node);
             mf_->emit(insn);
             return vd;
         }
@@ -1973,16 +2512,16 @@ private:
             int sret_offset = 0;
 
             if (is_sret_call) {
-                // Allocate space for sret buffer on stack
-                // We use a temporary stack slot — but we need to know the size
-                int ret_sz = call_type ? call_type->size() : 16;
-                // Alloc a dummy var to get a stack offset
-                int sret_vreg = mf_->new_vreg();
-                // Use the LocationManager to allocate space
-                // We'll store at a fixed offset — allocate by bumping stack_slots
-                int align_words = (ret_sz + 7) / 8;
-                mf_->stack_slots += align_words;
-                sret_offset = -(mf_->stack_slots * 8);
+                if (struct_ret_dest_ != -1) {
+                    sret_offset = struct_ret_dest_;
+                } else {
+                    static int sret_tmp_counter = 0;
+                    char tmp_buf[32];
+                    snprintf(tmp_buf, sizeof(tmp_buf), "__sret_buf_%d__", sret_tmp_counter++);
+                    anode sentinel = (anode)new anode_identifier(tmp_buf);
+                    sentinel->type = call_type;
+                    sret_offset = locs_.alloc(sentinel);
+                }
             }
 
             // Normal call
@@ -2019,10 +2558,12 @@ private:
                 int dest_off = struct_ret_dest_;
 
                 if (dest_off == -1) {
-                    int ret_sz = call_type ? call_type->size() : 16;
-                    int align_words = (ret_sz + 7) / 8;
-                    mf_->stack_slots += align_words;
-                    dest_off = -(mf_->stack_slots * 8);
+                    static int cap_tmp_counter = 0;
+                    char tmp_buf[32];
+                    snprintf(tmp_buf, sizeof(tmp_buf), "__cap_buf_%d__", cap_tmp_counter++);
+                    anode sentinel = (anode)new anode_identifier(tmp_buf);
+                    sentinel->type = call_type;
+                    dest_off = locs_.alloc(sentinel);
                 }
 
                 MInsn cap;
@@ -2498,10 +3039,16 @@ private:
             int sret_offset = 0;
 
             if (is_sret_call) {
-                int ret_sz = ret_type ? ret_type->size() : 16;
-                int align_words = (ret_sz + 7) / 8;
-                mf_->stack_slots += align_words;
-                sret_offset = -(mf_->stack_slots * 8);
+                if (struct_ret_dest_ != -1) {
+                    sret_offset = struct_ret_dest_;
+                } else {
+                    static int sret_tmp_counter2 = 0;
+                    char tmp_buf[32];
+                    snprintf(tmp_buf, sizeof(tmp_buf), "__sret_buf2_%d__", sret_tmp_counter2++);
+                    anode sentinel = (anode)new anode_identifier(tmp_buf);
+                    sentinel->type = ret_type;
+                    sret_offset = locs_.alloc(sentinel);
+                }
             }
 
             // Normal call
@@ -2530,10 +3077,12 @@ private:
                 int dest_off = struct_ret_dest_;
 
                 if (dest_off == -1) {
-                    int ret_sz = ret_type ? ret_type->size() : 16;
-                    int align_words = (ret_sz + 7) / 8;
-                    mf_->stack_slots += align_words;
-                    dest_off = -(mf_->stack_slots * 8);
+                    static int cap_tmp_counter2 = 0;
+                    char tmp_buf[32];
+                    snprintf(tmp_buf, sizeof(tmp_buf), "__cap_buf2_%d__", cap_tmp_counter2++);
+                    anode sentinel = (anode)new anode_identifier(tmp_buf);
+                    sentinel->type = ret_type;
+                    dest_off = locs_.alloc(sentinel);
                 }
 
                 MInsn cap;

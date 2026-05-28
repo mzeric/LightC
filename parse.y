@@ -410,6 +410,13 @@ postfix_expression
 	}
 	| postfix_expression '[' expression ']'{
 		$$ = build_stmt(ARRAY_REF, $1, $3);
+		if ($1->type && $1->type->is_array()) {
+			auto *at = static_cast<const lightc::ArrayType*>($1->type);
+			if (at->element()) $$->type = at->element();
+		} else if ($1->type && $1->type->is_pointer()) {
+			auto *pt = static_cast<const lightc::PointerType*>($1->type);
+			if (pt->pointee()) $$->type = pt->pointee();
+		}
 	}
 	| postfix_expression '(' ')' {
 		$$ = build_stmt(CALL_EXPR, $1, NULL);
@@ -420,11 +427,24 @@ postfix_expression
 	| postfix_expression '.' IDENTIFIER{
 		anode field = new anode_identifier($3);
 		$$ = build_stmt(COMPONENT_REF, $1, field);
+		if ($1->type && $1->type->is_aggregate()) {
+			auto *st = static_cast<const lightc::StructType*>($1->type);
+			auto *fd = st->find_field($3);
+			if (fd) $$->type = fd->type;
+		}
 		free($3);
 	}
 	| postfix_expression PTR_OP IDENTIFIER{
 		anode field = new anode_identifier($3);
 		$$ = build_stmt(ARROW_EXPR, $1, field);
+		if ($1->type && $1->type->is_pointer()) {
+			auto *pt = static_cast<const lightc::PointerType*>($1->type);
+			if (pt->pointee() && pt->pointee()->is_aggregate()) {
+				auto *st = static_cast<const lightc::StructType*>(pt->pointee());
+				auto *fd = st->find_field($3);
+				if (fd) $$->type = fd->type;
+			}
+		}
 		free($3);
 	}
 	| postfix_expression INC_OP{
@@ -462,6 +482,10 @@ unary_expression
 	}
 	| '*' cast_expression {
 		$$ = build_stmt(INDIRECT_REF, $2);
+		if ($2->type && $2->type->is_pointer()) {
+			auto *pt = static_cast<const lightc::PointerType*>($2->type);
+			if (pt->pointee()) $$->type = pt->pointee();
+		}
 	}
 	| '-' cast_expression {
 		$$ = build_stmt(NEGATE_EXPR, $2);

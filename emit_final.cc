@@ -970,39 +970,152 @@ void emit_final_assembly(MachineFunction &mf, MFRegisterAllocator *ra, TargetABI
                 break;
 
             case MOP_SET_ARG: {
-                // Move vreg to ABI integer argument register
-                // insn.imm = physical register ID (from TargetABI::assign_arg)
-                const char *dst = preg_name_64_by_id((int)insn.imm);
-                const char *dst32 = preg_name_32_by_id((int)insn.imm);
-                int sz = insn.op_size;
-                if (sz > 0 && sz < 8 && insn.vs[0] >= 0 && ra->is_spilled(insn.vs[0])) {
-                    int off = spill_offset(ra->get_spill_slot(insn.vs[0]), var_stack);
-                    if (sz == 4 && !insn.is_unsigned)
-                        printf("    movslq %d(%%rbp), %s\n", off, dst);
-                    else if (sz == 4)
-                        printf("    movl %d(%%rbp), %s\n", off, dst32);
-                    else if (sz == 2 && !insn.is_unsigned)
-                        printf("    movswq %d(%%rbp), %s\n", off, dst);
-                    else if (sz == 2)
-                        printf("    movzwq %d(%%rbp), %s\n", off, dst);
-                    else if (sz == 1 && !insn.is_unsigned)
-                        printf("    movsbq %d(%%rbp), %s\n", off, dst);
-                    else
-                        printf("    movzbq %d(%%rbp), %s\n", off, dst);
-                } else if (insn.vs[0] >= 0 && ra->is_spilled(insn.vs[0])) {
-                    printf("    movq %d(%%rbp), %s\n",
-                           spill_offset(ra->get_spill_slot(insn.vs[0]), var_stack), dst);
-                } else if (insn.ps[0] >= 0) {
-                    const char *src = preg_name_64(insn.ps[0]);
-                    if (sz > 0 && sz < 8 && !insn.is_unsigned) {
-                        if (sz == 4)
-                            printf("    movslq %s, %s\n", preg_name(insn.ps[0]), dst);
-                        else if (sz == 2)
-                            printf("    movswq %s, %s\n", preg_name_16(insn.ps[0]), dst);
-                        else
-                            printf("    movsbq %s, %s\n", preg_name_8(insn.ps[0]), dst);
-                    } else if (strcmp(src, dst) != 0) {
-                        printf("    movq %s, %s\n", src, dst);
+                // Batch consecutive SET_ARG instructions and resolve as parallel moves
+                struct SetArgInfo {
+                    int src_reg;     // physical register of source (-1 if spilled)
+                    int dst_reg;     // ABI register ID of destination
+                    int spill_off;   // spill offset (if spilled)
+                    int op_size;
+                    bool is_unsigned;
+                };
+                std::vector<SetArgInfo> batch;
+
+                for (size_t j = i; j < mf.insns.size() && mf.insns[j].op == MOP_SET_ARG; j++) {
+                    MInsn &sa = mf.insns[j];
+                    SetArgInfo info;
+                    info.dst_reg = (int)sa.imm;
+                    info.op_size = sa.op_size;
+                    info.is_unsigned = sa.is_unsigned;
+                    if (sa.vs[0] >= 0 && ra->is_spilled(sa.vs[0])) {
+                        info.src_reg = -1;
+                        info.spill_off = spill_offset(ra->get_spill_slot(sa.vs[0]), var_stack);
+                    } else {
+                        info.src_reg = sa.ps[0];
+                        info.spill_off = 0;
+                    }
+                    batch.push_back(info);
+                }
+                i += batch.size() - 1;  // advance past batch (loop will ++i)
+
+                // Emit spilled-source moves first (stack→reg, no conflicts)
+                std::vector<int> reg_moves;
+                for (int k = 0; k < (int)batch.size(); k++) {
+                    if (batch[k].src_reg < 0) {
+                        const char *dst = preg_name_64_by_id(batch[k].dst_reg);
+                        const char *dst32 = preg_name_32_by_id(batch[k].dst_reg);
+                        int off = batch[k].spill_off;
+                        int sz = batch[k].op_size;
+                        if (sz > 0 && sz < 8) {
+                            if (sz == 4 && !batch[k].is_unsigned)
+                                printf("    movslq %d(%%rbp), %s\n", off, dst);
+                            else if (sz == 4)
+                                printf("    movl %d(%%rbp), %s\n", off, dst32);
+                            else if (sz == 2 && !batch[k].is_unsigned)
+                                printf("    movswq %d(%%rbp), %s\n", off, dst);
+                            else if (sz == 2)
+                                printf("    movzwq %d(%%rbp), %s\n", off, dst);
+                            else if (sz == 1 && !batch[k].is_unsigned)
+                                printf("    movsbq %d(%%rbp), %s\n", off, dst);
+                            else
+                                printf("    movzbq %d(%%rbp), %s\n", off, dst);
+                        } else {
+                            printf("    movq %d(%%rbp), %s\n", off, dst);
+                        }
+                    } else {
+                        reg_moves.push_back(k);
+                    }
+                }
+
+                // Resolve reg-to-reg moves with parallel move algorithm
+                // Use %r11 (id 9) as temporary for cycle breaking
+                std::vector<bool> done(batch.size(), false);
+                for (int k : reg_moves) done[k] = false;
+
+                bool progress = true;
+                while (progress) {
+                    progress = false;
+                    for (int k : reg_moves) {
+                        if (done[k]) continue;
+                        int src = batch[k].src_reg;
+                        int dst = batch[k].dst_reg;
+                        if (src == dst) { done[k] = true; progress = true; continue; }
+                        // Check if dst is a source for another pending move
+                        bool dst_is_src = false;
+                        for (int m : reg_moves) {
+                            if (!done[m] && m != k && batch[m].src_reg == dst) {
+                                dst_is_src = true;
+                                break;
+                            }
+                        }
+                        if (!dst_is_src) {
+                            // Safe to emit: dst not needed by anyone else
+                            int sz = batch[k].op_size;
+                            const char *d = preg_name_64_by_id(dst);
+                            if (sz > 0 && sz < 8 && !batch[k].is_unsigned) {
+                                if (sz == 4)
+                                    printf("    movslq %s, %s\n", preg_name(src), d);
+                                else if (sz == 2)
+                                    printf("    movswq %s, %s\n", preg_name_16(src), d);
+                                else
+                                    printf("    movsbq %s, %s\n", preg_name_8(src), d);
+                            } else if (strcmp(preg_name_64(src), d) != 0) {
+                                printf("    movq %s, %s\n", preg_name_64(src), d);
+                            }
+                            done[k] = true;
+                            progress = true;
+                        }
+                    }
+                }
+
+                // Handle remaining cycles using %r11 as temp
+                for (int k : reg_moves) {
+                    if (done[k]) continue;
+                    // Collect the cycle
+                    std::vector<int> cycle;
+                    int cur = k;
+                    while (cur >= 0 && !done[cur]) {
+                        cycle.push_back(cur);
+                        done[cur] = true;
+                        int dst = batch[cur].dst_reg;
+                        int next = -1;
+                        for (int m : reg_moves) {
+                            if (!done[m] && batch[m].src_reg == dst) {
+                                next = m;
+                                break;
+                            }
+                        }
+                        cur = next;
+                    }
+                    if (cycle.size() < 2) continue;
+
+                    // Save first move's source to %r11
+                    // (first.src == last.dst in the cycle)
+                    printf("    movq %s, %%r11\n", preg_name_64(batch[cycle[0]].src_reg));
+                    // Emit moves in REVERSE order (last to second):
+                    // each move reads from its own src, which hasn't been overwritten yet
+                    for (int ci = (int)cycle.size() - 1; ci >= 1; ci--) {
+                        int midx = cycle[ci];
+                        int sz = batch[midx].op_size;
+                        const char *d = preg_name_64_by_id(batch[midx].dst_reg);
+                        int src = batch[midx].src_reg;
+                        if (sz > 0 && sz < 8 && !batch[midx].is_unsigned) {
+                            if (sz == 4) printf("    movslq %s, %s\n", preg_name(src), d);
+                            else if (sz == 2) printf("    movswq %s, %s\n", preg_name_16(src), d);
+                            else printf("    movsbq %s, %s\n", preg_name_8(src), d);
+                        } else if (strcmp(preg_name_64(src), d) != 0) {
+                            printf("    movq %s, %s\n", preg_name_64(src), d);
+                        }
+                    }
+                    // First move: source is %r11 (saved)
+                    int first = cycle[0];
+                    int sz = batch[first].op_size;
+                    const char *d = preg_name_64_by_id(batch[first].dst_reg);
+                    if (sz > 0 && sz < 8 && !batch[first].is_unsigned) {
+                        if (sz == 4) printf("    movslq %%r11d, %s\n", d);
+                        else if (sz == 2) printf("    movswq %%r11w, %s\n", d);
+                        else printf("    movsbq %%r11b, %s\n", d);
+                    } else {
+                        printf("    movq %%r11, %s\n", d);
                     }
                 }
                 break;
@@ -1267,14 +1380,21 @@ void emit_final_assembly(MachineFunction &mf, MFRegisterAllocator *ra, TargetABI
                 const char *mn = mov_mnemonic(sz);
                 int src_preg = insn.ps[0] >= 0 ? insn.ps[0] : 0;
                 const char *name = insn.label ? insn.label : "unknown";
+                int goff = (int)insn.fp_offset;
+                const char *off_str = "";
+                char off_buf[32];
+                if (goff != 0) {
+                    snprintf(off_buf, sizeof(off_buf), "%+d", goff);
+                    off_str = off_buf;
+                }
                 if (insn.vs[0] >= 0 && ra->is_spilled(insn.vs[0])) {
                     const char *tmp = preg_name_by_size(src_preg, sz);
                     printf("    %s %d(%%rbp), %s\n", mn,
                            spill_offset(ra->get_spill_slot(insn.vs[0]), var_stack), tmp);
-                    printf("    %s %s, %s(%%rip)\n", mn, tmp, name);
+                    printf("    %s %s, %s%s(%%rip)\n", mn, tmp, name, off_str);
                 } else {
                     const char *src = preg_name_by_size(src_preg, sz);
-                    printf("    %s %s, %s(%%rip)\n", mn, src, name);
+                    printf("    %s %s, %s%s(%%rip)\n", mn, src, name, off_str);
                 }
                 break;
             }

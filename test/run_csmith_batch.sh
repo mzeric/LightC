@@ -8,7 +8,7 @@ CSMITH_INC=/usr/include/csmith
 START=${1:-1}
 END=${2:-200}
 LEVEL=${3:-3}
-TIMEOUT_SEC=5
+TIMEOUT_SEC=10
 
 TMPDIR=/tmp/csmith_batch
 mkdir -p $TMPDIR

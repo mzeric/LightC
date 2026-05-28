@@ -117,8 +117,11 @@ anode build_parm_decl(const lightc::Type *speci, anode parm){
         if (ty) {
                 for (int i = 0; i < d->pointer_depth; i++)
                         ty = g_type_ctx->get_pointer_type(ty);
+                // C standard 6.7.6.3p7: a parameter declared with array type
+                // is adjusted to "pointer to element type". Apply only the
+                // outermost dimension (the rest stay as part of the element type).
                 if (d->array_length != 0)
-                        ty = g_type_ctx->get_array_type(ty, d->array_length);
+                        ty = g_type_ctx->get_pointer_type(ty);
         }
         d->type = ty;
         return parm;

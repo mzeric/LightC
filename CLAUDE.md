@@ -9,8 +9,16 @@ make clean && make
 # Output binary: ./lc
 ```
 
+### Bazel (faster incremental builds)
+```bash
+bazel build //:lc          # produces bazel-bin/lc
+bazel-bin/lc < input.c     # run
+```
+Incremental rebuilds typically <1s for a single .cc edit.
+
 ### Dependencies
 - **Required**: bison, flex, C++ compiler
+- **Optional**: bazel 9.x (for incremental builds)
 
 
 ## Architecture & Pipeline
@@ -212,6 +220,8 @@ printf with 64-bit values causes segfault — likely argument passing issue.
 - Continue in for loops → infinite loop (ssa_cons.cc)
 - int64_t return truncated to 32-bit (codegen_burg.cc)
 - int32_t return not sign-extended to int64_t (codegen_burg.cc)
+- **PARM_DECL array type not decayed to pointer per C 6.7.6.3p7** (decl.cc): `char* argv[]` was getting ArrayType (size 0) → wrong stack offset → argc/argv overlap. Fix: in `build_parm_decl`, replace `get_array_type` with `get_pointer_type`.
+- **lower_address took stack address of pointer-typed PARM_DECL** (lower.cc): For `argv[i]`, lower took `&argv` instead of `argv`'s value. Fix: in `lower_address`, return base directly when its type is pointer.
 - Global struct field pointer initializer (main.cc: resolve_static_addr)
 - Multi-word struct stack arg push order (codegen_burg.cc)
 - sret pointer loaded from wrong register %rax instead of %rdi (codegen_burg.cc)

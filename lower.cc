@@ -47,8 +47,14 @@ bool is_ir_atom(anode t) {
     case RESULT_DECL:
     case IR_SSA_NAME:
     case MEM_REF:
-    case ADDR_EXPR:
         return true;
+    case ADDR_EXPR: {
+        anode operand = ANODE_OPERAND(t, 0);
+        if (!operand) return true;
+        int oc = ANODE_CODE(operand);
+        return (oc == VAR_DECL || oc == PARM_DECL || oc == STRING_CST ||
+                oc == RESULT_DECL || oc == FUNCTION_DECL);
+    }
     default:
         return false;
     }
@@ -184,12 +190,20 @@ static anode make_int_cst(int val) {
 
 int get_elem_size(anode base) {
     int elem_size = 4; // default: int
-    if (base->type && base->type->is_array()) {
-        auto *arr = static_cast<const lightc::ArrayType*>(base->type);
+    const lightc::Type *ty = base->type;
+    if (!ty && ANODE_CODE(base) == ARRAY_REF) {
+        anode arr_base = ANODE_OPERAND(base, 0);
+        if (arr_base && arr_base->type && arr_base->type->is_array()) {
+            auto *outer = static_cast<const lightc::ArrayType*>(arr_base->type);
+            ty = outer->element();
+        }
+    }
+    if (ty && ty->is_array()) {
+        auto *arr = static_cast<const lightc::ArrayType*>(ty);
         if (arr->element())
             elem_size = arr->element()->size();
-    } else if (base->type && base->type->is_pointer()) {
-        auto *pt = static_cast<const lightc::PointerType*>(base->type);
+    } else if (ty && ty->is_pointer()) {
+        auto *pt = static_cast<const lightc::PointerType*>(ty);
         if (pt->pointee())
             elem_size = pt->pointee()->size();
     }
@@ -197,13 +211,53 @@ int get_elem_size(anode base) {
     return elem_size;
 }
 
+static const lightc::Type *resolve_array_ref_type(anode node) {
+    if (node->type) return node->type;
+    if (ANODE_CODE(node) == ARRAY_REF) {
+        anode arr_base = ANODE_OPERAND(node, 0);
+        const lightc::Type *base_ty = arr_base->type;
+        if (!base_ty && ANODE_CODE(arr_base) == ARRAY_REF)
+            base_ty = resolve_array_ref_type(arr_base);
+        if (base_ty && base_ty->is_array()) {
+            auto *arr = static_cast<const lightc::ArrayType*>(base_ty);
+            return arr->element();
+        }
+    }
+    return nullptr;
+}
+
+static const lightc::Type *resolve_node_type(anode node) {
+    if (!node) return nullptr;
+    if (node->type) return node->type;
+    if (ANODE_CODE(node) == COMPONENT_REF) {
+        anode base = ANODE_OPERAND(node, 0);
+        anode field = ANODE_OPERAND(node, 1);
+        const lightc::Type *base_ty = resolve_node_type(base);
+        if (base_ty && base_ty->is_aggregate()) {
+            auto *st = static_cast<const lightc::StructType*>(base_ty);
+            const char *fname = nullptr;
+            if (field && ANODE_CODE(field) == IDENTIFIER_NODE)
+                fname = IDENTIFIER_POINTER(field);
+            if (fname) {
+                auto *fd = st->find_field(fname);
+                if (fd) return fd->type;
+            }
+        }
+    }
+    if (ANODE_CODE(node) == ARRAY_REF)
+        return resolve_array_ref_type(node);
+    return nullptr;
+}
+
 int get_field_offset(anode base, anode field_name) {
     const char *fname = nullptr;
     if (field_name && ANODE_CODE(field_name) == IDENTIFIER_NODE)
         fname = IDENTIFIER_POINTER(field_name);
     if (!fname) return 0;
-    if (base->type && base->type->is_aggregate()) {
-        auto *st = static_cast<const lightc::StructType*>(base->type);
+    const lightc::Type *ty = base->type;
+    if (!ty) ty = resolve_node_type(base);
+    if (ty && ty->is_aggregate()) {
+        auto *st = static_cast<const lightc::StructType*>(ty);
         auto *fd = st->find_field(fname);
         if (fd) return fd->offset;
     }
@@ -215,8 +269,10 @@ const lightc::Type *get_field_type(anode base, anode field_name) {
     if (field_name && ANODE_CODE(field_name) == IDENTIFIER_NODE)
         fname = IDENTIFIER_POINTER(field_name);
     if (!fname) return nullptr;
-    if (base->type && base->type->is_aggregate()) {
-        auto *st = static_cast<const lightc::StructType*>(base->type);
+    const lightc::Type *ty = base->type;
+    if (!ty) ty = resolve_node_type(base);
+    if (ty && ty->is_aggregate()) {
+        auto *st = static_cast<const lightc::StructType*>(ty);
         auto *fd = st->find_field(fname);
         if (fd) return fd->type;
     }
@@ -230,11 +286,12 @@ static int get_field_bitwidth(anode base, anode field_name, bool &is_signed) {
     if (field_name && ANODE_CODE(field_name) == IDENTIFIER_NODE)
         fname = IDENTIFIER_POINTER(field_name);
     if (!fname) return 0;
-    if (base->type && base->type->is_aggregate()) {
-        auto *st = static_cast<const lightc::StructType*>(base->type);
+    const lightc::Type *ty = base->type;
+    if (!ty) ty = resolve_node_type(base);
+    if (ty && ty->is_aggregate()) {
+        auto *st = static_cast<const lightc::StructType*>(ty);
         auto *fd = st->find_field(fname);
         if (fd && fd->bit_width > 0) {
-            // Check if underlying type is signed
             if (fd->type && fd->type->is_integer())
                 is_signed = !static_cast<const lightc::IntegerType*>(fd->type)->is_unsigned();
             return fd->bit_width;
@@ -250,8 +307,10 @@ int get_arrow_offset(anode expr) {
     if (field_name && ANODE_CODE(field_name) == IDENTIFIER_NODE)
         fname = IDENTIFIER_POINTER(field_name);
     if (!fname) return 0;
-    if (base->type && base->type->is_pointer()) {
-        auto *pt = static_cast<const lightc::PointerType*>(base->type);
+    const lightc::Type *bty = base->type;
+    if (!bty) bty = resolve_node_type(base);
+    if (bty && bty->is_pointer()) {
+        auto *pt = static_cast<const lightc::PointerType*>(bty);
         if (pt->pointee() && pt->pointee()->is_aggregate()) {
             auto *st = static_cast<const lightc::StructType*>(pt->pointee());
             auto *fd = st->find_field(fname);
@@ -294,6 +353,11 @@ static anode build_scaled_addr(anode base, anode index, int elem_size, anode_seq
 
 anode lower_address(anode base, anode_seq *pre) {
     if (ANODE_CODE(base) == VAR_DECL || ANODE_CODE(base) == PARM_DECL) {
+        // For pointer-typed bases, the "address for array indexing" is the
+        // pointer's value itself (it already points to the elements). For
+        // non-pointer bases (true arrays / scalars on stack), take &base.
+        if (base->type && base->type->is_pointer())
+            return base;
         return build_addr_expr(base);
     }
     if (ANODE_CODE(base) == ARRAY_REF) {
@@ -350,6 +414,11 @@ anode normalize_lhs(anode lhs, anode_seq *pre) {
         anode ptr = lower_rvalue(ANODE_OPERAND(lhs, 0), pre);
         anode mem = build_stmt(MEM_REF, ptr, make_zero());
         mem->type = lhs->type;
+        if (!mem->type && ptr->type && ptr->type->is_pointer()) {
+            auto *pt = static_cast<const lightc::PointerType*>(ptr->type);
+            if (pt->pointee())
+                mem->type = pt->pointee();
+        }
         return mem;
     }
     case ARRAY_REF: {
@@ -360,14 +429,16 @@ anode normalize_lhs(anode lhs, anode_seq *pre) {
         int elem_size = get_elem_size(base);
         anode addr = build_scaled_addr(base_addr, idx_val, elem_size, pre);
         anode mem = build_stmt(MEM_REF, addr, make_zero());
-        if (base->type && base->type->is_array()) {
-            auto *arr = static_cast<const lightc::ArrayType*>(base->type);
-            mem->type = arr->element() ? arr->element() : base->type;
-        } else if (base->type && base->type->is_pointer()) {
-            auto *pt = static_cast<const lightc::PointerType*>(base->type);
-            mem->type = pt->pointee() ? pt->pointee() : base->type;
+        const lightc::Type *base_ty = base->type;
+        if (!base_ty) base_ty = resolve_array_ref_type(base);
+        if (base_ty && base_ty->is_array()) {
+            auto *arr = static_cast<const lightc::ArrayType*>(base_ty);
+            mem->type = arr->element() ? arr->element() : base_ty;
+        } else if (base_ty && base_ty->is_pointer()) {
+            auto *pt = static_cast<const lightc::PointerType*>(base_ty);
+            mem->type = pt->pointee() ? pt->pointee() : base_ty;
         } else {
-            mem->type = base->type;
+            mem->type = base_ty;
         }
         return mem;
     }
@@ -414,20 +485,22 @@ anode lower_rvalue(anode expr, anode_seq *pre) {
         int elem_size = get_elem_size(base);
         anode addr = build_scaled_addr(base_addr, idx_val, elem_size, pre);
         anode mem = build_stmt(MEM_REF, addr, make_zero());
-        if (base->type && base->type->is_array()) {
-            auto *arr = static_cast<const lightc::ArrayType*>(base->type);
+        const lightc::Type *base_ty = base->type;
+        if (!base_ty) base_ty = resolve_array_ref_type(base);
+        if (base_ty && base_ty->is_array()) {
+            auto *arr = static_cast<const lightc::ArrayType*>(base_ty);
             if (arr->element())
                 mem->type = arr->element();
             else
-                mem->type = base->type;
-        } else if (base->type && base->type->is_pointer()) {
-            auto *pt = static_cast<const lightc::PointerType*>(base->type);
+                mem->type = base_ty;
+        } else if (base_ty && base_ty->is_pointer()) {
+            auto *pt = static_cast<const lightc::PointerType*>(base_ty);
             if (pt->pointee())
                 mem->type = pt->pointee();
             else
-                mem->type = base->type;
+                mem->type = base_ty;
         } else {
-            mem->type = base->type;
+            mem->type = base_ty;
         }
         return mem;
     }
@@ -436,6 +509,11 @@ anode lower_rvalue(anode expr, anode_seq *pre) {
         anode mem = build_stmt(MEM_REF, ptr, make_zero());
         if (expr->type)
             mem->type = expr->type;
+        else if (ptr->type && ptr->type->is_pointer()) {
+            auto *pt = static_cast<const lightc::PointerType*>(ptr->type);
+            if (pt->pointee())
+                mem->type = pt->pointee();
+        }
         return mem;
     }
     case COMPONENT_REF: {
@@ -729,14 +807,21 @@ anode lower_rvalue(anode expr, anode_seq *pre) {
                 ANODE_OPERAND(expr, i) = lower_rvalue(ANODE_OPERAND(expr, i), pre);
             }
             // Propagate type from operands if expression doesn't have it
+            // Use the largest operand type (C usual arithmetic conversions)
             if (!expr->type) {
+                const lightc::Type *best = nullptr;
+                int best_size = 0;
                 for (int i = 0; i < anode_code_length(ANODE_CODE(expr)); i++) {
                     anode op = ANODE_OPERAND(expr, i);
                     if (op && op->type) {
-                        expr->type = op->type;
-                        break;
+                        int sz = op->type->size();
+                        if (!best || sz > best_size) {
+                            best = op->type;
+                            best_size = sz;
+                        }
                     }
                 }
+                if (best) expr->type = best;
             }
             return emit_tmp(expr, pre);
         }
