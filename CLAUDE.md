@@ -163,8 +163,8 @@ pipeline.run(ENTRY_BLOCK_PTR->next);
 ./test/run_tests.sh 3060      # Tests on remote 3060
 ```
 
-6 test cases: arith(8), div(5), sub(12), div_simple(14), div_test(16), for(45).
-4 algorithm combinations: direct/burg × linear/ira = 24 tests total.
+10 test cases: arith(8), div(5), sub(12), div_simple(14), div_test(16), for(45), ptr(42), ptr_simple(42), array(60), struct(7).
+4 algorithm combinations: direct/burg × linear/ira = 40 tests total.
 
 ## Test Files
 
@@ -187,29 +187,80 @@ pipeline.run(ENTRY_BLOCK_PTR->next);
 
 ## Csmith Testing
 
+### How to Run
+
+csmith output uses `#include "csmith.h"` and types like `int32_t`, so you must **preprocess with `gcc -E`** first, and **link with `-lm`** (for `fabsf` etc.):
+
 ```bash
-# Batch test csmith seeds (100-400 range)
-for s in $(seq 100 400); do
-    csmith -s $s --concise --no-packed-struct --no-unions --no-bitfields \
-      --no-volatiles --no-volatile-pointers --no-arrays --no-structs --no-pointers \
-      --max-funcs 2 --max-block-depth 2 --max-expr-complexity 3 > /tmp/csm_$s.c 2>/dev/null
-    gcc -w -O0 -o /tmp/csm_gcc_$s /tmp/csm_$s.c -I/path/to/csmith/include
-    ./lc < /tmp/csm_$s.c > /tmp/csm_$s.s 2>/dev/null && gcc -o /tmp/csm_lc_$s /tmp/csm_$s.s
-    # Compare checksums
+CSMITH_INC="/usr/include/csmith"
+SEED=1
+
+# Generate
+csmith -s $SEED --concise > /tmp/csm_$SEED.c
+
+# Preprocess (resolve csmith.h, typedefs, etc.)
+gcc -E -I$CSMITH_INC /tmp/csm_$SEED.c > /tmp/csm_$SEED.i
+
+# Build reference (GCC)
+gcc -w -O0 -o /tmp/csm_gcc_$SEED /tmp/csm_$SEED.i -lm
+/tmp/csm_gcc_$SEED  # prints "checksum = XXXX"
+
+# Build with LightC
+./lc < /tmp/csm_$SEED.i > /tmp/csm_$SEED.s
+gcc -o /tmp/csm_lc_$SEED /tmp/csm_$SEED.s -lm
+/tmp/csm_lc_$SEED  # should print same "checksum = XXXX"
+```
+
+### Batch Test Script
+
+```bash
+for s in $(seq 1 100); do
+    csmith -s $s --concise > /tmp/csm_$s.c 2>/dev/null
+    gcc -E -I/usr/include/csmith /tmp/csm_$s.c > /tmp/csm_$s.i 2>/dev/null
+    gcc -w -O0 -o /tmp/csm_gcc_$s /tmp/csm_$s.i -lm 2>/dev/null || continue
+    timeout 10 /tmp/csm_gcc_$s | grep -o 'checksum = [0-9a-f]*' > /tmp/gc_$s.out
+    ./lc < /tmp/csm_$s.i > /tmp/csm_$s.s 2>/dev/null || continue
+    gcc -o /tmp/csm_lc_$s /tmp/csm_$s.s -lm 2>/dev/null || continue
+    timeout 10 /tmp/csm_lc_$s | grep -o 'checksum = [0-9a-f]*' > /tmp/lc_$s.out
+    diff /tmp/gc_$s.out /tmp/lc_$s.out && echo "PASS $s" || echo "FAIL $s"
 done
 ```
 
-Current: Level 0 (scalar): 100%, Level 1 (structs+ptrs): 88%, Level 2 (structs+ptrs+arrays): 78%.
+### Feature Level Flags
+
+csmith flags control which C features are used. Progressively harder:
+
+| Level | Flags (add to `csmith -s SEED --concise`) | Description |
+|-------|-------------------------------------------|-------------|
+| L3-baseline | `--no-packed-struct --no-unions --no-bitfields --no-volatiles --no-volatile-pointers` | Structs, pointers, arrays |
+| +volatile | `--no-packed-struct --no-unions --no-bitfields` | + volatile variables/pointers |
+| +bitfield | `--no-packed-struct --no-unions --no-volatiles --no-volatile-pointers` | + bit-fields in structs |
+| +union | `--no-packed-struct --no-bitfields --no-volatiles --no-volatile-pointers` | + unions |
+| +packed | `--no-unions --no-bitfields --no-volatiles --no-volatile-pointers` | + `__attribute__((packed))` |
+| FULL | *(no flags)* | All features |
+
+### Current Pass Rates (seeds 1-100)
+
+| Level | Pass | Fail | Skip | Rate |
+|-------|------|------|------|------|
+| L3-baseline | 90 | 1 | 9 | **99%** |
+| +volatile | 93 | 0 | 7 | **100%** |
+| +union | 87 | 1 | 12 | **99%** |
+| +packed | 89 | 1 | 10 | **99%** |
+| +bitfield | 64 | 23 | 13 | **74%** |
+| FULL | 70 | 23 | 7 | **75%** |
+
+**Key takeaway**: volatile, union, packed struct all work (~99%). Bitfields are at 74% (up from 70%). Remaining bitfield issues: struct layout edge cases, compound assignment through pointers.
 
 ## Active Bugs
 
-### Verbose mode segfault in csmith programs
-printf with 64-bit values causes segfault — likely argument passing issue.
+### Bitfield codegen issues (main csmith gap)
+~25% of bitfield test cases produce wrong checksums. Remaining causes: struct layout edge cases with mixed bitfield/non-bitfield fields, compound assignment through pointers to bitfield structs.
 
-### Remaining csmith failures
-- Seed 107: segfault in func_1 with large nested structs + pointers
-- Seed 112: wrong checksum in goto loop with struct stack args
-- Level 2: ~4 additional wrong-answer/crash seeds
+### Remaining scattered failures
+- L3-baseline seed 60: wrong checksum
+- Union: occasional failure
+- Packed struct: occasional failure
 
 ## Previously Fixed (csmith-related)
 - PARM_DECL as store target (codegen_burg.cc)
@@ -229,9 +280,8 @@ printf with 64-bit values causes segfault — likely argument passing issue.
 
 ## Known Issues & WIP
 
-- C99 features partially supported: pointers, arrays, structs (≤16 bytes) now work; unions, bitfields, volatiles, large struct stack passing not yet
-- C99 features partially supported: pointers, arrays, structs (≤16B return, >16B sret), stack args now work; unions, bitfields, volatiles not yet
-- ~5 wrong-answer csmith seeds at level 1-2 (struct + pointer interactions)
+- **Bitfield codegen**: ~30% wrong-answer rate — main remaining csmith gap
+- C99 features: pointers, arrays, structs (≤16B return, >16B sret), stack args, volatile, union, packed struct all work; bitfield codegen at 74% (layout + RMW + sign extension implemented)
 - Parser: tree check errors on some constructs
 - Braun v2 SSA has bugs, not production-ready
 - `rebuild()` function not enabled — incremental SSA update unavailable

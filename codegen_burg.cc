@@ -39,8 +39,6 @@ public:
     const char* name() const override { return "burg-dag"; }
 
     void emit_function(basic_block_t *start) override {
-        fprintf(stderr, "=== BURG DAG Code Generation ===\n");
-
         // Phase 1: Emit each block using BURG DAG
         // (variable allocation happens during emit_expr when VAR_DECL is encountered)
         // Emit placeholder prologue first, patch stack size after all allocations
@@ -266,7 +264,6 @@ public:
             mf_->emit(leave);
         }
 
-        fprintf(stderr, "=== BURG DAG Code Generation done ===\n");
     }
 
     // Set MachineFunction for MInsn output
@@ -1881,8 +1878,6 @@ private:
             return emit_from_dag(dag);
         }
         // Fallback: direct emission (should be eliminated eventually)
-        fprintf(stderr, "[codegen_burg] WARNING: DAG match failed, using direct emission for %s\n",
-                anode_code_name(anode_code(expr)));
         return emit_direct(expr);
     }
 

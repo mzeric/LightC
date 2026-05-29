@@ -134,20 +134,73 @@ void StructType::layout() {
 void StructType::layout_struct() {
     int offset = 0;
     int max_align = 1;
+    int cur_bit_offset = 0;    // current bit position within current storage unit
+    int cur_storage_bits = 0;  // size of current storage unit in bits
+    int cur_unit_start = 0;    // byte offset of current storage unit start
+
+    // Flush the current bitfield group: advance offset past the used bytes
+    auto flush_bitfield = [&]() {
+        if (cur_bit_offset > 0) {
+            // Advance by the number of bytes actually used by bitfields
+            // from the unit start
+            int used_bytes = (cur_bit_offset + 7) / 8;
+            offset = cur_unit_start + used_bytes;
+            cur_bit_offset = 0;
+            cur_storage_bits = 0;
+        }
+    };
 
     for (auto &field : fields_) {
         if (!field.type || !field.type->is_complete()) continue;
 
-        int field_align = is_packed_ ? 1 : field.type->align();
-        if (field_align > max_align) max_align = field_align;
+        if (field.bit_width > 0) {
+            // Bitfield: pack into storage units
+            int storage_size = field.type->size();
+            if (storage_size <= 0) storage_size = 4;
+            int storage_bits = storage_size * 8;
+            int field_align = is_packed_ ? 1 : field.type->align();
+            if (field_align > max_align) max_align = field_align;
 
-        // Align offset
-        if (field.bit_offset < 0) {  // not a bitfield
+            // Check if this bitfield fits in current storage unit
+            if (cur_storage_bits > 0 && cur_storage_bits == storage_bits
+                && cur_bit_offset + field.bit_width <= storage_bits) {
+                // Fits: pack into current unit
+                field.offset = cur_unit_start;
+                field.bit_offset = cur_bit_offset;
+                cur_bit_offset += field.bit_width;
+            } else {
+                // Doesn't fit or first bitfield: start new storage unit
+                flush_bitfield();
+                // The storage unit must be naturally aligned. Find the
+                // start of the aligned storage unit containing current offset.
+                int unit_start = offset & ~(field_align - 1);
+                int bits_used = (offset - unit_start) * 8;
+                if (bits_used + field.bit_width > storage_bits) {
+                    // Doesn't fit in current unit, advance to next aligned unit
+                    unit_start = (offset + field_align - 1) & ~(field_align - 1);
+                    bits_used = 0;
+                }
+                field.offset = unit_start;
+                field.bit_offset = bits_used;
+                cur_unit_start = unit_start;
+                cur_bit_offset = bits_used + field.bit_width;
+                cur_storage_bits = storage_bits;
+            }
+        } else {
+            // Non-bitfield: flush any pending bitfield storage
+            flush_bitfield();
+
+            int field_align = is_packed_ ? 1 : field.type->align();
+            if (field_align > max_align) max_align = field_align;
+
             offset = (offset + field_align - 1) & ~(field_align - 1);
             field.offset = offset;
             offset += field.type->size();
         }
     }
+
+    // Flush final bitfield storage
+    flush_bitfield();
 
     // Pad to alignment
     offset = (offset + max_align - 1) & ~(max_align - 1);

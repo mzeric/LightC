@@ -280,8 +280,9 @@ const lightc::Type *get_field_type(anode base, anode field_name) {
 }
 
 // Get bitfield info for a field access. Returns bit_width (>0) if bitfield, 0 otherwise.
-static int get_field_bitwidth(anode base, anode field_name, bool &is_signed) {
+static int get_field_bitwidth(anode base, anode field_name, bool &is_signed, int *out_bit_offset = nullptr) {
     is_signed = false;
+    if (out_bit_offset) *out_bit_offset = 0;
     const char *fname = nullptr;
     if (field_name && ANODE_CODE(field_name) == IDENTIFIER_NODE)
         fname = IDENTIFIER_POINTER(field_name);
@@ -294,6 +295,7 @@ static int get_field_bitwidth(anode base, anode field_name, bool &is_signed) {
         if (fd && fd->bit_width > 0) {
             if (fd->type && fd->type->is_integer())
                 is_signed = !static_cast<const lightc::IntegerType*>(fd->type)->is_unsigned();
+            if (out_bit_offset) *out_bit_offset = fd->bit_offset;
             return fd->bit_width;
         }
     }
@@ -318,6 +320,53 @@ int get_arrow_offset(anode expr) {
         }
     }
     return 0;
+}
+
+// ── emit_bitfield_write: read-modify-write for bitfield store ────────
+// Given address, byte_offset, bit_offset, bit_width, and new value,
+// emit: old = load(addr+offset); merged = (old & ~mask) | (new << bit_offset); store(merged)
+static void emit_bitfield_write(anode addr, int byte_offset, int bit_offset,
+                                 int bit_width, anode new_val, anode_seq *pre) {
+    // Load storage unit as int
+    anode mem = build_stmt(MEM_REF, addr, make_int_cst(byte_offset));
+    mem->type = g_type_ctx->int_ty;
+    anode old = emit_tmp(mem, pre);
+
+    // Build field mask: ((1 << bw) - 1) << bit_offset
+    int64_t field_mask = ((1LL << bit_width) - 1) << bit_offset;
+
+    // Clear old bits: old & ~field_mask
+    anode clear_mask = make_int_cst(~field_mask);
+    anode cleared = build_stmt(BIT_AND_EXPR, old, clear_mask);
+    cleared->type = g_type_ctx->int_ty;
+    anode cleared_tmp = emit_tmp(cleared, pre);
+
+    // Mask new value to bit_width bits
+    anode val_mask = make_int_cst((1LL << bit_width) - 1);
+    anode masked_val = build_stmt(BIT_AND_EXPR, new_val, val_mask);
+    masked_val->type = g_type_ctx->int_ty;
+    anode masked_tmp = emit_tmp(masked_val, pre);
+
+    // Shift new value to position
+    anode shifted = masked_tmp;
+    if (bit_offset > 0) {
+        anode sh_amt = make_int_cst(bit_offset);
+        anode lsh = build_stmt(LSHIFT_EXPR, masked_tmp, sh_amt);
+        lsh->type = g_type_ctx->int_ty;
+        shifted = emit_tmp(lsh, pre);
+    }
+
+    // Merge: cleared | shifted
+    anode merged = build_stmt(BIT_IOR_EXPR, cleared_tmp, shifted);
+    merged->type = g_type_ctx->int_ty;
+    anode merged_tmp = emit_tmp(merged, pre);
+
+    // Store back
+    anode store_mem = build_stmt(MEM_REF, addr, make_int_cst(byte_offset));
+    store_mem->type = g_type_ctx->int_ty;
+    anode store = build_stmt(MODIFY_EXPR, store_mem, merged_tmp);
+    store->type = g_type_ctx->int_ty;
+    lower_and_add(store, pre);
 }
 
 // ── emit_tmp: create temp, assign, return temp ───────────────────────
@@ -522,19 +571,29 @@ anode lower_rvalue(anode expr, anode_seq *pre) {
         anode addr = lower_address(base, pre);
         int offset = get_field_offset(base, field_name);
         bool bf_signed = false;
-        int bf_width = get_field_bitwidth(base, field_name, bf_signed);
+        int bf_bit_offset = 0;
+        int bf_width = get_field_bitwidth(base, field_name, bf_signed, &bf_bit_offset);
         anode mem = build_stmt(MEM_REF, addr, make_int_cst(offset));
         mem->type = get_field_type(base, field_name);
         if (!mem->type) mem->type = expr->type;
 
-        if (bf_width > 0 && bf_width < 32) {
+        if (bf_width > 0 && bf_width < 64) {
             // Load the storage unit as int
             mem->type = g_type_ctx->int_ty;
             anode loaded = emit_tmp(mem, pre);
 
+            // Shift right by bit_offset to position the field at bit 0
+            anode shifted = loaded;
+            if (bf_bit_offset > 0) {
+                anode sh_amt = make_int_cst(bf_bit_offset);
+                anode rsh = build_stmt(RSHIFT_EXPR, loaded, sh_amt);
+                rsh->type = g_type_ctx->int_ty;
+                shifted = emit_tmp(rsh, pre);
+            }
+
             // Mask to extract bitfield bits: value & ((1 << bw) - 1)
             anode mask_val = make_int_cst((1LL << bf_width) - 1);
-            anode mask = build_stmt(BIT_AND_EXPR, loaded, mask_val);
+            anode mask = build_stmt(BIT_AND_EXPR, shifted, mask_val);
             mask->type = g_type_ctx->int_ty;
             anode masked = emit_tmp(mask, pre);
 
@@ -557,9 +616,57 @@ anode lower_rvalue(anode expr, anode_seq *pre) {
     }
     case ARROW_EXPR: {
         anode ptr = lower_rvalue(ANODE_OPERAND(expr, 0), pre);
+        anode field_name = ANODE_OPERAND(expr, 1);
         int offset = get_arrow_offset(expr);
         anode mem = build_stmt(MEM_REF, ptr, make_int_cst(offset));
         mem->type = expr->type;
+
+        // Check for bitfield
+        const char *fname = nullptr;
+        if (field_name && ANODE_CODE(field_name) == IDENTIFIER_NODE)
+            fname = IDENTIFIER_POINTER(field_name);
+        if (fname) {
+            const lightc::Type *bty = ANODE_OPERAND(expr, 0)->type;
+            if (!bty) bty = resolve_node_type(ANODE_OPERAND(expr, 0));
+            if (bty && bty->is_pointer()) {
+                auto *pt = static_cast<const lightc::PointerType*>(bty);
+                if (pt->pointee() && pt->pointee()->is_aggregate()) {
+                    auto *st = static_cast<const lightc::StructType*>(pt->pointee());
+                    auto *fd = st->find_field(fname);
+                    if (fd && fd->bit_width > 0 && fd->bit_width < 64) {
+                        bool bf_signed = fd->type && fd->type->is_integer()
+                            && !static_cast<const lightc::IntegerType*>(fd->type)->is_unsigned();
+                        mem->type = g_type_ctx->int_ty;
+                        anode loaded = emit_tmp(mem, pre);
+
+                        anode shifted = loaded;
+                        if (fd->bit_offset > 0) {
+                            anode sh_amt = make_int_cst(fd->bit_offset);
+                            anode rsh = build_stmt(RSHIFT_EXPR, loaded, sh_amt);
+                            rsh->type = g_type_ctx->int_ty;
+                            shifted = emit_tmp(rsh, pre);
+                        }
+
+                        anode mask_val = make_int_cst((1LL << fd->bit_width) - 1);
+                        anode mask = build_stmt(BIT_AND_EXPR, shifted, mask_val);
+                        mask->type = g_type_ctx->int_ty;
+                        anode masked = emit_tmp(mask, pre);
+
+                        if (bf_signed) {
+                            int shift = 32 - fd->bit_width;
+                            anode sh_amt = make_int_cst(shift);
+                            anode lsh = build_stmt(LSHIFT_EXPR, masked, sh_amt);
+                            lsh->type = g_type_ctx->int_ty;
+                            anode lsh_result = emit_tmp(lsh, pre);
+                            anode rsh = build_stmt(RSHIFT_EXPR, lsh_result, sh_amt);
+                            rsh->type = g_type_ctx->int_ty;
+                            return emit_tmp(rsh, pre);
+                        }
+                        return masked;
+                    }
+                }
+            }
+        }
         return mem;
     }
     case ADDR_EXPR: {
@@ -600,6 +707,26 @@ anode lower_rvalue(anode expr, anode_seq *pre) {
         int arith_code = (ANODE_CODE(expr) == POSTDECREMENT_EXPR) ? MINUS_EXPR : PLUS_EXPR;
         anode lvalue = ANODE_OPERAND(expr, 0);
         anode rhs = ANODE_OPERAND(expr, 1);
+        // Bitfield increment/decrement
+        if (lvalue && ANODE_CODE(lvalue) == COMPONENT_REF) {
+            anode base = ANODE_OPERAND(lvalue, 0);
+            anode field_name = ANODE_OPERAND(lvalue, 1);
+            bool bf_signed = false;
+            int bf_bit_offset = 0;
+            int bf_width = get_field_bitwidth(base, field_name, bf_signed, &bf_bit_offset);
+            if (bf_width > 0 && bf_width < 64) {
+                // Read old value via COMPONENT_REF rvalue (handles bitfield extraction)
+                anode old_rvalue = lower_rvalue(lvalue, pre);
+                anode tmp = emit_tmp(old_rvalue, pre);
+                anode new_val = build_stmt(arith_code, tmp, rhs);
+                new_val->type = tmp->type;
+                new_val = emit_tmp(new_val, pre);
+                anode addr = lower_address(base, pre);
+                int byte_offset = get_field_offset(base, field_name);
+                emit_bitfield_write(addr, byte_offset, bf_bit_offset, bf_width, new_val, pre);
+                return tmp;
+            }
+        }
         anode norm_lval = normalize_lhs(lvalue, pre);
         anode old_val = lower_rvalue(norm_lval, pre);
         anode tmp = emit_tmp(old_val, pre);
@@ -616,6 +743,24 @@ anode lower_rvalue(anode expr, anode_seq *pre) {
         int arith_code = (ANODE_CODE(expr) == PREDECREMENT_EXPR) ? MINUS_EXPR : PLUS_EXPR;
         anode lvalue = ANODE_OPERAND(expr, 0);
         anode rhs = ANODE_OPERAND(expr, 1);
+        // Bitfield increment/decrement
+        if (lvalue && ANODE_CODE(lvalue) == COMPONENT_REF) {
+            anode base = ANODE_OPERAND(lvalue, 0);
+            anode field_name = ANODE_OPERAND(lvalue, 1);
+            bool bf_signed = false;
+            int bf_bit_offset = 0;
+            int bf_width = get_field_bitwidth(base, field_name, bf_signed, &bf_bit_offset);
+            if (bf_width > 0 && bf_width < 64) {
+                anode old_rvalue = lower_rvalue(lvalue, pre);
+                anode new_val = build_stmt(arith_code, old_rvalue, rhs);
+                new_val->type = old_rvalue->type;
+                new_val = emit_tmp(new_val, pre);
+                anode addr = lower_address(base, pre);
+                int byte_offset = get_field_offset(base, field_name);
+                emit_bitfield_write(addr, byte_offset, bf_bit_offset, bf_width, new_val, pre);
+                return new_val;
+            }
+        }
         anode norm_lval = normalize_lhs(lvalue, pre);
         anode old_val = lower_rvalue(norm_lval, pre);
         anode new_val = build_stmt(arith_code, old_val, rhs);
@@ -629,6 +774,21 @@ anode lower_rvalue(anode expr, anode_seq *pre) {
     case MODIFY_EXPR: {
         anode lhs = ANODE_OPERAND(expr, 0);
         anode rhs = ANODE_OPERAND(expr, 1);
+        // Check for bitfield write
+        if (lhs && ANODE_CODE(lhs) == COMPONENT_REF) {
+            anode base = ANODE_OPERAND(lhs, 0);
+            anode field_name = ANODE_OPERAND(lhs, 1);
+            bool bf_signed = false;
+            int bf_bit_offset = 0;
+            int bf_width = get_field_bitwidth(base, field_name, bf_signed, &bf_bit_offset);
+            if (bf_width > 0 && bf_width < 64) {
+                anode addr = lower_address(base, pre);
+                int byte_offset = get_field_offset(base, field_name);
+                anode norm_rhs = lower_rvalue(rhs, pre);
+                emit_bitfield_write(addr, byte_offset, bf_bit_offset, bf_width, norm_rhs, pre);
+                return norm_rhs;
+            }
+        }
         anode norm_lhs = normalize_lhs(lhs, pre);
         anode norm_rhs = lower_rvalue(rhs, pre);
         int code = ANODE_CODE(expr);
@@ -836,6 +996,48 @@ void lower_assign(anode stmt, anode_seq *pre) {
     anode lhs = ANODE_OPERAND(stmt, 0);
     anode rhs = ANODE_OPERAND(stmt, 1);
 
+    // Check for bitfield write: lhs is COMPONENT_REF with bitfield field
+    if (lhs && ANODE_CODE(lhs) == COMPONENT_REF) {
+        anode base = ANODE_OPERAND(lhs, 0);
+        anode field_name = ANODE_OPERAND(lhs, 1);
+        bool bf_signed = false;
+        int bf_bit_offset = 0;
+        int bf_width = get_field_bitwidth(base, field_name, bf_signed, &bf_bit_offset);
+        if (bf_width > 0 && bf_width < 64) {
+            anode addr = lower_address(base, pre);
+            int byte_offset = get_field_offset(base, field_name);
+            anode norm_rhs = lower_rvalue(rhs, pre);
+            emit_bitfield_write(addr, byte_offset, bf_bit_offset, bf_width, norm_rhs, pre);
+            return;
+        }
+    }
+    // Check for bitfield write via ARROW_EXPR (ptr->field)
+    if (lhs && ANODE_CODE(lhs) == ARROW_EXPR) {
+        anode ptr = ANODE_OPERAND(lhs, 0);
+        anode field_name = ANODE_OPERAND(lhs, 1);
+        const char *fname = nullptr;
+        if (field_name && ANODE_CODE(field_name) == IDENTIFIER_NODE)
+            fname = IDENTIFIER_POINTER(field_name);
+        if (fname) {
+            const lightc::Type *bty = ptr->type;
+            if (!bty) bty = resolve_node_type(ptr);
+            if (bty && bty->is_pointer()) {
+                auto *pt = static_cast<const lightc::PointerType*>(bty);
+                if (pt->pointee() && pt->pointee()->is_aggregate()) {
+                    auto *st = static_cast<const lightc::StructType*>(pt->pointee());
+                    auto *fd = st->find_field(fname);
+                    if (fd && fd->bit_width > 0 && fd->bit_width < 64) {
+                        anode addr = lower_rvalue(ptr, pre);
+                        anode norm_rhs = lower_rvalue(rhs, pre);
+                        emit_bitfield_write(addr, fd->offset, fd->bit_offset,
+                                            fd->bit_width, norm_rhs, pre);
+                        return;
+                    }
+                }
+            }
+        }
+    }
+
     anode norm_lhs = normalize_lhs(lhs, pre);
     anode norm_rhs = lower_rvalue(rhs, pre);
 
@@ -863,7 +1065,8 @@ static void lower_constructor_init(anode var, anode ctor, anode_seq *pre) {
             anode val = ANODE_VALUE(el);
             if (!val) continue;
 
-            if (ANODE_CODE(val) == CONSTRUCTOR && elem_ty && elem_ty->is_array()) {
+            if (ANODE_CODE(val) == CONSTRUCTOR && elem_ty &&
+                (elem_ty->is_array() || elem_ty->is_aggregate())) {
                 anode idx_cst = make_int_cst(idx);
                 anode offset = build_stmt(MULT_EXPR, idx_cst, make_int_cst(elem_size));
                 offset->type = g_type_ctx ? g_type_ctx->int_ty : nullptr;
@@ -933,6 +1136,25 @@ static void lower_constructor_init(anode var, anode ctor, anode_seq *pre) {
         else
             base_addr = build_addr_expr(var);
 
+        // Check if struct has any bitfield fields — if so, zero-initialize
+        // the struct storage first so RMW init doesn't read garbage
+        bool has_bitfield = false;
+        for (auto &f : st->fields()) {
+            if (f.bit_width > 0) { has_bitfield = true; break; }
+        }
+        if (has_bitfield) {
+            int sz = st->size();
+            if (sz <= 0) sz = 4;
+            // Zero the storage by storing 0 to each 4-byte word
+            for (int off = 0; off < sz; off += 4) {
+                anode mem = build_stmt(MEM_REF, base_addr, make_int_cst(off));
+                mem->type = g_type_ctx->int_ty;
+                anode zero_store = build_stmt(INIT_EXPR, mem, make_zero());
+                zero_store->type = g_type_ctx->int_ty;
+                lower_and_add(zero_store, pre);
+            }
+        }
+
         int idx = 0;
         for (anode el = init_list; el; el = ANODE_CHAIN(el), idx++) {
             anode val = ANODE_VALUE(el);
@@ -958,6 +1180,11 @@ static void lower_constructor_init(anode var, anode ctor, anode_seq *pre) {
                 anode sub_var = build_stmt(MEM_REF, addr, make_zero());
                 sub_var->type = fld_ty;
                 lower_constructor_init(sub_var, val, pre);
+            } else if (fld.bit_width > 0 && fld.bit_width < 64) {
+                // Bitfield initializer: use RMW
+                anode rval = lower_rvalue(val, pre);
+                emit_bitfield_write(base_addr, fld_offset, fld.bit_offset,
+                                    fld.bit_width, rval, pre);
             } else {
                 anode rval = lower_rvalue(val, pre);
 
@@ -1094,6 +1321,26 @@ void lower_self_mod_expr(anode expr, anode_seq *pre) {
 
     anode lvalue = ANODE_OPERAND(expr, 0);
     anode rhs = ANODE_OPERAND(expr, 1);
+
+    // Bitfield increment/decrement
+    if (lvalue && ANODE_CODE(lvalue) == COMPONENT_REF) {
+        anode base = ANODE_OPERAND(lvalue, 0);
+        anode field_name = ANODE_OPERAND(lvalue, 1);
+        bool bf_signed = false;
+        int bf_bit_offset = 0;
+        int bf_width = get_field_bitwidth(base, field_name, bf_signed, &bf_bit_offset);
+        if (bf_width > 0 && bf_width < 64) {
+            anode addr = lower_address(base, pre);
+            int byte_offset = get_field_offset(base, field_name);
+            anode old_rvalue = lower_rvalue(lvalue, pre);
+            anode tmp = emit_tmp(old_rvalue, pre);
+            anode new_val = build_stmt(arith_code, tmp, rhs);
+            new_val->type = tmp->type;
+            new_val = emit_tmp(new_val, pre);
+            emit_bitfield_write(addr, byte_offset, bf_bit_offset, bf_width, new_val, pre);
+            return;
+        }
+    }
 
     anode norm_lval = normalize_lhs(lvalue, pre);
 
