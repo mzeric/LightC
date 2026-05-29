@@ -90,8 +90,9 @@ void TypeBuilder::add_struct_field(const lightc::Type *spec_type, anode declarat
         lightc::FieldDecl fd;
         int bw = 0;
         if (ANODE_CODE(d) == DECL_STMT) d = ANODE_OPERAND(d, 0);
+        anode_decl *decl = nullptr;
         if (d && ANODE_CODE(d) == VAR_DECL) {
-            anode_decl *decl = (anode_decl*)d;
+            decl = (anode_decl*)d;
             bw = decl->bitfield_width;
         }
         if (ANODE_CODE(d) == IDENTIFIER_NODE)
@@ -100,7 +101,20 @@ void TypeBuilder::add_struct_field(const lightc::Type *spec_type, anode declarat
             fd.name = IDENTIFIER_POINTER(((anode_decl*)d)->name);
         else
             fd.name = "";
-        fd.type = spec_type;
+
+        // Build the actual field type considering array dimensions and pointer depth
+        const lightc::Type *field_type = spec_type;
+        if (decl) {
+            // Apply pointer indirections
+            for (int p = 0; p < decl->pointer_depth; p++)
+                field_type = g_type_ctx->get_pointer_type(field_type);
+            // Apply array dimension (if any)
+            if (decl->array_length > 0)
+                field_type = g_type_ctx->get_array_type(field_type, decl->array_length);
+            else if (decl->array_length == -1)
+                field_type = g_type_ctx->get_array_type(field_type, 0);  // incomplete
+        }
+        fd.type = field_type;
         fd.offset = 0;
         if (bw > 0) {
             fd.bit_width = bw;
