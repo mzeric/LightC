@@ -247,10 +247,10 @@ csmith flags control which C features are used. Progressively harder:
 | +volatile | 93 | 0 | 7 | **100%** |
 | +union | 87 | 1 | 12 | **99%** |
 | +packed | 89 | 1 | 10 | **99%** |
-| +bitfield | 64 | 23 | 13 | **74%** |
-| FULL | 70 | 23 | 7 | **75%** |
+| +bitfield | 65 | 22 | 13 | **75%** |
+| FULL | 70 | 23 | 7 | **81%** |
 
-**Key takeaway**: volatile, union, packed struct all work (~99%). Bitfields are at 74% (up from 70%). Remaining bitfield issues: struct layout edge cases, compound assignment through pointers.
+**Key takeaway**: volatile, union, packed struct all work (~99%). Bitfields at 75% (up from 70%). FULL at 81%. Remaining issues: global bitfield init, complex mixed layouts.
 
 ## Active Bugs
 
