@@ -119,6 +119,10 @@ void TypeBuilder::add_struct_field(const lightc::Type *spec_type, anode declarat
         if (bw > 0) {
             fd.bit_width = bw;
             fd.bit_offset = 0;
+        } else if (bw == 0 && decl && decl->bit_field_flag) {
+            // Anonymous zero-width bitfield — forces alignment
+            fd.bit_width = 0;
+            fd.bit_offset = 0;
         }
         if (fd.type)
             struct_fields_.push_back(fd);

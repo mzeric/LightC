@@ -1008,7 +1008,20 @@ struct_declarator_list
 
 struct_declarator
 	: declarator
-	| ':' constant_expression { $$ = NULL; /* unnamed bitfield, skip */ }
+	| ':' constant_expression {
+			/* Anonymous bitfield — create a dummy VAR_DECL to carry the width */
+			extern anode build_decl(enum anode_code, anode, const lightc::Type*);
+			anode_decl *t = new anode_decl();
+			ANODE_CODE(t) = VAR_DECL;
+			t->bit_field_flag = 1;
+			t->name = NULL;
+			anode ce = $2;
+			while (ce && ANODE_CODE(ce) == CONVERT_EXPR)
+				ce = ANODE_OPERAND(ce, 0);
+			if (ce && ANODE_CODE(ce) == INTEGER_CST)
+				t->bitfield_width = (int)((anode_int_cst*)ce)->int_cst;
+			$$ = build_stmt(DECL_STMT, (anode)t);
+		}
 	| declarator ':' constant_expression {
 		/* Mark declarator as a bitfield with the given width */
 		anode d = $1;

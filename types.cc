@@ -153,6 +153,17 @@ void StructType::layout_struct() {
     for (auto &field : fields_) {
         if (!field.type || !field.type->is_complete()) continue;
 
+        if (field.bit_width == 0 && field.bit_offset == 0) {
+            // Anonymous zero-width bitfield: force flush to next storage unit boundary
+            flush_bitfield();
+            // Align to the storage unit boundary for this type
+            if (field.type) {
+                int align = is_packed_ ? 1 : field.type->align();
+                offset = (offset + align - 1) & ~(align - 1);
+            }
+            continue;
+        }
+
         if (field.bit_width > 0) {
             // Bitfield: pack into storage units
             int storage_size = field.type->size();
