@@ -48,13 +48,51 @@ static void parse_int_suffix(const char *text) {
 char line_buf[LINE_LEN+1];
 int line_len = 0;
 
+// Track #pragma pack(...) state. csmith wraps packed structs with
+// #pragma pack(push) ... #pragma pack(1) ... #pragma pack(pop).
+// A nonzero g_pragma_pack means subsequent struct definitions are packed.
+int g_pragma_pack = 0;
+#define PRAGMA_STACK_MAX 32
+static int g_pragma_pack_stack[PRAGMA_STACK_MAX];
+static int g_pragma_pack_sp = 0;
+
+extern "C" int get_pragma_pack(void) { return g_pragma_pack; }
+
+static void handle_pragma(const char *text) {
+    // Look for "pragma pack"
+    const char *p = strstr(text, "pragma");
+    if (!p) return;
+    p += 6;
+    while (*p == ' ' || *p == '\t') p++;
+    if (strncmp(p, "pack", 4) != 0) return;
+    p += 4;
+    while (*p == ' ' || *p == '\t') p++;
+    if (*p != '(') return;
+    p++;
+    while (*p == ' ' || *p == '\t') p++;
+    if (strncmp(p, "push", 4) == 0) {
+        if (g_pragma_pack_sp < PRAGMA_STACK_MAX)
+            g_pragma_pack_stack[g_pragma_pack_sp++] = g_pragma_pack;
+        p += 4;
+        while (*p == ' ' || *p == '\t' || *p == ',') p++;
+        if (*p >= '0' && *p <= '9') g_pragma_pack = atoi(p);
+    } else if (strncmp(p, "pop", 3) == 0) {
+        if (g_pragma_pack_sp > 0) g_pragma_pack = g_pragma_pack_stack[--g_pragma_pack_sp];
+        else g_pragma_pack = 0;
+    } else if (*p >= '0' && *p <= '9') {
+        g_pragma_pack = atoi(p);
+    } else if (*p == ')') {
+        g_pragma_pack = 0;
+    }
+}
+
 %}
 
 %%
 "/*"                    { comment(); }
 "//"[^\n]*              { /* consume //-comment */ }
 
-"#"[^\n]*                { count(); /* skip preprocessor directives */ }
+"#"[^\n]*                { count(); handle_pragma(yytext); /* skip preprocessor directives */ }
 
 
 "__asm"                 { count(); return(ASM); }

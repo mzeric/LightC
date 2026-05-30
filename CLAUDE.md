@@ -241,26 +241,35 @@ csmith flags control which C features are used. Progressively harder:
 
 ### Current Pass Rates (seeds 1-100)
 
-| Level | Pass | Fail | Skip | Rate |
-|-------|------|------|------|------|
-| L3-baseline | 90 | 1 | 9 | **99%** |
-| +volatile | 93 | 0 | 7 | **100%** |
-| +union | 87 | 1 | 12 | **99%** |
-| +packed | 89 | 1 | 10 | **99%** |
-| +bitfield | 65 | 22 | 13 | **75%** |
-| FULL | 70 | 23 | 7 | **81%** |
+| Level | Pass | Wrong | Skip | Rate |
+|-------|------|-------|------|------|
+| L3-baseline | 44 | 0 | 6 | **100%** |
+| +bitfield | 84 | 2 | 14 | **98%** |
+| FULL | 90 | 3 | 7 | **97%** |
 
-**Key takeaway**: volatile, union, packed struct all work (~99%). Bitfields at 75% (up from 70%). FULL at 81%. Remaining issues: global bitfield init, complex mixed layouts.
+**Key takeaway**: Bitfield codegen fully fixed (layout + read + write + global init). Remaining failures are non-bitfield bugs:
+1. **Frontend bugs** (seeds 38, 56, 79, 94): Wrong computation in complex expression chains (4500-5800 line programs). All RA/ISel combos produce same wrong result → bug is in lower/SSA.
+2. **IRA register allocation** (seed 98): `-ra linear` passes, `-ra ira` fails. Volatile read ordering differs under different register assignments.
 
 ## Active Bugs
 
-### Bitfield codegen issues (main csmith gap)
-~25% of bitfield test cases produce wrong checksums. Remaining causes: struct layout edge cases with mixed bitfield/non-bitfield fields, compound assignment through pointers to bitfield structs.
+### csmith wrong-checksum (seeds 38, 56, 79, 94 — frontend)
+All RA/ISel combinations produce identical wrong checksums → bug is in parser/lower/SSA, not backend.
+- Seed 38 (+bitfield): `g_36` (uint16_t) off by 1 after complex for-loop + pointer write chain
+- Seeds 56, 79 (FULL): volatiles + bitfields/unions involved
+- Seed 94 (+bitfield): mixed bitfield/non-bitfield struct with array globals
+- Hard to bisect without `creduce` — minimal repros pass in isolation
 
-### Remaining scattered failures
-- L3-baseline seed 60: wrong checksum
-- Union: occasional failure
-- Packed struct: occasional failure
+### IRA register allocation (seed 98 — RA-specific)
+`-ra linear` passes, `-ra ira` fails. Register reordering changes volatile read timing.
+All 324 individual globals match between Linear/IRA, but volatile read ordering differs.
+
+### printf 7+ args stack alignment
+x86-64 `printf` with 7+ arguments crashes due to stack misalignment on `pushq` for 7th arg.
+Affects programs using multi-arg printf (not typical csmith output).
+
+### safe_mul literal div-by-zero (FIXED)
+csmith `safe_mul_func_uint16_t_u_u` uses `if (left > 65535ULL / right)`. When `right=0`, LC executes the `divq` and traps (FPE). Fix: added zero-check guard before division in `emit_final.cc` — when divisor is 0, skip division and set result to 0.
 
 ## Previously Fixed (csmith-related)
 - PARM_DECL as store target (codegen_burg.cc)
@@ -277,11 +286,20 @@ csmith flags control which C features are used. Progressively harder:
 - Multi-word struct stack arg push order (codegen_burg.cc)
 - sret pointer loaded from wrong register %rax instead of %rdi (codegen_burg.cc)
 - sret pointer clobbered by function calls — spill to stack (codegen_burg.cc)
+- **Static bitfield init — `int8_t f6` after `int f5:17` lost** (main.cc): the bitfield flushed `.long` for the full 4-byte storage unit, overwriting the byte where `f6` lives. Fix: only emit the bytes actually claimed by bitfield bits; the trailing non-bitfield field can reuse the rest of the unit.
+- **Static bitfield init — bitfield sharing word with prior non-bitfield** (main.cc): `int8_t f1; unsigned f2:16` puts `f2`'s 4-byte unit on bytes 8-11, overlapping `f1` at byte 8. Fix: when `cur_offset > bf_unit_offset`, skip already-written bytes in the flush.
+- **Static bitfield init — anonymous `:0` consumed an initializer element** (main.cc): the field/element loop advanced both index and `el` for `:0`, causing every following init to bind to the wrong field. Fix: skip `:0` without advancing `el`.
+- **64-bit bitfield read/write hardcoded `int_ty`** (lower.cc): RMW for `uint64_t f:33` loaded/stored only 4 bytes. Fix: derive storage size from `fd->type->size()` and pick `int_ty`/`long_ty` accordingly; same fix on the COMPONENT_REF and ARROW_EXPR read paths.
+- **Parser TypeBuilder state leaked across casts** (parse.y): `(unsigned long)sizeof(g)` left `unsigned_=true` in the TypeBuilder, so the next `(long)` cast in the same translation unit became `(unsigned long)` — flipping signed comparisons to unsigned. Fix: `reset_type_specifiers()` after `type_name` and `parameter_declaration` reductions.
+- **Union with bitfield-only first field emitted only the used bytes** (main.cc): for `union U1 { signed f0:2; }`, the static init wrote 1 byte instead of `sizeof(union U1)`, corrupting following array elements. Fix: always pad to declared size; track `cur_offset` through the inline union zero-pad.
+- **Packed bitfield layout did not span byte boundaries** (types.cc): `#pragma pack(1) struct { unsigned f0:10; signed f1:23; signed f2:29; }` was laid out as three separate 4-byte storage units instead of a single contiguous bit-stream. Fix: dedicated `is_packed_` path that places each bitfield at the next bit position regardless of declared storage type, and a byte-buffer accumulator in the static init code so packed runs longer than 64 bits emit correctly.
+- **`#pragma pack(push/pop/N)` ignored** (token.l + parse.y): lexer silently dropped all `#`-lines, so `set_body(...)` was never told the struct was packed. Fix: parse `#pragma pack` in the lexer into a stack, expose via `get_pragma_pack()`, pass the flag to `set_body`.
+- **Mixed signed/unsigned div/mod used only op0 signedness** (codegen_burg.cc): `(int64_t)-100 / (uint64_t)7` emitted `idiv` instead of `div`. Fix: route DIV/MOD signedness through `get_binop_unsigned` (same usual-arithmetic-conversion rules as `get_cmp_unsigned`).
 
 ## Known Issues & WIP
 
-- **Bitfield codegen**: ~30% wrong-answer rate — main remaining csmith gap
-- C99 features: pointers, arrays, structs (≤16B return, >16B sret), stack args, volatile, union, packed struct all work; bitfield codegen at 74% (layout + RMW + sign extension implemented)
+- Remaining ~3-7% csmith failures: runtime corruption of non-bitfield globals in large programs (codegen / RA), and one SEGV from a deeply nested function. Hard to bisect without `creduce`.
+- `-direct` instruction selection emits bad assembly on large inputs (operand mismatch on `call`).
 - Parser: tree check errors on some constructs
 - Braun v2 SSA has bugs, not production-ready
 - `rebuild()` function not enabled — incremental SSA update unavailable

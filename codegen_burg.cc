@@ -570,6 +570,13 @@ private:
         return true;
     }
 
+    // Same C usual-arithmetic-conversion rules as get_cmp_unsigned, but for
+    // binary operators (/, %, etc.) that need to pick signed vs unsigned
+    // semantics based on the COMMON type, not just op0.
+    bool get_binop_unsigned(anode bin_expr) {
+        return get_cmp_unsigned(bin_expr);
+    }
+
     bool is_type_unsigned(anode expr) {
         if (!expr || !expr->type) return false;
         if (expr->type->is_integer()) {
@@ -2061,7 +2068,7 @@ private:
             insn.is_fp = is_fp;
             insn.is_double = is_fp && is_double_expr(node->ir_node);
             insn.op_size = get_op_size(node->ir_node);
-            insn.is_unsigned = is_type_unsigned(ANODE_OPERAND(node->ir_node, 0));
+            insn.is_unsigned = get_binop_unsigned(node->ir_node);
             mf_->emit(insn);
             return vd;
         }
@@ -2073,7 +2080,7 @@ private:
             insn.vs[0] = vleft;
             insn.vs[1] = vright;
             insn.op_size = get_op_size(node->ir_node);
-            insn.is_unsigned = is_type_unsigned(ANODE_OPERAND(node->ir_node, 0));
+            insn.is_unsigned = get_binop_unsigned(node->ir_node);
             mf_->emit(insn);
             return vd;
         }
@@ -2736,7 +2743,7 @@ private:
             insn.is_fp = is_fp;
             insn.is_double = is_fp && is_double_expr(expr);
             insn.op_size = get_op_size(expr);
-            insn.is_unsigned = is_type_unsigned(ANODE_OPERAND(expr, 0));
+            insn.is_unsigned = get_binop_unsigned(expr);
             mf_->emit(insn);
             return vd;
         }

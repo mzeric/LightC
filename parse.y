@@ -26,6 +26,7 @@ typedef anode ast_node;
 using namespace std;
 
 extern "C" int yylex(void);
+extern "C" int get_pragma_pack(void);
 
 static int parameter_list_num = 0;
 static const char* current_func_name = "main";
@@ -951,16 +952,18 @@ struct_or_union_specifier
 		// struct NAME { fields... } — create StructType with body
 		const char *name = $2;
 		bool is_union = ($1 == UNION);
+		bool packed = get_pragma_pack() != 0;
 		const lightc::StructType *st = g_type_ctx->get_struct_type(name, is_union);
-		const_cast<lightc::StructType*>(st)->set_body(g_type_builder->struct_fields());
+		const_cast<lightc::StructType*>(st)->set_body(g_type_builder->struct_fields(), packed);
 		$$ = st;
 		free((void*)name);
 	}
 	| struct_or_union LEFT_BRACE { g_type_builder->begin_struct(); } struct_declaration_list RIGHT_BRACE {
 		// anonymous struct
 		bool is_union = ($1 == UNION);
+		bool packed = get_pragma_pack() != 0;
 		const lightc::StructType *st = g_type_ctx->get_struct_type("", is_union);
-		const_cast<lightc::StructType*>(st)->set_body(g_type_builder->struct_fields());
+		const_cast<lightc::StructType*>(st)->set_body(g_type_builder->struct_fields(), packed);
 		$$ = st;
 	}
 	| struct_or_union IDENTIFIER {
@@ -1328,6 +1331,7 @@ parameter_declaration
 	: declaration_specifiers declarator{
 		$$ = build_parm_decl($1, $2);
 		check("参数");// 类型 + 变量
+		reset_type_specifiers();
 	}
 	| declaration_specifiers abstract_declarator {
 		// Unnamed parameter with abstract declarator
@@ -1335,8 +1339,9 @@ parameter_declaration
 		d->code = PARM_DECL;
 		d->type = $1;
 		$$ = d;
+		reset_type_specifiers();
 	}
-	| declaration_specifiers { $$ = NULL; }
+	| declaration_specifiers { $$ = NULL; reset_type_specifiers(); }
 	;
 
 identifier_list
@@ -1345,12 +1350,13 @@ identifier_list
 	;
 
 type_name /* 去掉变量的声明，仅剩下类型信息 */
-	: specifier_qualifier_list { $$ = $1; }
+	: specifier_qualifier_list { $$ = $1; reset_type_specifiers(); }
 	| specifier_qualifier_list abstract_declarator {
 		const lightc::Type *ty = $1;
 		for (int i = 0; i < $2; i++)
 			ty = g_type_ctx->get_pointer_type(ty);
 		$$ = ty;
+		reset_type_specifiers();
 	}
 	;
 

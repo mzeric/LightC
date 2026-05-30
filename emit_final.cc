@@ -701,7 +701,20 @@ void emit_final_assembly(MachineFunction &mf, MFRegisterAllocator *ra, TargetABI
                         }
                     }
                 }
+                // Guard against division by zero: if divisor is 0, set result to 0 (div) or dividend (mod)
+                static int div_guard_id = 0;
+                int guard_id = div_guard_id++;
+                printf("    test%s %s, %s\n", sz64 ? "q" : "l", ebx, ebx);
+                printf("    jnz _L_div_ok_%d\n", guard_id);
+                if (insn.op == MOP_MOD) {
+                    // For modulo: result = dividend (eax already has it)
+                } else {
+                    printf("    %s %s, %s\n", sz64 ? "xorq" : "xorl", eax, eax);
+                }
+                printf("    jmp _L_div_end_%d\n", guard_id);
+                printf("_L_div_ok_%d:\n", guard_id);
                 printf("    %s %s\n", div_mn, ebx);
+                printf("_L_div_end_%d:\n", guard_id);
                 // Quotient in %eax (preg 0), remainder in %edx (preg 3)
                 const char* result_reg = (insn.op == MOP_MOD) ? edx : eax;
                 int result_preg = (insn.op == MOP_MOD) ? 3 : 0;

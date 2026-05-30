@@ -108,51 +108,122 @@ static void emit_global_init_value(anode init, const lightc::Type *ty, int &str_
             int cur_offset = 0;
             bool is_union = st->is_union();
             if (is_union) cur_offset = 0;
-            for (anode el = elems; el; el = ANODE_CHAIN(el), idx++) {
-                if (idx >= (int)fields.size()) break;
-                auto &fld = fields[idx];
-                // For unions, all fields start at offset 0
-                if (!is_union && fld.offset > cur_offset)
-                    printf("    .zero %d\n", fld.offset - cur_offset);
-                anode val = ANODE_VALUE(el);
-                // For bitfields, truncate init value to bit width
-                if (fld.bit_width > 0 && val &&
-                    (ANODE_CODE(val) == INTEGER_CST ||
-                     (ANODE_CODE(val) == NEGATE_EXPR && ANODE_OPERAND(val, 0) &&
-                      ANODE_CODE(ANODE_OPERAND(val, 0)) == INTEGER_CST))) {
-                    long long ival;
-                    if (ANODE_CODE(val) == INTEGER_CST)
-                        ival = (long long)((anode_int_cst*)val)->int_cst;
-                    else
-                        ival = -(long long)((anode_int_cst*)ANODE_OPERAND(val, 0))->int_cst;
-                    // Truncate to bit_width bits
-                    unsigned long long mask = (1ULL << fld.bit_width) - 1;
-                    unsigned long long truncated = (unsigned long long)ival & mask;
-                    // Store using the storage unit size
-                    int storage_sz = fld.type ? fld.type->size() : 4;
-                    if (storage_sz <= 0) storage_sz = 4;
-                    if (storage_sz == 1) printf("    .byte %d\n", (int)(unsigned char)truncated);
-                    else if (storage_sz == 2) printf("    .word %d\n", (int)(unsigned short)truncated);
-                    else if (storage_sz == 8) printf("    .quad %llu\n", truncated);
-                    else printf("    .long %d\n", (int)(unsigned int)truncated);
-                } else if (fld.bit_width > 0 && !val) {
-                    // Unnamed bitfield: skip
-                } else {
-                    emit_global_init_value(val, fld.type, str_label);
+            // Pending bitfield storage unit accumulator. We use a byte buffer so
+            // that packed structs (whose bitfield runs can exceed 64 bits) work
+            // alongside the regular case (one 4-byte storage unit at a time).
+            // bf_unit_used_bits tracks the highest bit actually written, so we
+            // only emit the bytes the bitfields claimed — letting a following
+            // non-bitfield field share remaining bytes in the same storage unit.
+            int bf_unit_offset = -1;
+            std::vector<unsigned char> bf_unit_buf;
+            int bf_unit_used_bits = 0;
+            auto pad_to = [&](int target) {
+                if (!is_union && target > cur_offset) {
+                    printf("    .zero %d\n", target - cur_offset);
+                    cur_offset = target;
                 }
-                int fld_sz = fld.type ? fld.type->size() : 4;
-                if (fld_sz <= 0) fld_sz = 4;
-                if (is_union) {
-                    // For union, only emit the first initializer
-                    // Zero-fill remaining
-                    if (fld_sz < sz)
-                        printf("    .zero %d\n", sz - fld_sz);
-                    break;
+            };
+            auto flush_bf_unit = [&]() {
+                if (bf_unit_offset >= 0) {
+                    int used_bytes = (bf_unit_used_bits + 7) / 8;
+                    // A bitfield's storage unit may overlap a prior non-bitfield
+                    // field (e.g. `int8_t f1; unsigned f2:16` — f2's unit is the
+                    // 4-byte word containing both f1 and f2). Skip bytes already
+                    // emitted by earlier fields; the bitfield only contributes bits
+                    // outside that region by construction of the layout.
+                    int skip = cur_offset - bf_unit_offset;
+                    if (skip < 0) {
+                        pad_to(bf_unit_offset);
+                        skip = 0;
+                    }
+                    for (int b = skip; b < used_bytes; b++) {
+                        unsigned char byte = (b < (int)bf_unit_buf.size())
+                            ? bf_unit_buf[b] : 0;
+                        printf("    .byte %d\n", (int)byte);
+                    }
+                    int end = bf_unit_offset + used_bytes;
+                    if (end > cur_offset) cur_offset = end;
+                    bf_unit_offset = -1;
+                    bf_unit_buf.clear();
+                    bf_unit_used_bits = 0;
+                }
+            };
+            // OR `bits` (low `width` bits) into the bitfield buffer at the
+            // relative bit position `rel_bit`. Grows the buffer as needed.
+            auto bf_or_bits = [&](unsigned long long bits, int rel_bit, int width) {
+                int needed = (rel_bit + width + 7) / 8;
+                while ((int)bf_unit_buf.size() < needed) bf_unit_buf.push_back(0);
+                for (int i = 0; i < width; i++) {
+                    if ((bits >> i) & 1ULL) {
+                        int tb = rel_bit + i;
+                        bf_unit_buf[tb / 8] |= (unsigned char)(1u << (tb % 8));
+                    }
+                }
+            };
+            for (anode el = elems; el && idx < (int)fields.size(); idx++) {
+                auto &fld = fields[idx];
+                // Anonymous zero-width bitfield: an alignment-only marker that
+                // does not consume an initializer element. Skip without
+                // advancing `el`.
+                if (fld.bit_width == 0 && fld.bit_offset == 0) {
+                    continue;
+                }
+                anode val = ANODE_VALUE(el);
+                el = ANODE_CHAIN(el);
+                if (fld.bit_width > 0) {
+                    // Bitfield — accumulate into storage unit. For non-packed
+                    // layout each storage unit starts at a specific byte
+                    // offset; flush on transition. For packed layout fields
+                    // are a continuous bit-stream so we keep extending the
+                    // same buffer until a non-bitfield arrives.
+                    if (bf_unit_offset >= 0 && fld.offset < bf_unit_offset) {
+                        // Defensive: shouldn't happen with monotonic layout.
+                        flush_bf_unit();
+                    }
+                    if (bf_unit_offset >= 0 && !st->is_packed()
+                        && fld.offset != bf_unit_offset) {
+                        flush_bf_unit();
+                    }
+                    if (bf_unit_offset < 0) {
+                        bf_unit_offset = fld.offset;
+                        bf_unit_used_bits = 0;
+                    }
+                    int rel_bit = (fld.offset - bf_unit_offset) * 8 + fld.bit_offset;
+                    // Accumulate this field's value
+                    if (val && (ANODE_CODE(val) == INTEGER_CST ||
+                                (ANODE_CODE(val) == NEGATE_EXPR && ANODE_OPERAND(val, 0) &&
+                                 ANODE_CODE(ANODE_OPERAND(val, 0)) == INTEGER_CST))) {
+                        long long ival;
+                        if (ANODE_CODE(val) == INTEGER_CST)
+                            ival = (long long)((anode_int_cst*)val)->int_cst;
+                        else
+                            ival = -(long long)((anode_int_cst*)ANODE_OPERAND(val, 0))->int_cst;
+                        unsigned long long mask =
+                            (fld.bit_width >= 64) ? (unsigned long long)-1
+                                                  : ((1ULL << fld.bit_width) - 1);
+                        unsigned long long truncated = (unsigned long long)ival & mask;
+                        bf_or_bits(truncated, rel_bit, fld.bit_width);
+                    }
+                    int end_bit = rel_bit + fld.bit_width;
+                    if (end_bit > bf_unit_used_bits) bf_unit_used_bits = end_bit;
                 } else {
+                    // Non-bitfield — flush pending bitfield unit first
+                    flush_bf_unit();
+                    pad_to(fld.offset);
+                    emit_global_init_value(val, fld.type, str_label);
+                    int fld_sz = fld.type ? fld.type->size() : 4;
+                    if (fld_sz <= 0) fld_sz = 4;
                     cur_offset = fld.offset + fld_sz;
+                    if (is_union) break;
                 }
             }
-            if (!is_union && cur_offset < sz)
+            flush_bf_unit();
+            // Always pad to declared size (was previously gated on !is_union,
+            // which caused union-of-bitfield to emit only the used bitfield
+            // bytes instead of the full union size — corrupting subsequent
+            // array elements). For non-bitfield unions, the loop already
+            // bumped cur_offset to sz so the pad is a no-op.
+            if (cur_offset < sz)
                 printf("    .zero %d\n", sz - cur_offset);
         } else {
             printf("    .zero %d\n", sz);

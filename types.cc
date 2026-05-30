@@ -165,16 +165,29 @@ void StructType::layout_struct() {
         }
 
         if (field.bit_width > 0) {
-            // Bitfield: pack into storage units
+            // Bitfield: pack into storage units (or as a continuous bit-stream
+            // for packed structs, where bitfields freely cross byte boundaries).
             int storage_size = field.type->size();
             if (storage_size <= 0) storage_size = 4;
             int storage_bits = storage_size * 8;
             int field_align = is_packed_ ? 1 : field.type->align();
             if (field_align > max_align) max_align = field_align;
 
-            // Check if this bitfield fits in current storage unit
-            if (cur_storage_bits > 0 && cur_storage_bits == storage_bits
-                && cur_bit_offset + field.bit_width <= storage_bits) {
+            if (is_packed_) {
+                // Packed: pack as a bit-stream from offset 0, no storage-unit
+                // boundary, no alignment. Treat cur_unit_start as a virtual
+                // origin so the existing flush/bit-offset accounting still works.
+                if (cur_storage_bits == 0) {
+                    // Start a new packed run at the current byte cursor.
+                    cur_unit_start = offset;
+                    cur_bit_offset = 0;
+                    cur_storage_bits = -1; // sentinel for "packed run open"
+                }
+                field.offset = cur_unit_start + (cur_bit_offset / 8);
+                field.bit_offset = cur_bit_offset & 7;
+                cur_bit_offset += field.bit_width;
+            } else if (cur_storage_bits > 0 && cur_storage_bits == storage_bits
+                       && cur_bit_offset + field.bit_width <= storage_bits) {
                 // Fits: pack into current unit
                 field.offset = cur_unit_start;
                 field.bit_offset = cur_bit_offset;
