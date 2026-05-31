@@ -455,6 +455,14 @@ anode lower_address(anode base, anode_seq *pre) {
         }
         return addr;
     }
+    if (ANODE_CODE(base) == INDIRECT_REF) {
+        // (*ptr) → address is the pointer value itself
+        return lower_rvalue(ANODE_OPERAND(base, 0), pre);
+    }
+    if (ANODE_CODE(base) == ARROW_EXPR) {
+        // ptr->field → address is the pointer value
+        return lower_rvalue(ANODE_OPERAND(base, 0), pre);
+    }
     return lower_rvalue(base, pre);
 }
 
