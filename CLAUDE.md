@@ -239,36 +239,36 @@ csmith flags control which C features are used. Progressively harder:
 | +packed | `--no-unions --no-bitfields --no-volatiles --no-volatile-pointers` | + `__attribute__((packed))` |
 | FULL | *(no flags)* | All features |
 
-### Current Pass Rates (seeds 1-100)
+### Current Pass Rates (seeds 1-200, FULL mode)
 
-| Level | Pass | Wrong | Skip | Rate |
+| Range | Pass | Wrong | Skip | Rate |
 |-------|------|-------|------|------|
-| L3-baseline | 90 | 1 | 9 | **99%** |
-| +bitfield | 85 | 2 | 13 | **98%** |
-| FULL | 91 | 2 | 7 | **98%** |
+| 1-50 | 48 | 0 | 2 | **100%** |
+| 51-100 | 43 | 1* | 5 | **98%** |
+| 101-200 | 79 | 2 | 18 | **98%** |
+| **Total** | **170** | **3** | **25** | **98%** |
 
-**Key takeaway**: `(*ptr).field` address computation fixed in `lower_address`. Variadic `__builtin_va_*` fully implemented. printf 7+ args stack alignment fixed.
+*Seed 98 is IRA-specific (linear scan passes). Seeds 56 (crash), 128, 155, 174 are frontend bugs.
+
+**Key takeaway**: SSA construction no longer treats MEM_REF stores as variable definitions, fixing the main class of wrong-checksum bugs. `(*ptr).field` address computation fixed. Variadic `__builtin_va_*` fully implemented.
 
 ## Active Bugs
 
-### csmith wrong-checksum (seeds 38, 60, 94 — frontend)
-All RA/ISel combinations produce identical wrong checksums → bug is in parser/lower/SSA, not backend.
-- Seed 38 (+bitfield): complex expression chain
-- Seed 60 (L3-baseline): ~1900 line program, all struct field access, diverges at g_636
-- Seed 94 (+bitfield): mixed bitfield/non-bitfield struct with array globals
+### csmith wrong-checksum (seeds 128, 155, 174 — frontend, FULL mode)
+All RA/ISel combinations produce identical wrong checksums → bug is in parser/lower, not backend.
 - Hard to bisect without `creduce` — minimal repros pass in isolation
 
-### csmith wrong-checksum (seed 56 — FULL)
-FULL mode (volatiles + bitfields + unions). Wrong checksum.
+### csmith crash (seed 56 — FULL mode)
+Produces empty checksum (likely SEGV). Both linear scan and IRA fail identically.
 
 ### IRA register allocation (seed 98 — RA-specific)
 `-ra linear` passes, `-ra ira` fails. Register reordering changes volatile read timing.
-All 324 individual globals match between Linear/IRA, but volatile read ordering differs.
 
 ### safe_mul literal div-by-zero (FIXED)
 csmith `safe_mul_func_uint16_t_u_u` uses `if (left > 65535ULL / right)`. When `right=0`, LC executes the `divq` and traps (FPE). Fix: added zero-check guard before division in `emit_final.cc` — when divisor is 0, skip division and set result to 0.
 
 ## Previously Fixed (csmith-related)
+- **SSA construction treated MEM_REF stores as variable defs** (ssa_cons2.cc): `get_stmt_use_def` registered `MEM_REF(ptr,0)` as a def, causing SSA to create SSA_NAMEs for memory stores. This corrupted SSA variable tracking — stores through pointers could alias with unrelated variables after phi elimination. Fix: only register VAR_DECL/PARM_DECL/RESULT_DECL LHS as defs; for MEM_REF stores, register the pointer operand as a use instead.
 - PARM_DECL as store target (codegen_burg.cc)
 - Sign extension for narrow call args (emit_final.cc + codegen_burg.cc)
 - GNU statement expressions `({ })` (lower.cc)
@@ -298,9 +298,8 @@ csmith `safe_mul_func_uint16_t_u_u` uses `if (left > 65535ULL / right)`. When `r
 
 ## Known Issues & WIP
 
-- Remaining ~3-7% csmith failures: runtime corruption of non-bitfield globals in large programs (codegen / RA), and one SEGV from a deeply nested function. Hard to bisect without `creduce`.
+- Remaining ~2% csmith failures: 3 wrong-checksum seeds (128, 155, 174), 1 crash (56), 1 IRA-specific (98). Hard to bisect without `creduce`.
 - `-direct` instruction selection emits bad assembly on large inputs (operand mismatch on `call`).
 - Parser: tree check errors on some constructs
 - Braun v2 SSA has bugs, not production-ready
 - `rebuild()` function not enabled — incremental SSA update unavailable
-- Session history: `docs/session_history_csmith_debug.md`

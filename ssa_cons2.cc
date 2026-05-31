@@ -69,7 +69,20 @@ void get_stmt_use_def(anode &expr, anode decl, live_set_p_t &r_use, live_set_p_t
                 }
 
         }else if(anode_code(expr) == MODIFY_EXPR || anode_code(expr) == INIT_EXPR){
-                r_def.insert(&ANODE_OPERAND(expr, 0));
+                anode lhs = ANODE_OPERAND(expr, 0);
+                int lhs_code = anode_code(lhs);
+                if(lhs_code == VAR_DECL || lhs_code == PARM_DECL || lhs_code == RESULT_DECL){
+                        // Simple variable def — can be SSA'd
+                        r_def.insert(&ANODE_OPERAND(expr, 0));
+                } else if(lhs_code == MEM_REF){
+                        // Store through pointer: MEM_REF is NOT a variable def.
+                        // The pointer inside MEM_REF is a use.
+                        get_stmt_use_def(ANODE_OPERAND(lhs, 0), decl, r_use, r_def);
+                } else {
+                        // Other complex LHS (ARRAY_REF, COMPONENT_REF already lowered to MEM_REF)
+                        // Treat children as uses
+                        get_stmt_use_def(lhs, decl, r_use, r_def);
+                }
 
                 get_stmt_use_def(ANODE_OPERAND(expr, 1), decl, r_use, r_def);
         }else if(EXPR_P(expr)){
