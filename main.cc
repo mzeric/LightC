@@ -462,6 +462,7 @@ int main(int argc, char** argv){
 		anode func_params = ((anode_expr*)stmt)->func_params_;
 		bool func_is_static = stmt->static_flag != 0;
 		const lightc::Type *func_ret_type = ((anode_expr*)stmt)->func_ret_type_;
+		bool func_is_variadic = ((anode_expr*)stmt)->func_is_variadic_;
 
 		// Reset per-function state
 		memset(entry_exit_blocks, 0, sizeof(entry_exit_blocks));
@@ -490,7 +491,7 @@ int main(int argc, char** argv){
 		remove_dead_copies(ENTRY_BLOCK_PTR->next);
 
 		// Backend pipeline: isel → RA → emit
-		pipeline.run(ENTRY_BLOCK_PTR->next, func_name, func_params, func_is_static, func_ret_type);
+		pipeline.run(ENTRY_BLOCK_PTR->next, func_name, func_params, func_is_static, func_ret_type, func_is_variadic);
 	}
 
 	delete isel;

@@ -79,6 +79,7 @@ enum MOp {
     MOP_ADJSP,        // adjust stack pointer: imm > 0 = sub (allocate), imm < 0 = add (deallocate)
     MOP_RET_STRUCT2,  // return 2-eightbyte struct: load from fp_offset+%rax, fp_offset+8→%rdx
     MOP_CAPTURE_STRUCT2, // caller capture: store %rax→fp_offset, %rdx→fp_offset+8 after call
+    MOP_SET_EAX,      // set %eax to imm (for vararg calls: number of XMM args)
 };
 
 // Condition codes for CMP/JCC
@@ -177,9 +178,11 @@ public:
     bool is_static;         // true if static linkage (no .globl)
     anode func_params;      // function parameters (PARM_DECL chain)
     const lightc::Type *func_ret_type; // function return type
+    bool is_variadic;       // true if function accepts variadic arguments
+    int reg_save_area_fp;   // stack offset of register save area (-1 if not variadic)
     std::vector<std::pair<std::string, std::string>> string_pool; // label → string content
 
-    MachineFunction() : next_vreg(0), stack_slots(0), is_static(false), func_params(NULL), func_ret_type(NULL) {}
+    MachineFunction() : next_vreg(0), stack_slots(0), is_static(false), func_params(NULL), func_ret_type(NULL), is_variadic(false), reg_save_area_fp(-1) {}
 
     int new_vreg() { return next_vreg++; }
 
@@ -430,6 +433,9 @@ public:
             break;
         case MOP_ASM:
             fprintf(out, "ASM \"%s\"\n", insn.label ? insn.label : "");
+            break;
+        case MOP_SET_EAX:
+            fprintf(out, "SET_EAX %d\n", (int)insn.imm);
             break;
         }
     }

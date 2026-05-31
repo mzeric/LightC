@@ -243,30 +243,27 @@ csmith flags control which C features are used. Progressively harder:
 
 | Level | Pass | Wrong | Skip | Rate |
 |-------|------|-------|------|------|
-| L3-baseline | 44 | 0 | 6 | **100%** |
-| +bitfield | 84 | 2 | 14 | **98%** |
-| FULL | 90 | 3 | 7 | **97%** |
+| L3-baseline | 90 | 1 | 9 | **99%** |
+| +bitfield | 85 | 2 | 13 | **98%** |
+| FULL | 91 | 2 | 7 | **98%** |
 
-**Key takeaway**: Bitfield codegen fully fixed (layout + read + write + global init). Remaining failures are non-bitfield bugs:
-1. **Frontend bugs** (seeds 38, 56, 79, 94): Wrong computation in complex expression chains (4500-5800 line programs). All RA/ISel combos produce same wrong result → bug is in lower/SSA.
-2. **IRA register allocation** (seed 98): `-ra linear` passes, `-ra ira` fails. Volatile read ordering differs under different register assignments.
+**Key takeaway**: `(*ptr).field` address computation fixed in `lower_address`. Variadic `__builtin_va_*` fully implemented. printf 7+ args stack alignment fixed.
 
 ## Active Bugs
 
-### csmith wrong-checksum (seeds 38, 56, 79, 94 — frontend)
+### csmith wrong-checksum (seeds 38, 60, 94 — frontend)
 All RA/ISel combinations produce identical wrong checksums → bug is in parser/lower/SSA, not backend.
-- Seed 38 (+bitfield): `g_36` (uint16_t) off by 1 after complex for-loop + pointer write chain
-- Seeds 56, 79 (FULL): volatiles + bitfields/unions involved
+- Seed 38 (+bitfield): complex expression chain
+- Seed 60 (L3-baseline): ~1900 line program, all struct field access, diverges at g_636
 - Seed 94 (+bitfield): mixed bitfield/non-bitfield struct with array globals
 - Hard to bisect without `creduce` — minimal repros pass in isolation
+
+### csmith wrong-checksum (seed 56 — FULL)
+FULL mode (volatiles + bitfields + unions). Wrong checksum.
 
 ### IRA register allocation (seed 98 — RA-specific)
 `-ra linear` passes, `-ra ira` fails. Register reordering changes volatile read timing.
 All 324 individual globals match between Linear/IRA, but volatile read ordering differs.
-
-### printf 7+ args stack alignment
-x86-64 `printf` with 7+ arguments crashes due to stack misalignment on `pushq` for 7th arg.
-Affects programs using multi-arg printf (not typical csmith output).
 
 ### safe_mul literal div-by-zero (FIXED)
 csmith `safe_mul_func_uint16_t_u_u` uses `if (left > 65535ULL / right)`. When `right=0`, LC executes the `divq` and traps (FPE). Fix: added zero-check guard before division in `emit_final.cc` — when divisor is 0, skip division and set result to 0.
@@ -295,6 +292,9 @@ csmith `safe_mul_func_uint16_t_u_u` uses `if (left > 65535ULL / right)`. When `r
 - **Packed bitfield layout did not span byte boundaries** (types.cc): `#pragma pack(1) struct { unsigned f0:10; signed f1:23; signed f2:29; }` was laid out as three separate 4-byte storage units instead of a single contiguous bit-stream. Fix: dedicated `is_packed_` path that places each bitfield at the next bit position regardless of declared storage type, and a byte-buffer accumulator in the static init code so packed runs longer than 64 bits emit correctly.
 - **`#pragma pack(push/pop/N)` ignored** (token.l + parse.y): lexer silently dropped all `#`-lines, so `set_body(...)` was never told the struct was packed. Fix: parse `#pragma pack` in the lexer into a stack, expose via `get_pragma_pack()`, pass the flag to `set_body`.
 - **Mixed signed/unsigned div/mod used only op0 signedness** (codegen_burg.cc): `(int64_t)-100 / (uint64_t)7` emitted `idiv` instead of `div`. Fix: route DIV/MOD signedness through `get_binop_unsigned` (same usual-arithmetic-conversion rules as `get_cmp_unsigned`).
+- **`__builtin_va_*` variadic function support** (codegen_burg.cc + parse.y + token.l + types.cc): Full x86-64 SysV stdarg support: register save area in variadic prologue, `va_start`/`va_arg`/`va_end`/`va_copy` codegen, `%al` set before variadic calls.
+- **printf 7+ args stack alignment** (codegen_burg.cc): x86-64 `printf` with 7+ arguments crashed due to stack misalignment. Fix: pad stack with 8 bytes when odd number of stack arguments to maintain 16-byte alignment before CALL.
+- **`(*ptr).field` address computation** (lower.cc): `lower_address()` had no handler for `INDIRECT_REF`, causing `(*ptr).field` to load the struct value instead of computing `ptr + offset`. Fix: add `INDIRECT_REF` and `ARROW_EXPR` cases to return the pointer value directly.
 
 ## Known Issues & WIP
 

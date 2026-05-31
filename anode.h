@@ -400,6 +400,7 @@ public:
             func_name_ = NULL;
             func_params_ = NULL;
             func_ret_type_ = NULL;
+            func_is_variadic_ = false;
         }
         ~anode_expr(){
             free(operands);
@@ -412,6 +413,7 @@ public:
         const char *func_name_;  // function name for COMPOUND_STMT (function body)
         anode func_params_;      // function parameters (PARM_DECL chain) for COMPOUND_STMT
         const lightc::Type *func_ret_type_; // function return type
+        bool func_is_variadic_;  // true if function is variadic
 
 };
 class anode_block : public anode_node {

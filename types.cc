@@ -500,4 +500,32 @@ const Type* TypeContext::usual_arithmetic_conversion(const Type *a, const Type *
     return signed_ty;
 }
 
+// ── va_list type (x86-64 SysV) ───────────────────────────────────────
+
+const StructType* TypeContext::get_va_list_type() {
+    static const StructType *cached = nullptr;
+    if (cached) return cached;
+
+    // va_list is a struct with 4 fields:
+    //   unsigned int gp_offset;      (offset 0, 4 bytes)
+    //   unsigned int fp_offset;      (offset 4, 4 bytes)
+    //   void *overflow_arg_area;     (offset 8, 8 bytes)
+    //   void *reg_save_area;         (offset 16, 8 bytes)
+    // Total: 24 bytes, align 8
+
+    const StructType *st = get_struct_type("__va_list_tag");
+    // set_body is non-const, but we own this struct
+    StructType *s = const_cast<StructType*>(st);
+    if (!s->is_complete()) {
+        std::vector<FieldDecl> fields;
+        fields.emplace_back("gp_offset", uint_ty);
+        fields.emplace_back("fp_offset", uint_ty);
+        fields.emplace_back("overflow_arg_area", get_pointer_type(void_ty));
+        fields.emplace_back("reg_save_area", get_pointer_type(void_ty));
+        s->set_body(std::move(fields));
+    }
+    cached = s;
+    return cached;
+}
+
 } // namespace lightc

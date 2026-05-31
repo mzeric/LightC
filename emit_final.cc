@@ -559,6 +559,9 @@ void emit_final_assembly(MachineFunction &mf, MFRegisterAllocator *ra, TargetABI
                            spill_offset(ra->get_spill_slot(insn.vs[1]), var_stack), dst);
                 } else if (insn.ps[1] >= 0) {
                     printf("    %s %s, %s\n", add_mn, pn(insn.ps[1]), dst);
+                } else if (insn.vs[1] < 0 && insn.imm != 0) {
+                    // Immediate add: add imm, dst
+                    printf("    %s $%d, %s\n", add_mn, (int)insn.imm, dst);
                 }
                 if (insn.vd >= 0 && ra->is_spilled(insn.vd)) {
                     printf("    %s %s, %d(%%rbp)\n", mov_mn, dst,
@@ -1252,6 +1255,10 @@ void emit_final_assembly(MachineFunction &mf, MFRegisterAllocator *ra, TargetABI
                 }
                 break;
 
+            case MOP_SET_EAX:
+                printf("    movl $%d, %%eax\n", (int)insn.imm);
+                break;
+
             case MOP_LOAD_IND: {
                 // Indirect load: vd = [vs[0]]
                 // Base pointer is always 64-bit; loaded value may be 32 or 64 bit
@@ -1273,7 +1280,10 @@ void emit_final_assembly(MachineFunction &mf, MFRegisterAllocator *ra, TargetABI
                     printf("    movq %d(%%rbp), %s\n",
                            spill_offset(ra->get_spill_slot(insn.vs[0]), var_stack), src);
                 }
-                printf("    %s (%s), %s\n", ld, src, dst);
+                if (insn.imm != 0)
+                    printf("    %s %d(%s), %s\n", ld, (int)insn.imm, src, dst);
+                else
+                    printf("    %s (%s), %s\n", ld, src, dst);
                 if (insn.vd >= 0 && ra->is_spilled(insn.vd)) {
                     printf("    %s %s, %d(%%rbp)\n", st,
                            preg_name_by_size(preg_d, (sz == 8) ? 8 : 4),
@@ -1283,7 +1293,7 @@ void emit_final_assembly(MachineFunction &mf, MFRegisterAllocator *ra, TargetABI
             }
 
             case MOP_STORE_IND: {
-                // Indirect store: [vs[0]] = vs[1]
+                // Indirect store: [vs[0] + imm] = vs[1]
                 // Base pointer is always 64-bit; stored value may be 32 or 64 bit
                 const char *base = preg_name_64(insn.ps[0] >= 0 ? insn.ps[0] : 0);
                 bool val64 = insn.ptr_sz || insn.op_size == 8 ||
@@ -1306,7 +1316,10 @@ void emit_final_assembly(MachineFunction &mf, MFRegisterAllocator *ra, TargetABI
                            spill_offset(ra->get_spill_slot(insn.vs[1]), var_stack), tmp);
                     val = preg_name_by_size(2, sz); // ecx/cx/cl based on store size
                 }
-                printf("    %s %s, (%s)\n", st_mn, val, base);
+                if (insn.imm != 0)
+                    printf("    %s %s, %d(%s)\n", st_mn, val, (int)insn.imm, base);
+                else
+                    printf("    %s %s, (%s)\n", st_mn, val, base);
                 break;
             }
 

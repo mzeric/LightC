@@ -51,7 +51,8 @@ public:
                     TargetABI *abi);
     void run(basic_block_t *start, const char *func_name = "main",
              anode func_params = NULL, bool is_static = false,
-             const lightc::Type *func_ret_type = NULL);
+             const lightc::Type *func_ret_type = NULL,
+             bool is_variadic = false);
 
 private:
     InstructionSelector  *isel_;

@@ -292,6 +292,9 @@ public:
     const Type* pointer_to(const Type *t) { return get_pointer_type(t); }
     const Type* array_of(const Type *t, int n) { return get_array_type(t, n); }
 
+    // va_list support (x86-64 SysV)
+    const StructType* get_va_list_type();
+
     // Type queries
     static bool types_equal(const Type *a, const Type *b);
     static bool is_convertible(const Type *from, const Type *to);

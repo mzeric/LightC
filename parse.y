@@ -83,6 +83,7 @@ extern "C" void check(const char *msg, ...){
 %token ASM
 %token NORETURN STATIC_ASSERT THREAD_LOCAL ATOMIC
 %token BUILTIN_OFFSETOF
+%token BUILTIN_VA_ARG
 
 %token CASE DEFAULT IF ELSE SWITCH WHILE DO FOR GOTO CONTINUE BREAK RETURN_ID
 %token ASSIGN
@@ -239,6 +240,13 @@ void c_parse_init(void){
 	register_builtin("__builtin_offsetof", g_type_ctx->ulong_ty);
 	register_builtin("__builtin_va_start", g_type_ctx->void_ty);
 	register_builtin("__builtin_va_end", g_type_ctx->void_ty);
+	register_builtin("__builtin_va_copy", g_type_ctx->void_ty);
+
+	// __builtin_va_list is a typedef for va_list struct array: __va_list_tag[1]
+	// When used as `va_list ap;`, ap is an array that decays to pointer
+	const lightc::Type *va_list_struct = g_type_ctx->get_va_list_type();
+	g_symbol_table->register_typedef("__builtin_va_list",
+		g_type_ctx->get_array_type(va_list_struct, 1));
 
 	// Standard C library functions (common subset)
 	register_builtin("strlen", g_type_ctx->ulong_ty);
@@ -402,6 +410,11 @@ primary_expression /* operand of a expression */
 			}
 		}
 		free($5);
+	}
+	| BUILTIN_VA_ARG '(' assignment_expression ',' type_name ')' {
+		// __builtin_va_arg(ap, type) — create VA_ARG_EXPR with target type
+		$$ = build_stmt(VA_ARG_EXPR, $3);
+		if ($$) $$->type = $5;
 	}
 	;
 
@@ -1685,6 +1698,7 @@ function_definition
 			if (fn->type && fn->type->is_function()) {
 				auto *ft = static_cast<const lightc::FunctionType*>(fn->type);
 				((anode_expr*)$4)->func_ret_type_ = ft->return_type();
+				((anode_expr*)$4)->func_is_variadic_ = ft->is_variadic();
 			}
 			$4->static_flag = fn->static_flag;
 		}

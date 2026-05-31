@@ -47,6 +47,49 @@ public:
         mf_->emit(prologue);
         int prologue_idx = mf_->insns.size() - 1;
 
+        // Variadic function prologue: save all 6 GP arg regs + 8 XMM regs
+        // MUST happen before parameter loading, which clobbers registers
+        if (mf_->is_variadic && abi_) {
+            // Allocate stack space for register save area:
+            // GP regs: 6 * 8 = 48 bytes (offsets 0-47)
+            // XMM regs: 8 * 16 = 128 bytes (offsets 48-175)
+            // Total: 176 bytes via 22 dummy 8-byte slots
+            int save_base = 0;
+            for (int i = 0; i < 22; i++) {
+                char buf[32];
+                snprintf(buf, sizeof(buf), "__va_save_%d__", i);
+                anode sentinel = (anode)new anode_identifier(strdup(buf));
+                sentinel->type = g_type_ctx->long_ty;
+                int off = locs_.alloc(sentinel);
+                if (i == 0) save_base = off;
+            }
+            int reg_save_area = save_base - 168;  // lowest allocated address
+            mf_->reg_save_area_fp = reg_save_area;
+
+            // Save GP arg registers: rdi at +0, rsi at +8, ..., r9 at +40
+            static const char *gp_reg_names[] = {"%rdi", "%rsi", "%rdx", "%rcx", "%r8", "%r9"};
+            for (int i = 0; i < 6; i++) {
+                int off = reg_save_area + i * 8;
+                char asm_buf[64];
+                snprintf(asm_buf, sizeof(asm_buf), "movq %s, %d(%%rbp)", gp_reg_names[i], off);
+                MInsn save;
+                save.op = MOP_ASM;
+                save.label = strdup(asm_buf);
+                mf_->emit(save);
+            }
+
+            // Save XMM arg registers: xmm0 at +48, ..., xmm7 at +160
+            for (int i = 0; i < 8; i++) {
+                int off = reg_save_area + 48 + i * 16;
+                char asm_buf[64];
+                snprintf(asm_buf, sizeof(asm_buf), "movups %%xmm%d, %d(%%rbp)", i, off);
+                MInsn save;
+                save.op = MOP_ASM;
+                save.label = strdup(asm_buf);
+                mf_->emit(save);
+            }
+        }
+
         // Emit parameter loading from ABI registers
         if (mf_->func_params && abi_) {
             // Check if this function uses sret return
@@ -460,6 +503,202 @@ private:
             return vd;
         }
 
+        // __builtin_va_start(ap, last_arg) — initialize va_list
+        if (strcmp(fn_name, "__builtin_va_start") == 0) {
+            if (!args || !ANODE_CHAIN(args)) return -1;
+            anode ap_expr = ANODE_VALUE(args);
+            if (!ap_expr) return -1;
+
+            // ap is an array va_list[1], which decays to pointer when passed as arg.
+            // We need the ADDRESS of the va_list struct, not its value.
+            // Find the underlying variable and emit LEA to get its address.
+            anode ap_var = ap_expr;
+            while (ap_var && (anode_code(ap_var) == CONVERT_EXPR || anode_code(ap_var) == NOP_EXPR))
+                ap_var = ANODE_OPERAND(ap_var, 0);
+
+            int ap_vr;
+            if (ap_var && (anode_code(ap_var) == VAR_DECL || anode_code(ap_var) == PARM_DECL)) {
+                ap_vr = mf_->new_vreg();
+                if (g_global_vars.count(ap_var)) {
+                    MInsn lea;
+                    lea.op = MOP_LEA_LABEL;
+                    lea.vd = ap_vr;
+                    anode nm = decl_name(ap_var);
+                    lea.label = nm ? IDENTIFIER_POINTER(nm) : "unknown";
+                    lea.ptr_sz = true;
+                    mf_->emit(lea);
+                } else {
+                    locs_.alloc(ap_var);
+                    MInsn lea;
+                    lea.op = MOP_LEA;
+                    lea.vd = ap_vr;
+                    lea.fp_offset = locs_.get_offset(ap_var);
+                    lea.ptr_sz = true;
+                    mf_->emit(lea);
+                }
+            } else {
+                // Fallback: emit_expr (may load value instead of address)
+                ap_vr = emit_expr(ap_expr);
+            }
+
+            // Count fixed GP and FP args from func_params
+            int fixed_gp = 0, fixed_fp = 0;
+            if (mf_->func_params && abi_) {
+                ABICumulative cum;
+                abi_->init_cumulative(cum, false, false);
+                for (anode pr = mf_->func_params; pr; pr = ANODE_CHAIN(pr)) {
+                    anode val = ANODE_VALUE(pr);
+                    if (!val) break;  // variadic sentinel
+                    if (ANODE_CODE(val) != PARM_DECL) continue;
+                    ArgLoc loc = abi_->assign_arg(cum, val->type);
+                    if (loc.kind == ArgLoc::REG_SSE) fixed_fp++;
+                    else if (loc.kind == ArgLoc::REG_GP) fixed_gp++;
+                }
+            }
+
+            // va_list struct layout:
+            //   offset 0: gp_offset (unsigned int)
+            //   offset 4: fp_offset (unsigned int)
+            //   offset 8: overflow_arg_area (void*)
+            //   offset 16: reg_save_area (void*)
+
+            // Store gp_offset = fixed_gp * 8
+            int gp_off_val = fixed_gp * 8;
+            int vr_gp = mf_->new_vreg();
+            MInsn mov_gp;
+            mov_gp.op = MOP_MOV_IMM;
+            mov_gp.vd = vr_gp;
+            mov_gp.imm = gp_off_val;
+            mf_->emit(mov_gp);
+            MInsn store_gp;
+            store_gp.op = MOP_STORE_IND;
+            store_gp.vs[0] = ap_vr;      // base pointer
+            store_gp.vs[1] = vr_gp;      // value
+            store_gp.imm = 0;            // offset 0
+            store_gp.op_size = 4;        // unsigned int
+            mf_->emit(store_gp);
+
+            // Store fp_offset = 48 + fixed_fp * 16
+            int fp_off_val = 48 + fixed_fp * 16;
+            int vr_fp = mf_->new_vreg();
+            MInsn mov_fp;
+            mov_fp.op = MOP_MOV_IMM;
+            mov_fp.vd = vr_fp;
+            mov_fp.imm = fp_off_val;
+            mf_->emit(mov_fp);
+            MInsn store_fp;
+            store_fp.op = MOP_STORE_IND;
+            store_fp.vs[0] = ap_vr;
+            store_fp.vs[1] = vr_fp;
+            store_fp.imm = 4;            // offset 4
+            store_fp.op_size = 4;
+            mf_->emit(store_fp);
+
+            // Store overflow_arg_area = address of first stack-passed arg
+            // Stack args start at 16(%rbp) (past return addr + old rbp)
+            // The first stack arg index is at word offset = (fixed_gp + fixed_fp used for regs)
+            // But for overflow, we need the address of the first arg that didn't fit in regs.
+            // On x86-64, stack args are at 16(%rbp), 24(%rbp), etc.
+            int overflow_vr = mf_->new_vreg();
+            MInsn lea_overflow;
+            lea_overflow.op = MOP_LEA;
+            lea_overflow.vd = overflow_vr;
+            lea_overflow.fp_offset = 16;  // first stack arg
+            lea_overflow.ptr_sz = true;
+            mf_->emit(lea_overflow);
+            MInsn store_overflow;
+            store_overflow.op = MOP_STORE_IND;
+            store_overflow.vs[0] = ap_vr;
+            store_overflow.vs[1] = overflow_vr;
+            store_overflow.imm = 8;       // offset 8
+            store_overflow.ptr_sz = true;
+            mf_->emit(store_overflow);
+
+            // Store reg_save_area = address of register save area
+            int rsa_vr = mf_->new_vreg();
+            MInsn lea_rsa;
+            lea_rsa.op = MOP_LEA;
+            lea_rsa.vd = rsa_vr;
+            lea_rsa.fp_offset = mf_->reg_save_area_fp;
+            lea_rsa.ptr_sz = true;
+            mf_->emit(lea_rsa);
+            MInsn store_rsa;
+            store_rsa.op = MOP_STORE_IND;
+            store_rsa.vs[0] = ap_vr;
+            store_rsa.vs[1] = rsa_vr;
+            store_rsa.imm = 16;           // offset 16
+            store_rsa.ptr_sz = true;
+            mf_->emit(store_rsa);
+
+            return -2; // no return value
+        }
+
+        // __builtin_va_arg(ap, type) — read next variadic argument
+        // This is handled specially via VA_ARG_EXPR in the expression path,
+        // but if called as a regular builtin, we emit the logic here.
+        if (strcmp(fn_name, "__builtin_va_arg") == 0) {
+            // Should not reach here — VA_ARG_EXPR is handled in emit_expr
+            return -1;
+        }
+
+        // __builtin_va_end(ap) — no-op on x86-64
+        if (strcmp(fn_name, "__builtin_va_end") == 0) {
+            return -2; // no return value
+        }
+
+        // __builtin_va_copy(dest, src) — copy va_list (24 bytes)
+        if (strcmp(fn_name, "__builtin_va_copy") == 0) {
+            if (!args || !ANODE_CHAIN(args)) return -1;
+            anode dest_expr = ANODE_VALUE(args);
+            anode src_expr = ANODE_VALUE(ANODE_CHAIN(args));
+            if (!dest_expr || !src_expr) return -1;
+
+            // Get addresses of dest and src (they are va_list arrays)
+            auto get_addr = [&](anode e) -> int {
+                anode v = e;
+                while (v && (anode_code(v) == CONVERT_EXPR || anode_code(v) == NOP_EXPR))
+                    v = ANODE_OPERAND(v, 0);
+                if (v && (anode_code(v) == VAR_DECL || anode_code(v) == PARM_DECL)) {
+                    int vr = mf_->new_vreg();
+                    locs_.alloc(v);
+                    MInsn lea;
+                    lea.op = MOP_LEA;
+                    lea.vd = vr;
+                    lea.fp_offset = locs_.get_offset(v);
+                    lea.ptr_sz = true;
+                    mf_->emit(lea);
+                    return vr;
+                }
+                return emit_expr(e);
+            };
+            int dest_vr = get_addr(dest_expr);
+            int src_vr = get_addr(src_expr);
+
+            // Copy 24 bytes: 3 quadwords
+            for (int i = 0; i < 3; i++) {
+                // Load from src + i*8
+                int tmp = mf_->new_vreg();
+                MInsn load;
+                load.op = MOP_LOAD_IND;
+                load.vd = tmp;
+                load.vs[0] = src_vr;
+                load.imm = i * 8;
+                load.ptr_sz = true;
+                mf_->emit(load);
+
+                // Store to dest + i*8
+                MInsn store;
+                store.op = MOP_STORE_IND;
+                store.vs[0] = dest_vr;
+                store.vs[1] = tmp;
+                store.imm = i * 8;
+                store.ptr_sz = true;
+                mf_->emit(store);
+            }
+
+            return -2; // no return value
+        }
+
         // Not a recognized builtin — fall through to normal call
         return -1;
     }
@@ -823,7 +1062,19 @@ private:
 
         // Phase 2: push stack args in reverse order (BEFORE SET_ARGs to avoid
         // RA assigning stack-arg vregs to registers that SET_ARGs will clobber)
+        // x86-64 SysV ABI requires 16-byte stack alignment before CALL.
+        // After prologue, %rsp is 16-aligned. Each pushq subtracts 8.
+        // If odd number of stack args, push a padding slot first.
         int total_stack_bytes = 0;
+        bool need_align_pad = (stack_args.size() % 2 != 0);
+        if (need_align_pad) {
+            // Push dummy padding for 16-byte alignment
+            MInsn sub;
+            sub.op = MOP_ADJSP;
+            sub.imm = 8;  // subq $8, %rsp
+            mf_->emit(sub);
+            total_stack_bytes += 8;
+        }
         for (int i = (int)stack_args.size() - 1; i >= 0; i--) {
             int vr = stack_args[i].vreg;
             if (vr < 0) {
@@ -1452,6 +1703,11 @@ private:
             if (builtin_result >= 0) break;  // builtin handled, result in vreg
             // Normal call
             int stack_bytes = emit_call_args(args, false, 0);
+            // Set %al = 0 for vararg ABI compliance (callee checks %al for XMM count)
+            MInsn set_eax;
+            set_eax.op = MOP_SET_EAX;
+            set_eax.imm = 0;
+            mf_->emit(set_eax);
             MInsn call;
             call.op = MOP_CALL;
             call.label = strdup(fn_name ? fn_name : "");
@@ -1867,6 +2123,287 @@ private:
     }
 
     // Returns vreg id
+    // Emit VA_ARG_EXPR: __builtin_va_arg(ap, type)
+    // ap is a pointer to va_list struct (after array decay)
+    // The target type is in expr->type
+    int emit_va_arg(anode expr) {
+        anode ap_expr = ANODE_OPERAND(expr, 0);
+        const lightc::Type *target_type = expr->type;
+        if (!ap_expr || !target_type) return -1;
+
+        // ap is a va_list array — get its address (LEA), not its value
+        anode ap_var = ap_expr;
+        while (ap_var && (anode_code(ap_var) == CONVERT_EXPR || anode_code(ap_var) == NOP_EXPR))
+            ap_var = ANODE_OPERAND(ap_var, 0);
+
+        int ap_vr;
+        if (ap_var && (anode_code(ap_var) == VAR_DECL || anode_code(ap_var) == PARM_DECL)) {
+            ap_vr = mf_->new_vreg();
+            locs_.alloc(ap_var);
+            MInsn lea;
+            lea.op = MOP_LEA;
+            lea.vd = ap_vr;
+            lea.fp_offset = locs_.get_offset(ap_var);
+            lea.ptr_sz = true;
+            mf_->emit(lea);
+        } else {
+            ap_vr = emit_expr(ap_expr);
+        }
+
+        int result_sz = target_type->size();
+        bool is_fp_type = target_type->is_float();
+        bool is_unsigned = target_type->is_unsigned_integer();
+
+        // Allocate a shared stack slot for the result (phi workaround)
+        static int va_result_counter = 0;
+        char res_buf[32];
+        snprintf(res_buf, sizeof(res_buf), "__va_result_%d__", va_result_counter++);
+        anode res_sentinel = (anode)new anode_identifier(strdup(res_buf));
+        res_sentinel->type = target_type;
+        int result_slot = locs_.alloc(res_sentinel);
+
+        // Labels
+        static int va_arg_counter = 0;
+        int id = va_arg_counter++;
+        char label_reg[32], label_stack[32], label_done[32];
+        snprintf(label_reg, sizeof(label_reg), ".L_va_arg_reg_%d", id);
+        snprintf(label_stack, sizeof(label_stack), ".L_va_arg_stack_%d", id);
+        snprintf(label_done, sizeof(label_done), ".L_va_arg_done_%d", id);
+
+        // Load the appropriate offset (gp_offset or fp_offset)
+        int off_vr = mf_->new_vreg();
+        MInsn load_off;
+        load_off.op = MOP_LOAD_IND;
+        load_off.vd = off_vr;
+        load_off.vs[0] = ap_vr;
+        load_off.imm = is_fp_type ? 4 : 0;  // fp_offset at +4, gp_offset at +0
+        load_off.op_size = 4;
+        load_off.is_unsigned = true;
+        mf_->emit(load_off);
+
+        // Compare with threshold
+        int threshold = is_fp_type ? 128 : 48;  // 8*16 or 6*8
+        int thresh_vr = mf_->new_vreg();
+        MInsn mov_thresh;
+        mov_thresh.op = MOP_MOV_IMM;
+        mov_thresh.vd = thresh_vr;
+        mov_thresh.imm = threshold;
+        mf_->emit(mov_thresh);
+
+        MInsn cmp;
+        cmp.op = MOP_CMP;
+        cmp.vs[0] = off_vr;
+        cmp.vs[1] = thresh_vr;
+        cmp.op_size = 4;
+        mf_->emit(cmp);
+
+        MInsn jcc;
+        jcc.op = MOP_JCC;
+        jcc.cc = CC_LT;
+        jcc.label = strdup(label_reg);
+        mf_->emit(jcc);
+
+        // Fall through to stack path
+        MInsn jmp_stack;
+        jmp_stack.op = MOP_JMP;
+        jmp_stack.label = strdup(label_stack);
+        mf_->emit(jmp_stack);
+
+        // ── Register path ──
+        MInsn lbl_reg;
+        lbl_reg.op = MOP_LABEL;
+        lbl_reg.label = strdup(label_reg);
+        mf_->emit(lbl_reg);
+
+        // Load reg_save_area from va_list+16
+        int rsa_vr = mf_->new_vreg();
+        MInsn load_rsa;
+        load_rsa.op = MOP_LOAD_IND;
+        load_rsa.vd = rsa_vr;
+        load_rsa.vs[0] = ap_vr;
+        load_rsa.imm = 16;
+        load_rsa.ptr_sz = true;
+        mf_->emit(load_rsa);
+
+        // addr = reg_save_area + offset
+        int addr_vr = mf_->new_vreg();
+        MInsn add_addr;
+        add_addr.op = MOP_ADD;
+        add_addr.vd = addr_vr;
+        add_addr.vs[0] = rsa_vr;
+        add_addr.vs[1] = off_vr;
+        add_addr.ptr_sz = true;
+        mf_->emit(add_addr);
+
+        // Load value from addr
+        int val_vr = mf_->new_vreg();
+        if (is_fp_type) {
+            MInsn load_val;
+            load_val.op = MOP_FLOAD_IND;
+            load_val.vd = val_vr;
+            load_val.vs[0] = addr_vr;
+            load_val.is_fp = true;
+            load_val.is_double = (result_sz == 8);
+            mf_->emit(load_val);
+        } else {
+            MInsn load_val;
+            load_val.op = MOP_LOAD_IND;
+            load_val.vd = val_vr;
+            load_val.vs[0] = addr_vr;
+            load_val.op_size = result_sz;
+            load_val.is_unsigned = is_unsigned;
+            if (target_type->is_pointer()) load_val.ptr_sz = true;
+            mf_->emit(load_val);
+        }
+
+        // Store result to shared slot
+        if (is_fp_type) {
+            MInsn store_res;
+            store_res.op = MOP_FSTORE;
+            store_res.vs[0] = val_vr;
+            store_res.fp_offset = result_slot;
+            store_res.is_fp = true;
+            store_res.is_double = (result_sz == 8);
+            mf_->emit(store_res);
+        } else {
+            MInsn store_res;
+            store_res.op = MOP_STORE;
+            store_res.vs[0] = val_vr;
+            store_res.fp_offset = result_slot;
+            store_res.op_size = result_sz;
+            if (target_type->is_pointer()) store_res.ptr_sz = true;
+            mf_->emit(store_res);
+        }
+
+        // Advance offset by step (8 for GP, 16 for FP)
+        int step = is_fp_type ? 16 : 8;
+        int new_off = mf_->new_vreg();
+        MInsn add_off;
+        add_off.op = MOP_ADD;
+        add_off.vd = new_off;
+        add_off.vs[0] = off_vr;
+        add_off.imm = step;
+        add_off.op_size = 4;
+        mf_->emit(add_off);
+
+        // Store updated offset back
+        MInsn store_off;
+        store_off.op = MOP_STORE_IND;
+        store_off.vs[0] = ap_vr;
+        store_off.vs[1] = new_off;
+        store_off.imm = is_fp_type ? 4 : 0;
+        store_off.op_size = 4;
+        mf_->emit(store_off);
+
+        MInsn jmp_done1;
+        jmp_done1.op = MOP_JMP;
+        jmp_done1.label = strdup(label_done);
+        mf_->emit(jmp_done1);
+
+        // ── Stack path ──
+        MInsn lbl_stack;
+        lbl_stack.op = MOP_LABEL;
+        lbl_stack.label = strdup(label_stack);
+        mf_->emit(lbl_stack);
+
+        // Load overflow_arg_area from va_list+8
+        int overflow_vr = mf_->new_vreg();
+        MInsn load_overflow;
+        load_overflow.op = MOP_LOAD_IND;
+        load_overflow.vd = overflow_vr;
+        load_overflow.vs[0] = ap_vr;
+        load_overflow.imm = 8;
+        load_overflow.ptr_sz = true;
+        mf_->emit(load_overflow);
+
+        // Load value from overflow area
+        int val2_vr = mf_->new_vreg();
+        if (is_fp_type) {
+            MInsn load_val2;
+            load_val2.op = MOP_FLOAD_IND;
+            load_val2.vd = val2_vr;
+            load_val2.vs[0] = overflow_vr;
+            load_val2.is_fp = true;
+            load_val2.is_double = (result_sz == 8);
+            mf_->emit(load_val2);
+        } else {
+            MInsn load_val2;
+            load_val2.op = MOP_LOAD_IND;
+            load_val2.vd = val2_vr;
+            load_val2.vs[0] = overflow_vr;
+            load_val2.op_size = result_sz;
+            load_val2.is_unsigned = is_unsigned;
+            if (target_type->is_pointer()) load_val2.ptr_sz = true;
+            mf_->emit(load_val2);
+        }
+
+        // Store result to shared slot
+        if (is_fp_type) {
+            MInsn store_res2;
+            store_res2.op = MOP_FSTORE;
+            store_res2.vs[0] = val2_vr;
+            store_res2.fp_offset = result_slot;
+            store_res2.is_fp = true;
+            store_res2.is_double = (result_sz == 8);
+            mf_->emit(store_res2);
+        } else {
+            MInsn store_res2;
+            store_res2.op = MOP_STORE;
+            store_res2.vs[0] = val2_vr;
+            store_res2.fp_offset = result_slot;
+            store_res2.op_size = result_sz;
+            if (target_type->is_pointer()) store_res2.ptr_sz = true;
+            mf_->emit(store_res2);
+        }
+
+        // Advance overflow_arg_area by align_up(result_sz, 8)
+        int advance = (result_sz + 7) & ~7;
+        int new_overflow = mf_->new_vreg();
+        MInsn add_overflow;
+        add_overflow.op = MOP_ADD;
+        add_overflow.vd = new_overflow;
+        add_overflow.vs[0] = overflow_vr;
+        add_overflow.imm = advance;
+        add_overflow.ptr_sz = true;
+        mf_->emit(add_overflow);
+
+        MInsn store_overflow;
+        store_overflow.op = MOP_STORE_IND;
+        store_overflow.vs[0] = ap_vr;
+        store_overflow.vs[1] = new_overflow;
+        store_overflow.imm = 8;
+        store_overflow.ptr_sz = true;
+        mf_->emit(store_overflow);
+
+        // ── Done: load result from shared slot ──
+        MInsn lbl_done;
+        lbl_done.op = MOP_LABEL;
+        lbl_done.label = strdup(label_done);
+        mf_->emit(lbl_done);
+
+        int result_vr = mf_->new_vreg();
+        if (is_fp_type) {
+            MInsn load_final;
+            load_final.op = MOP_FLOAD;
+            load_final.vd = result_vr;
+            load_final.fp_offset = result_slot;
+            load_final.is_fp = true;
+            load_final.is_double = (result_sz == 8);
+            mf_->emit(load_final);
+        } else {
+            MInsn load_final;
+            load_final.op = MOP_LOAD;
+            load_final.vd = result_vr;
+            load_final.fp_offset = result_slot;
+            load_final.op_size = result_sz;
+            load_final.is_unsigned = is_unsigned;
+            if (target_type->is_pointer()) load_final.ptr_sz = true;
+            mf_->emit(load_final);
+        }
+
+        return result_vr;
+    }
+
     int emit_expr(anode expr) {
         if (!expr) return -1;
 
@@ -1876,6 +2413,11 @@ private:
             anode right = ANODE_OPERAND(expr, 1);
             if (left) emit_expr(left);
             return emit_expr(right);
+        }
+
+        // VA_ARG_EXPR: __builtin_va_arg(ap, type) — needs control flow
+        if (anode_code(expr) == VA_ARG_EXPR) {
+            return emit_va_arg(expr);
         }
 
         // Build DAG and try BURG match
@@ -2499,6 +3041,7 @@ private:
             }
             // Try builtin first
             int builtin_result = emit_builtin_call(fn_name, args, node->ir_node);
+            if (builtin_result == -2) return mf_->new_vreg(); // no-return builtin
             if (builtin_result >= 0) return builtin_result;
             // Determine return type from CALL_EXPR type or from function declaration
             const lightc::Type *call_type = node->ir_node ? node->ir_node->type : nullptr;
@@ -2528,6 +3071,10 @@ private:
 
             // Normal call
             int stack_bytes = emit_call_args(args, is_sret_call, sret_offset);
+            MInsn set_eax;
+            set_eax.op = MOP_SET_EAX;
+            set_eax.imm = 0;
+            mf_->emit(set_eax);
             MInsn call;
             call.op = MOP_CALL;
             call.label = strdup(fn_name ? fn_name : "");
@@ -3027,6 +3574,7 @@ private:
             }
             // Try builtin first
             int builtin_result = emit_builtin_call(fn_name, args, expr);
+            if (builtin_result == -2) return mf_->new_vreg(); // no-return builtin
             if (builtin_result >= 0) return builtin_result;
             // Determine return type
             const lightc::Type *ret_type = expr->type;
@@ -3055,6 +3603,10 @@ private:
 
             // Normal call
             int stack_bytes = emit_call_args(args, is_sret_call, sret_offset);
+            MInsn set_eax;
+            set_eax.op = MOP_SET_EAX;
+            set_eax.imm = 0;
+            mf_->emit(set_eax);
             MInsn call;
             call.op = MOP_CALL;
             call.label = strdup(fn_name ? fn_name : "");

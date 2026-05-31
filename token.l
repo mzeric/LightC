@@ -150,8 +150,14 @@ static void handle_pragma(const char *text) {
 "_Static_assert"         { count(); return(STATIC_ASSERT); }
 "_Thread_local"          { count(); return(THREAD_LOCAL); }
 "_Atomic"                { count(); return(ATOMIC); }
-"__builtin_va_list"      { count(); return(VOID); }
+"__builtin_va_list"      { count();
+                                yylval.id = strdup(yytext);
+                                if (g_symbol_table && g_symbol_table->is_typedef_name(yytext))
+                                        return(TYPE_NAME);
+                                return(IDENTIFIER);
+                        }
 "__builtin_offsetof"     { count(); return(BUILTIN_OFFSETOF); }
+"__builtin_va_arg"       { count(); return(BUILTIN_VA_ARG); }
 "while"                 { count(); return(WHILE); }
 
 {L}({L}|{D})*           { count();
