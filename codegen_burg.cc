@@ -1971,6 +1971,8 @@ private:
                     mov_ret.op_size = mf_->func_ret_type->size();
                 else if (mf_->func_ret_type && mf_->func_ret_type->is_pointer())
                     mov_ret.op_size = 8;
+                else if (mf_->func_ret_type && mf_->func_ret_type->is_aggregate())
+                    mov_ret.op_size = 8;
                 if (scalar_ret_loc.kind == ArgLoc::REG_GP) {
                     mov_ret.abi_reg = ABI_RETURN_GP;
                 } else if (scalar_ret_loc.kind == ArgLoc::REG_SSE) {

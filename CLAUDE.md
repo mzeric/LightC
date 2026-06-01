@@ -244,30 +244,24 @@ csmith flags control which C features are used. Progressively harder:
 | Range | Pass | Wrong | Skip | Rate |
 |-------|------|-------|------|------|
 | 1-50 | 48 | 0 | 2 | **100%** |
-| 51-100 | 43 | 1* | 5 | **98%** |
-| 101-200 | 79 | 2 | 18 | **98%** |
-| **Total** | **170** | **3** | **25** | **98%** |
+| 51-100 | 43 | 2 | 5 | **96%** |
+| 101-200 | 78 | 4 | 18 | **95%** |
+| **Total** | **169** | **6** | **25** | **97%** |
 
-*Seed 98 is IRA-specific (linear scan passes). Seeds 56 (crash), 128, 155, 174 are frontend bugs.
-
-**Key takeaway**: SSA construction no longer treats MEM_REF stores as variable definitions, fixing the main class of wrong-checksum bugs. `(*ptr).field` address computation fixed. Variadic `__builtin_va_*` fully implemented.
+Wrong-checksum seeds: 56, 79, 128, 155, 174, 181. All produce identical wrong checksums under both IRA and linear-scan → frontend/lower/SSA bugs, not RA-specific.
 
 ## Active Bugs
 
-### csmith wrong-checksum (seeds 128, 155, 174 — frontend, FULL mode)
+### csmith wrong-checksum (seeds 56, 79, 128, 155, 174, 181 — frontend, FULL mode)
 All RA/ISel combinations produce identical wrong checksums → bug is in parser/lower, not backend.
-- Hard to bisect without `creduce` — minimal repros pass in isolation
-
-### csmith crash (seed 56 — FULL mode)
-Produces empty checksum (likely SEGV). Both linear scan and IRA fail identically.
-
-### IRA register allocation (seed 98 — RA-specific)
-`-ra linear` passes, `-ra ira` fails. Register reordering changes volatile read timing.
+- Minimum repro candidates: use `/usr/bin/creduce` (installed) — minimal hand-extracts pass in isolation.
+- Seed 56 was previously a SIGFPE crash; the `emit_final.cc` div-by-zero guard converted it to wrong-checksum.
 
 ### safe_mul literal div-by-zero (FIXED)
 csmith `safe_mul_func_uint16_t_u_u` uses `if (left > 65535ULL / right)`. When `right=0`, LC executes the `divq` and traps (FPE). Fix: added zero-check guard before division in `emit_final.cc` — when divisor is 0, skip division and set result to 0.
 
 ## Previously Fixed (csmith-related)
+- **Single-register struct return truncated to 32 bits** (codegen_burg.cc): in the "Normal scalar return" branch (return value fits in one GP register, e.g. an 8-byte `struct S1`), `op_size` was set only for integer/pointer return types — aggregates fell through to the emitter default of 4 bytes. When IRA placed the value in a callee-saved reg (e.g. `%rbx`), the epilogue emitted `movl %ebx, %eax` and silently dropped the upper 4 bytes of the struct. Linear-scan masked the bug by allocating the value directly into `%rax`. Fix: add aggregate branch that sets `mov_ret.op_size = 8` for the single-register struct return path. Flipped csmith seed 98 to PASS under IRA; zero regressions across 1..200.
 - **SSA construction treated MEM_REF stores as variable defs** (ssa_cons2.cc): `get_stmt_use_def` registered `MEM_REF(ptr,0)` as a def, causing SSA to create SSA_NAMEs for memory stores. This corrupted SSA variable tracking — stores through pointers could alias with unrelated variables after phi elimination. Fix: only register VAR_DECL/PARM_DECL/RESULT_DECL LHS as defs; for MEM_REF stores, register the pointer operand as a use instead.
 - PARM_DECL as store target (codegen_burg.cc)
 - Sign extension for narrow call args (emit_final.cc + codegen_burg.cc)
