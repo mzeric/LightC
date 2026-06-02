@@ -850,6 +850,18 @@ anode lower_rvalue(anode expr, anode_seq *pre) {
         lower_and_add(assign, pre);
         if (anode_code(norm_lhs) == VAR_DECL || anode_code(norm_lhs) == PARM_DECL)
             return norm_lhs;
+        // C semantics: result of assignment has TYPE of LHS, with the stored
+        // (truncated) value. If LHS type is narrower than RHS type, simply
+        // returning norm_rhs gives the un-truncated value, which causes the
+        // wrong sign/zero-extension when the result is used in a wider context
+        // (csmith seed 79: `(*uint32_lvalue) = int64_expr` used in long XOR).
+        // Wrap in CONVERT_EXPR to LHS type so downstream sees correct value.
+        if (norm_lhs && norm_lhs->type && norm_rhs && norm_rhs->type &&
+            !lightc::TypeContext::types_equal(norm_lhs->type, norm_rhs->type)) {
+            anode conv = build1(CONVERT_EXPR, norm_rhs->type, norm_rhs);
+            conv->type = norm_lhs->type;
+            return conv;
+        }
         return norm_rhs;
     }
     case CALL_EXPR: {
