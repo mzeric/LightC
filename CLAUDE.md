@@ -245,14 +245,14 @@ csmith flags control which C features are used. Progressively harder:
 |-------|------|-------|------|------|
 | 1-50 | 48 | 0 | 2 | **100%** |
 | 51-100 | 43 | 2 | 5 | **96%** |
-| 101-200 | 80 | 2 | 18 | **98%** |
-| **Total** | **171** | **4** | **25** | **98%** |
+| 101-200 | 81 | 1 | 18 | **99%** |
+| **Total** | **172** | **3** | **25** | **98%** |
 
-Wrong-checksum seeds: 56, 79, 174, 181. All produce identical wrong checksums under both IRA and linear-scan → frontend/lower/codegen bugs, not RA-specific.
+Wrong-checksum seeds: 56, 79, 181. All produce identical wrong checksums under both IRA and linear-scan → frontend/lower/codegen bugs, not RA-specific.
 
 ## Active Bugs
 
-### csmith wrong-checksum (seeds 56, 79, 174, 181 — frontend, FULL mode)
+### csmith wrong-checksum (seeds 56, 79, 181 — frontend, FULL mode)
 All RA/ISel combinations produce identical wrong checksums → bug is in parser/lower, not backend.
 - Minimum repro candidates: use `/usr/bin/creduce` (installed) — minimal hand-extracts pass in isolation.
 - Seed 56 was previously a SIGFPE crash; the `emit_final.cc` div-by-zero guard converted it to wrong-checksum.
@@ -261,6 +261,7 @@ All RA/ISel combinations produce identical wrong checksums → bug is in parser/
 csmith `safe_mul_func_uint16_t_u_u` uses `if (left > 65535ULL / right)`. When `right=0`, LC executes the `divq` and traps (FPE). Fix: added zero-check guard before division in `emit_final.cc` — when divisor is 0, skip division and set result to 0.
 
 ## Previously Fixed (csmith-related)
+- **Comparison-operand widening missing (`int32_signed >= long_const`)** (codegen_burg.cc): companion to the store-widening fixes. The CMP path emitted `MOP_CMP` with `op_size = cmp_op_size` (e.g. 8 for int vs long), but didn't widen the operand vregs first. If vleft held a 32-bit signed value (e.g. -1 = 0xFFFFFFFF) loaded with `movl` (which zero-extends to 64-bit), the subsequent `cmpq` saw 4294967295 instead of -1 — so `-1 >= 0x609A8C4B` evaluated true. Fix: in LT/LE/GT/GE/EQ/NE_EXPR codegen, when `cmp_op_size > operand_size`, emit a widening MOV_REG (sign- or zero-extend per operand signedness) before MOP_CMP. Flipped csmith seed 174 to PASS; zero regressions across 1..200.
 - **Narrow-to-wide *global/local* store dropped widening (`g_int64 = int32_expr`)** (codegen_burg.cc): companion to the MEM_REF fix — the VAR_DECL store path (used for `global = rhs` and `local = rhs`) had the same gap. For `g_41 = g_25` where `g_41` is `int64_t` and `g_25` is `int32_t`, lc emitted a 32-bit value into a vreg then stored it 64-bit, leaving the upper 32 bits as zero (instead of sign-extending). Fix: same widening insertion as the MEM_REF path, before MOP_STORE / MOP_STORE_GLOBAL. Flipped csmith seed 155 to PASS; zero regressions across 1..200.
 - **Narrow-to-wide indirect store dropped widening (`*ptr = narrow_int`)** (codegen_burg.cc): in the `MEM_REF` store path for `MODIFY_EXPR`, the codegen emitted `MOP_STORE_IND` with `op_size = lhs_sz` but never widened the RHS value. For shapes like `(**g_1082) = (..., **l_2067)` where LHS is `int64_t*` and RHS evaluates to int32, the prior `MOP_LOAD_IND` only wrote 32 bits to the destination vreg, leaving the upper 32 bits garbage; the subsequent `movq` then stored that garbage into the int64 slot — producing patterns like `0xffffffff00000000` in csmith globals. Fix: before the store, when `lhs_sz > rhs_sz` and `rhs_sz ∈ {1,2,4}`, emit a widening `MOP_MOV_REG` (sign-extend or zero-extend per `rhs->type` signedness). Flipped csmith seed 128 to PASS; zero regressions across 1..200.
 - **Single-register struct return truncated to 32 bits** (codegen_burg.cc): in the "Normal scalar return" branch (return value fits in one GP register, e.g. an 8-byte `struct S1`), `op_size` was set only for integer/pointer return types — aggregates fell through to the emitter default of 4 bytes. When IRA placed the value in a callee-saved reg (e.g. `%rbx`), the epilogue emitted `movl %ebx, %eax` and silently dropped the upper 4 bytes of the struct. Linear-scan masked the bug by allocating the value directly into `%rax`. Fix: add aggregate branch that sets `mov_ret.op_size = 8` for the single-register struct return path. Flipped csmith seed 98 to PASS under IRA; zero regressions across 1..200.

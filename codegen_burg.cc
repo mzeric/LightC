@@ -2764,6 +2764,45 @@ private:
                 int cmp_sz = get_cmp_op_size(node->ir_node);
                 (void)sz0; (void)sz1; (void)cmp_sz;
             }
+            // Widen narrow integer operands up to cmp_op_size before the compare.
+            // Without this, e.g. an int32 -1 (loaded with movl which zero-extends to
+            // 64-bit) compared against a long constant with cmpq sees 0xFFFFFFFF as
+            // a positive 4294967295 rather than -1.
+            if (!is_fp) {
+                int cmp_sz = get_cmp_op_size(node->ir_node);
+                anode op0 = ANODE_OPERAND(node->ir_node, 0);
+                anode op1 = ANODE_OPERAND(node->ir_node, 1);
+                int sz0 = get_op_size(op0);
+                int sz1 = get_op_size(op1);
+                if (vleft >= 0 && sz0 > 0 && cmp_sz > sz0 && (sz0 == 1 || sz0 == 2 || sz0 == 4)) {
+                    bool op0_unsigned = (op0 && op0->type && op0->type->is_integer()) ?
+                        static_cast<const lightc::IntegerType*>(op0->type)->is_unsigned() : false;
+                    int vw = mf_->new_vreg();
+                    MInsn ext;
+                    ext.op = MOP_MOV_REG;
+                    ext.vd = vw;
+                    ext.vs[0] = vleft;
+                    ext.op_size = cmp_sz;
+                    ext.src_size = sz0;
+                    ext.is_unsigned = op0_unsigned;
+                    mf_->emit(ext);
+                    vleft = vw;
+                }
+                if (vright >= 0 && sz1 > 0 && cmp_sz > sz1 && (sz1 == 1 || sz1 == 2 || sz1 == 4)) {
+                    bool op1_unsigned = (op1 && op1->type && op1->type->is_integer()) ?
+                        static_cast<const lightc::IntegerType*>(op1->type)->is_unsigned() : false;
+                    int vw = mf_->new_vreg();
+                    MInsn ext;
+                    ext.op = MOP_MOV_REG;
+                    ext.vd = vw;
+                    ext.vs[0] = vright;
+                    ext.op_size = cmp_sz;
+                    ext.src_size = sz1;
+                    ext.is_unsigned = op1_unsigned;
+                    mf_->emit(ext);
+                    vright = vw;
+                }
+            }
             MInsn cmp;
             cmp.op = is_fp ? MOP_FCMP : MOP_CMP;
             cmp.vs[0] = vleft;
