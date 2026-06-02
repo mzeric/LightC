@@ -1470,6 +1470,24 @@ private:
                         rhs_code == TRUTH_ANDIF_EXPR || rhs_code == TRUTH_ORIF_EXPR ||
                         rhs_code == TRUTH_NOT_EXPR || rhs_code == TRUTH_XOR_EXPR)
                         is_fp = false;
+                    if (!is_fp) {
+                        int lhs_sz = get_op_size(lhs);
+                        int rhs_sz = get_op_size(rhs);
+                        if (lhs_sz > rhs_sz && (rhs_sz == 1 || rhs_sz == 2 || rhs_sz == 4)) {
+                            bool rhs_unsigned = (rhs && rhs->type && rhs->type->is_integer()) ?
+                                static_cast<const lightc::IntegerType*>(rhs->type)->is_unsigned() : false;
+                            int vw = mf_->new_vreg();
+                            MInsn ext;
+                            ext.op = MOP_MOV_REG;
+                            ext.vd = vw;
+                            ext.vs[0] = vr;
+                            ext.op_size = lhs_sz;
+                            ext.src_size = rhs_sz;
+                            ext.is_unsigned = rhs_unsigned;
+                            mf_->emit(ext);
+                            vr = vw;
+                        }
+                    }
                     MInsn store;
                     // Check if this is a global variable
                     if (g_global_vars.count(lhs)) {
