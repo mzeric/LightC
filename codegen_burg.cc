@@ -1604,6 +1604,22 @@ private:
                         }
                     }
                 } else if (offset == 0) {
+                    int lhs_sz = get_op_size(lhs);
+                    int rhs_sz = get_op_size(rhs);
+                    if (lhs_sz > rhs_sz && (rhs_sz == 1 || rhs_sz == 2 || rhs_sz == 4)) {
+                        bool rhs_unsigned = (rhs && rhs->type && rhs->type->is_integer()) ?
+                            static_cast<const lightc::IntegerType*>(rhs->type)->is_unsigned() : false;
+                        int vw = mf_->new_vreg();
+                        MInsn ext;
+                        ext.op = MOP_MOV_REG;
+                        ext.vd = vw;
+                        ext.vs[0] = vr;
+                        ext.op_size = lhs_sz;
+                        ext.src_size = rhs_sz;
+                        ext.is_unsigned = rhs_unsigned;
+                        mf_->emit(ext);
+                        vr = vw;
+                    }
                     MInsn store;
                     store.op = MOP_STORE_IND;
                     store.vs[0] = vbase;
@@ -1611,6 +1627,22 @@ private:
                     store.op_size = get_op_size(lhs);
                     mf_->emit(store);
                 } else {
+                    int lhs_sz = get_op_size(lhs);
+                    int rhs_sz = get_op_size(rhs);
+                    if (lhs_sz > rhs_sz && (rhs_sz == 1 || rhs_sz == 2 || rhs_sz == 4)) {
+                        bool rhs_unsigned = (rhs && rhs->type && rhs->type->is_integer()) ?
+                            static_cast<const lightc::IntegerType*>(rhs->type)->is_unsigned() : false;
+                        int vw = mf_->new_vreg();
+                        MInsn ext;
+                        ext.op = MOP_MOV_REG;
+                        ext.vd = vw;
+                        ext.vs[0] = vr;
+                        ext.op_size = lhs_sz;
+                        ext.src_size = rhs_sz;
+                        ext.is_unsigned = rhs_unsigned;
+                        mf_->emit(ext);
+                        vr = vw;
+                    }
                     int voff = mf_->new_vreg();
                     MInsn mov_off;
                     mov_off.op = MOP_MOV_IMM;
