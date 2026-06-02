@@ -1228,17 +1228,57 @@ void emit_final_assembly(MachineFunction &mf, MFRegisterAllocator *ra, TargetABI
             }
 
             case MOP_RET_STRUCT2: {
-                // Return 2-eightbyte struct from stack: load directly to %rax/%rdx
-                // Use %rax as temp for second eightbyte to avoid dependency
-                printf("    movq %d(%%rbp), %%rdx\n", insn.fp_offset + 8);
+                int sz = insn.op_size > 0 ? insn.op_size : 16;
                 printf("    movq %d(%%rbp), %%rax\n", insn.fp_offset);
+                int tail = sz - 8;
+                if (tail >= 8) {
+                    printf("    movq %d(%%rbp), %%rdx\n", insn.fp_offset + 8);
+                } else if (tail > 0) {
+                    printf("    xorl %%edx, %%edx\n");
+                    int off = 8;
+                    int shift = 0;
+                    while (tail > 0) {
+                        int chunk = tail >= 4 ? 4 : tail >= 2 ? 2 : 1;
+                        if (chunk == 4)
+                            printf("    movl %d(%%rbp), %%ecx\n", insn.fp_offset + off);
+                        else if (chunk == 2)
+                            printf("    movzwl %d(%%rbp), %%ecx\n", insn.fp_offset + off);
+                        else
+                            printf("    movzbl %d(%%rbp), %%ecx\n", insn.fp_offset + off);
+                        if (shift > 0)
+                            printf("    shlq $%d, %%rcx\n", shift);
+                        printf("    orq %%rcx, %%rdx\n");
+                        off += chunk;
+                        shift += chunk * 8;
+                        tail -= chunk;
+                    }
+                }
                 break;
             }
 
             case MOP_CAPTURE_STRUCT2: {
-                // Caller capture: after call, store %rax → fp_offset, %rdx → fp_offset+8
+                int sz = insn.op_size > 0 ? insn.op_size : 16;
                 printf("    movq %%rax, %d(%%rbp)\n", insn.fp_offset);
-                printf("    movq %%rdx, %d(%%rbp)\n", insn.fp_offset + 8);
+                int tail = sz - 8;
+                if (tail >= 8) {
+                    printf("    movq %%rdx, %d(%%rbp)\n", insn.fp_offset + 8);
+                } else if (tail > 0) {
+                    printf("    movq %%rdx, %%rcx\n");
+                    int off = 8;
+                    while (tail > 0) {
+                        int chunk = tail >= 4 ? 4 : tail >= 2 ? 2 : 1;
+                        if (chunk == 4)
+                            printf("    movl %%ecx, %d(%%rbp)\n", insn.fp_offset + off);
+                        else if (chunk == 2)
+                            printf("    movw %%cx, %d(%%rbp)\n", insn.fp_offset + off);
+                        else
+                            printf("    movb %%cl, %d(%%rbp)\n", insn.fp_offset + off);
+                        if (tail > chunk)
+                            printf("    shrq $%d, %%rcx\n", chunk * 8);
+                        off += chunk;
+                        tail -= chunk;
+                    }
+                }
                 break;
             }
 

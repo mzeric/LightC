@@ -163,9 +163,10 @@ public:
                 } else if (loc.kind == ArgLoc::REG_GP) {
                     bool is_agg = val->type && val->type->is_aggregate();
                     if (is_agg && loc.num_regs > 1) {
-                        // Struct passed in multiple registers: load each eightbyte
                         int base_off = locs_.get_offset(val);
-                        for (int i = 0; i < loc.num_regs; i++) {
+                        int total_sz = val->type ? val->type->size() : loc.num_regs * 8;
+                        for (int i = 0, off = 0; i < loc.num_regs && off < total_sz; i++) {
+                            int chunk = aggregate_chunk_size(total_sz - off);
                             int vreg = mf_->new_vreg();
                             MInsn mov;
                             mov.op = MOP_MOV_REG;
@@ -173,15 +174,18 @@ public:
                             mov.vs[0] = -1;
                             mov.abi_reg = ABI_GP_ARG;
                             mov.abi_index = loc.regs[i];
-                            mov.ptr_sz = true;
+                            mov.op_size = chunk;
+                            mov.ptr_sz = (chunk == 8);
                             mf_->emit(mov);
 
                             MInsn store;
                             store.op = MOP_STORE;
                             store.vs[0] = vreg;
-                            store.fp_offset = base_off + i * 8;
-                            store.ptr_sz = true;
+                            store.fp_offset = base_off + off;
+                            store.op_size = chunk;
+                            store.ptr_sz = (chunk == 8);
                             mf_->emit(store);
+                            off += chunk;
                         }
                     } else {
                         // Integer/pointer param: load from GP register to stack
@@ -211,29 +215,11 @@ public:
                     // On entry: [ret_addr] is at (%rsp), old %rbp pushed, so args start at 16(%rbp)
                     bool is_agg = val->type && val->type->is_aggregate();
                     int sz = val->type ? val->type->size() : 8;
-                    int num_words = is_agg ? ((sz + 7) / 8) : 1;
                     int base_off = 16 + loc.index * 8;  // offset from %rbp to stack arg
 
-                    if (is_agg && num_words > 1) {
-                        // Multi-word struct on stack: load each eightbyte
+                    if (is_agg && sz > 8) {
                         int dest_off = locs_.get_offset(val);
-                        for (int i = 0; i < num_words; i++) {
-                            int vreg = mf_->new_vreg();
-                            MInsn load;
-                            load.op = MOP_LOAD;
-                            load.vd = vreg;
-                            load.fp_offset = base_off + i * 8;
-                            load.ptr_sz = true;
-                            load.abi_reg = ABI_NONE;
-                            mf_->emit(load);
-
-                            MInsn store;
-                            store.op = MOP_STORE;
-                            store.vs[0] = vreg;
-                            store.fp_offset = dest_off + i * 8;
-                            store.ptr_sz = true;
-                            mf_->emit(store);
-                        }
+                        emit_aggregate_copy(stack_addr(dest_off), stack_addr(base_off), sz);
                     } else {
                         int vreg = mf_->new_vreg();
                         MInsn load;
@@ -374,6 +360,133 @@ private:
         case NE_EXPR: return CC_NE;
         default: return CC_EQ;
         }
+    }
+
+    struct AggregateAddr {
+        enum Kind { STACK, GLOBAL, POINTER } kind;
+        int fp_offset;
+        const char *label;
+        int base_vreg;
+        int byte_offset;
+    };
+
+    static AggregateAddr stack_addr(int fp_offset) {
+        AggregateAddr a;
+        a.kind = AggregateAddr::STACK;
+        a.fp_offset = fp_offset;
+        a.label = nullptr;
+        a.base_vreg = -1;
+        a.byte_offset = 0;
+        return a;
+    }
+
+    static AggregateAddr global_addr(const char *label, int byte_offset = 0) {
+        AggregateAddr a;
+        a.kind = AggregateAddr::GLOBAL;
+        a.fp_offset = 0;
+        a.label = label ? label : "unknown";
+        a.base_vreg = -1;
+        a.byte_offset = byte_offset;
+        return a;
+    }
+
+    static AggregateAddr pointer_addr(int base_vreg, int byte_offset = 0) {
+        AggregateAddr a;
+        a.kind = AggregateAddr::POINTER;
+        a.fp_offset = 0;
+        a.label = nullptr;
+        a.base_vreg = base_vreg;
+        a.byte_offset = byte_offset;
+        return a;
+    }
+
+    static int aggregate_chunk_size(int remaining) {
+        if (remaining >= 8) return 8;
+        if (remaining >= 4) return 4;
+        if (remaining >= 2) return 2;
+        return 1;
+    }
+
+    void emit_aggregate_load(const AggregateAddr &src, int offset, int size, int vreg) {
+        MInsn load;
+        load.vd = vreg;
+        load.op_size = size;
+        load.ptr_sz = (size == 8);
+        load.is_unsigned = true;
+        int total = src.byte_offset + offset;
+
+        if (src.kind == AggregateAddr::STACK) {
+            load.op = MOP_LOAD;
+            load.fp_offset = src.fp_offset + total;
+        } else if (src.kind == AggregateAddr::GLOBAL) {
+            load.op = MOP_LOAD_GLOBAL;
+            load.label = src.label ? src.label : "unknown";
+            load.fp_offset = total;
+        } else {
+            load.op = MOP_LOAD_IND;
+            load.vs[0] = src.base_vreg;
+            load.imm = total;
+        }
+        mf_->emit(load);
+    }
+
+    void emit_aggregate_store(const AggregateAddr &dst, int offset, int size, int vreg) {
+        MInsn store;
+        store.op_size = size;
+        store.ptr_sz = (size == 8);
+        int total = dst.byte_offset + offset;
+
+        if (dst.kind == AggregateAddr::STACK) {
+            store.op = MOP_STORE;
+            store.vs[0] = vreg;
+            store.fp_offset = dst.fp_offset + total;
+        } else if (dst.kind == AggregateAddr::GLOBAL) {
+            store.op = MOP_STORE_GLOBAL;
+            store.vs[0] = vreg;
+            store.label = dst.label ? dst.label : "unknown";
+            store.fp_offset = total;
+        } else {
+            store.op = MOP_STORE_IND;
+            store.vs[0] = dst.base_vreg;
+            store.vs[1] = vreg;
+            store.imm = total;
+        }
+        mf_->emit(store);
+    }
+
+    void emit_aggregate_copy(const AggregateAddr &dst, const AggregateAddr &src, int size) {
+        for (int off = 0; off < size; ) {
+            int chunk = aggregate_chunk_size(size - off);
+            int vreg = mf_->new_vreg();
+            emit_aggregate_load(src, off, chunk, vreg);
+            emit_aggregate_store(dst, off, chunk, vreg);
+            off += chunk;
+        }
+    }
+
+    AggregateAddr aggregate_addr_for_arg(anode arg) {
+        anode base_var = arg;
+        if (base_var && anode_code(base_var) == IR_SSA_NAME)
+            base_var = ((anode_ssa_name*)base_var)->var;
+
+        if (base_var && anode_code(base_var) == VAR_DECL &&
+            g_global_vars.count(base_var) > 0) {
+            anode nm = decl_name(base_var);
+            return global_addr(nm ? IDENTIFIER_POINTER(nm) : "unknown");
+        }
+
+        if (base_var && anode_code(base_var) == MEM_REF) {
+            anode base = ANODE_OPERAND(base_var, 0);
+            anode off_node = ANODE_OPERAND(base_var, 1);
+            int base_vreg = emit_expr(base);
+            int byte_off = 0;
+            if (off_node && anode_code(off_node) == INTEGER_CST)
+                byte_off = (int)((anode_int_cst*)off_node)->int_cst;
+            return pointer_addr(base_vreg, byte_off);
+        }
+
+        locs_.alloc(base_var);
+        return stack_addr(locs_.get_offset(base_var));
     }
 
     // Check if a function call is a __builtin_* that should be inlined
@@ -940,6 +1053,9 @@ private:
             bool is_global;
             std::string label;
             int global_off;
+            bool is_pointer;
+            int base_vreg;
+            int pointer_off;
         };
         struct RegArg {
             int vreg;
@@ -963,30 +1079,37 @@ private:
 
             if (loc.kind == ArgLoc::STACK) {
                 int arg_sz = is_agg ? arg_type->size() : (arg_type ? arg_type->size() : 8);
-                int num_words = (arg_sz + 7) / 8;
 
-                if (is_agg && num_words > 1) {
+                if (is_agg && arg_sz > 8) {
                     anode base_var = arg;
                     if (anode_code(arg) == IR_SSA_NAME)
                         base_var = ((anode_ssa_name*)arg)->var;
                     int acode = anode_code(base_var);
+                    AggregateAddr src = aggregate_addr_for_arg(arg);
 
-                    for (int i = 0; i < num_words; i++) {
+                    for (int off = 0; off < arg_sz; ) {
+                        int chunk = aggregate_chunk_size(arg_sz - off);
                         StackArg sa;
                         sa.vreg = -1;
-                        sa.size_bytes = 8;
+                        sa.size_bytes = chunk;
                         sa.is_global = false;
                         sa.global_off = 0;
-                        if (acode == VAR_DECL && g_global_vars.count(base_var)) {
-                            anode nm = decl_name(base_var);
+                        sa.is_pointer = false;
+                        sa.base_vreg = -1;
+                        sa.pointer_off = 0;
+                        if (src.kind == AggregateAddr::GLOBAL) {
                             sa.is_global = true;
-                            sa.label = nm ? IDENTIFIER_POINTER(nm) : "unknown";
-                            sa.global_off = i * 8;
+                            sa.label = src.label ? src.label : "unknown";
+                            sa.global_off = src.byte_offset + off;
+                        } else if (src.kind == AggregateAddr::POINTER) {
+                            sa.is_pointer = true;
+                            sa.base_vreg = src.base_vreg;
+                            sa.pointer_off = src.byte_offset + off;
                         } else {
-                            locs_.alloc(base_var);
-                            sa.fp_offset = locs_.get_offset(base_var) + i * 8;
+                            sa.fp_offset = src.fp_offset + off;
                         }
                         stack_args.push_back(sa);
+                        off += chunk;
                     }
                 } else {
                     int vr = emit_expr(arg);
@@ -996,44 +1119,29 @@ private:
                     sa.size_bytes = 8;
                     sa.is_global = false;
                     sa.global_off = 0;
+                    sa.is_pointer = false;
+                    sa.base_vreg = -1;
+                    sa.pointer_off = 0;
                     stack_args.push_back(sa);
                 }
             } else if (is_agg && loc.kind == ArgLoc::REG_GP && loc.num_regs > 1) {
-                anode base_var = arg;
-                if (anode_code(arg) == IR_SSA_NAME)
-                    base_var = ((anode_ssa_name*)arg)->var;
-                int acode = anode_code(base_var);
-
-                for (int i = 0; i < loc.num_regs; i++) {
+                int arg_sz = arg_type ? arg_type->size() : loc.num_regs * 8;
+                AggregateAddr src = aggregate_addr_for_arg(arg);
+                for (int i = 0, off = 0; i < loc.num_regs && off < arg_sz; i++) {
+                    int chunk = aggregate_chunk_size(arg_sz - off);
                     int vreg = mf_->new_vreg();
-                    if (acode == VAR_DECL && g_global_vars.count(base_var)) {
-                        MInsn load;
-                        load.op = MOP_LOAD_GLOBAL;
-                        load.vd = vreg;
-                        anode nm = decl_name(base_var);
-                        load.label = nm ? IDENTIFIER_POINTER(nm) : "unknown";
-                        load.ptr_sz = true;
-                        load.fp_offset = i * 8;
-                        mf_->emit(load);
-                    } else {
-                        locs_.alloc(base_var);
-                        MInsn load;
-                        load.op = MOP_LOAD;
-                        load.vd = vreg;
-                        load.fp_offset = locs_.get_offset(base_var) + i * 8;
-                        load.ptr_sz = true;
-                        mf_->emit(load);
-                    }
+                    emit_aggregate_load(src, off, chunk, vreg);
 
                     RegArg ra;
                     ra.vreg = vreg;
                     ra.reg_index = loc.regs[i];
-                    ra.op_size = 0;
-                    ra.is_unsigned = false;
-                    ra.ptr_sz = true;
+                    ra.op_size = chunk;
+                    ra.is_unsigned = true;
+                    ra.ptr_sz = (chunk == 8);
                     ra.is_sse = false;
                     ra.is_double = false;
                     reg_args.push_back(ra);
+                    off += chunk;
                 }
             } else {
                 int vr = emit_expr(arg);
@@ -1084,15 +1192,25 @@ private:
                     load.op = MOP_LOAD_GLOBAL;
                     load.vd = vr;
                     load.label = strdup(stack_args[i].label.c_str());
-                    load.ptr_sz = true;
+                    load.op_size = stack_args[i].size_bytes;
+                    load.ptr_sz = (stack_args[i].size_bytes == 8);
+                    load.is_unsigned = true;
                     load.fp_offset = stack_args[i].global_off;
                     mf_->emit(load);
                 } else {
                     MInsn load;
-                    load.op = MOP_LOAD;
                     load.vd = vr;
-                    load.fp_offset = stack_args[i].fp_offset;
-                    load.ptr_sz = true;
+                    if (stack_args[i].is_pointer) {
+                        load.op = MOP_LOAD_IND;
+                        load.vs[0] = stack_args[i].base_vreg;
+                        load.imm = stack_args[i].pointer_off;
+                    } else {
+                        load.op = MOP_LOAD;
+                        load.fp_offset = stack_args[i].fp_offset;
+                    }
+                    load.op_size = stack_args[i].size_bytes;
+                    load.ptr_sz = (stack_args[i].size_bytes == 8);
+                    load.is_unsigned = true;
                     mf_->emit(load);
                 }
             }
@@ -1175,34 +1293,18 @@ private:
                                 int dst_off = locs_.get_offset(var);
                                 bool src_is_global = g_global_vars.count(init_var) > 0;
                                 int src_off = 0;
+                                const char *src_gname = nullptr;
                                 if (!src_is_global) {
                                     locs_.alloc(init_var);
                                     src_off = locs_.get_offset(init_var);
+                                } else {
+                                    anode nm = decl_name(init_var);
+                                    src_gname = nm ? IDENTIFIER_POINTER(nm) : "unknown";
                                 }
-                                for (int i = 0; i < num_eb; i++) {
-                                    int vreg = mf_->new_vreg();
-                                    MInsn load;
-                                    if (src_is_global) {
-                                        load.op = MOP_LOAD_GLOBAL;
-                                        load.vd = vreg;
-                                        anode nm = decl_name(init_var);
-                                        load.label = nm ? IDENTIFIER_POINTER(nm) : "unknown";
-                                        load.fp_offset = i * 8;
-                                        load.ptr_sz = true;
-                                    } else {
-                                        load.op = MOP_LOAD;
-                                        load.vd = vreg;
-                                        load.fp_offset = src_off + i * 8;
-                                        load.ptr_sz = true;
-                                    }
-                                    mf_->emit(load);
-                                    MInsn store;
-                                    store.op = MOP_STORE;
-                                    store.vs[0] = vreg;
-                                    store.fp_offset = dst_off + i * 8;
-                                    store.ptr_sz = true;
-                                    mf_->emit(store);
-                                }
+                                AggregateAddr src = src_is_global
+                                    ? global_addr(src_gname)
+                                    : stack_addr(src_off);
+                                emit_aggregate_copy(stack_addr(dst_off), src, sz);
                                 continue;
                             }
                         }
@@ -1309,45 +1411,7 @@ private:
                     off = (int)((anode_int_cst*)offset_node)->int_cst;
 
                 int temp_off = locs_.get_offset(temp);
-                for (int eb = 0; eb < num_eb; eb++) {
-                    int vreg = mf_->new_vreg();
-                    MInsn load;
-                    load.op = MOP_LOAD;
-                    load.vd = vreg;
-                    load.fp_offset = temp_off + eb * 8;
-                    load.ptr_sz = true;
-                    mf_->emit(load);
-
-                    int store_off = off + eb * 8;
-                    if (store_off == 0) {
-                        MInsn store;
-                        store.op = MOP_STORE_IND;
-                        store.vs[0] = vbase;
-                        store.vs[1] = vreg;
-                        store.ptr_sz = true;
-                        mf_->emit(store);
-                    } else {
-                        int voff = mf_->new_vreg();
-                        MInsn mov_off;
-                        mov_off.op = MOP_MOV_IMM;
-                        mov_off.vd = voff;
-                        mov_off.imm = store_off;
-                        mf_->emit(mov_off);
-                        int vaddr = mf_->new_vreg();
-                        MInsn add;
-                        add.op = MOP_ADD;
-                        add.vd = vaddr;
-                        add.vs[0] = vbase;
-                        add.vs[1] = voff;
-                        mf_->emit(add);
-                        MInsn store;
-                        store.op = MOP_STORE_IND;
-                        store.vs[0] = vaddr;
-                        store.vs[1] = vreg;
-                        store.ptr_sz = true;
-                        mf_->emit(store);
-                    }
-                }
+                emit_aggregate_copy(pointer_addr(vbase, off), stack_addr(temp_off), lhs_sz);
                 break;
             }
 
@@ -1362,7 +1426,6 @@ private:
             // LHS is already normalized by lower.cc: VAR_DECL, PARM_DECL, or MEM_REF
             if (anode_code(lhs) == VAR_DECL || anode_code(lhs) == PARM_DECL) {
                 if (is_struct_copy) {
-                    // Multi-eightbyte struct copy: copy each eightbyte from rhs to lhs
                     bool lhs_is_global = (anode_code(lhs_var) == VAR_DECL &&
                                           g_global_vars.count(lhs_var) > 0);
                     int lhs_off = 0;
@@ -1375,7 +1438,6 @@ private:
                         lhs_off = locs_.get_offset(lhs_var);
                     }
 
-                    // Determine source variable
                     anode rhs_var = rhs;
                     if (anode_code(rhs) == IR_SSA_NAME)
                         rhs_var = ((anode_ssa_name*)rhs)->var;
@@ -1402,62 +1464,14 @@ private:
                         rhs_off = locs_.get_offset(rhs_var);
                     }
 
-                    for (int i = 0; i < num_eb; i++) {
-                        int vreg = mf_->new_vreg();
-                        MInsn load;
-                        if (rhs_is_global) {
-                            load.op = MOP_LOAD_GLOBAL;
-                            load.vd = vreg;
-                            load.label = rhs_gname;
-                            load.fp_offset = i * 8;
-                            load.ptr_sz = true;
-                        } else if (rhs_is_memref) {
-                            int total_off = rhs_const_off + i * 8;
-                            int load_from;
-                            if (total_off == 0) {
-                                load_from = rhs_vbase_ptr;
-                            } else {
-                                int voff = mf_->new_vreg();
-                                MInsn mov_off;
-                                mov_off.op = MOP_MOV_IMM;
-                                mov_off.vd = voff;
-                                mov_off.imm = total_off;
-                                mf_->emit(mov_off);
-                                load_from = mf_->new_vreg();
-                                MInsn add_insn;
-                                add_insn.op = MOP_ADD;
-                                add_insn.vd = load_from;
-                                add_insn.vs[0] = rhs_vbase_ptr;
-                                add_insn.vs[1] = voff;
-                                mf_->emit(add_insn);
-                            }
-                            load.op = MOP_LOAD_IND;
-                            load.vd = vreg;
-                            load.vs[0] = load_from;
-                            load.ptr_sz = true;
-                        } else {
-                            load.op = MOP_LOAD;
-                            load.vd = vreg;
-                            load.fp_offset = rhs_off + i * 8;
-                            load.ptr_sz = true;
-                        }
-                        mf_->emit(load);
-
-                        MInsn store;
-                        if (lhs_is_global) {
-                            store.op = MOP_STORE_GLOBAL;
-                            store.vs[0] = vreg;
-                            store.label = lhs_gname;
-                            store.fp_offset = i * 8;
-                            store.ptr_sz = true;
-                        } else {
-                            store.op = MOP_STORE;
-                            store.vs[0] = vreg;
-                            store.fp_offset = lhs_off + i * 8;
-                            store.ptr_sz = true;
-                        }
-                        mf_->emit(store);
-                    }
+                    AggregateAddr dst = lhs_is_global
+                        ? global_addr(lhs_gname)
+                        : stack_addr(lhs_off);
+                    AggregateAddr src = rhs_is_global
+                        ? global_addr(rhs_gname)
+                        : (rhs_is_memref ? pointer_addr(rhs_vbase_ptr, rhs_const_off)
+                                         : stack_addr(rhs_off));
+                    emit_aggregate_copy(dst, src, lhs_sz);
                 } else {
                     bool is_fp = is_float_expr(lhs);
                     // Fallback: if LHS has no type info, check RHS
@@ -1521,106 +1535,39 @@ private:
                     offset = (int)((anode_int_cst*)offset_node)->int_cst;
 
                 if (lhs_is_agg && lhs_sz > 4) {
-                    // Multi-eightbyte struct copy through pointer
                     anode rhs_var = rhs;
                     if (anode_code(rhs) == IR_SSA_NAME)
                         rhs_var = ((anode_ssa_name*)rhs)->var;
 
-                    // Determine rhs source: global, MEM_REF, or local
                     bool rhs_is_global = (anode_code(rhs_var) == VAR_DECL &&
                                           g_global_vars.count(rhs_var) > 0);
                     bool rhs_is_memref = (anode_code(rhs_var) == MEM_REF ||
                                           anode_code(rhs) == MEM_REF);
                     int rhs_vbase_ptr = -1;
                     int rhs_const_off = 0;
-                    if (rhs_is_memref) {
+                    int rhs_stack_off = 0;
+                    const char *rhs_gname = nullptr;
+                    if (rhs_is_global) {
+                        anode nm = decl_name(rhs_var);
+                        rhs_gname = nm ? IDENTIFIER_POINTER(nm) : "unknown";
+                    } else if (rhs_is_memref) {
                         anode rhs_mr = (anode_code(rhs) == MEM_REF) ? rhs : rhs_var;
                         anode rhs_base_node = ANODE_OPERAND(rhs_mr, 0);
                         anode rhs_off_node = ANODE_OPERAND(rhs_mr, 1);
                         rhs_vbase_ptr = emit_expr(rhs_base_node);
                         if (rhs_off_node && anode_code(rhs_off_node) == INTEGER_CST)
                             rhs_const_off = (int)((anode_int_cst*)rhs_off_node)->int_cst;
+                    } else {
+                        locs_.alloc(rhs_var);
+                        rhs_stack_off = locs_.get_offset(rhs_var);
                     }
 
-                    for (int eb = 0; eb < num_eb; eb++) {
-                        int vreg = mf_->new_vreg();
-                        if (rhs_is_global) {
-                            MInsn load;
-                            load.op = MOP_LOAD_GLOBAL;
-                            load.vd = vreg;
-                            anode nm = decl_name(rhs_var);
-                            load.label = nm ? IDENTIFIER_POINTER(nm) : "unknown";
-                            load.fp_offset = eb * 8;
-                            load.ptr_sz = true;
-                            mf_->emit(load);
-                        } else if (rhs_is_memref) {
-                            int total_off = rhs_const_off + eb * 8;
-                            int load_from;
-                            if (total_off == 0) {
-                                load_from = rhs_vbase_ptr;
-                            } else {
-                                int voff = mf_->new_vreg();
-                                MInsn mov_off;
-                                mov_off.op = MOP_MOV_IMM;
-                                mov_off.vd = voff;
-                                mov_off.imm = total_off;
-                                mf_->emit(mov_off);
-                                load_from = mf_->new_vreg();
-                                MInsn add_insn;
-                                add_insn.op = MOP_ADD;
-                                add_insn.vd = load_from;
-                                add_insn.vs[0] = rhs_vbase_ptr;
-                                add_insn.vs[1] = voff;
-                                mf_->emit(add_insn);
-                            }
-                            MInsn load;
-                            load.op = MOP_LOAD_IND;
-                            load.vd = vreg;
-                            load.vs[0] = load_from;
-                            load.ptr_sz = true;
-                            mf_->emit(load);
-                        } else {
-                            locs_.alloc(rhs_var);
-                            MInsn load;
-                            load.op = MOP_LOAD;
-                            load.vd = vreg;
-                            load.fp_offset = locs_.get_offset(rhs_var) + eb * 8;
-                            load.ptr_sz = true;
-                            mf_->emit(load);
-                        }
-
-                        int store_off = offset + eb * 8;
-                        if (store_off == 0) {
-                            MInsn store;
-                            store.op = MOP_STORE_IND;
-                            store.vs[0] = vbase;
-                            store.vs[1] = vreg;
-                            store.ptr_sz = true;
-                            mf_->emit(store);
-                        } else {
-                            int voff = mf_->new_vreg();
-                            MInsn mov_off;
-                            mov_off.op = MOP_MOV_IMM;
-                            mov_off.vd = voff;
-                            mov_off.imm = store_off;
-                            mf_->emit(mov_off);
-
-                            int vaddr = mf_->new_vreg();
-                            MInsn add_insn;
-                            add_insn.op = MOP_ADD;
-                            add_insn.vd = vaddr;
-                            add_insn.vs[0] = vbase;
-                            add_insn.vs[1] = voff;
-                            mf_->emit(add_insn);
-
-                            MInsn store;
-                            store.op = MOP_STORE_IND;
-                            store.vs[0] = vaddr;
-                            store.vs[1] = vreg;
-                            store.ptr_sz = true;
-                            mf_->emit(store);
-                        }
-                    }
+                    AggregateAddr dst = pointer_addr(vbase, offset);
+                    AggregateAddr src = rhs_is_global
+                        ? global_addr(rhs_gname)
+                        : (rhs_is_memref ? pointer_addr(rhs_vbase_ptr, rhs_const_off)
+                                         : stack_addr(rhs_stack_off));
+                    emit_aggregate_copy(dst, src, lhs_sz);
                 } else if (offset == 0) {
                     int lhs_sz = get_op_size(lhs);
                     int rhs_sz = get_op_size(rhs);
@@ -1820,17 +1767,18 @@ private:
                 if (anode_code(retval) == IR_SSA_NAME)
                     src_var = ((anode_ssa_name*)retval)->var;
                 int src_sz = retval->type ? retval->type->size() : 8;
-                int num_eb = (src_sz + 7) / 8;
 
                 bool src_is_global = (anode_code(src_var) == VAR_DECL &&
                                       g_global_vars.count(src_var) > 0);
                 bool src_is_memref = (anode_code(src_var) == MEM_REF ||
                                       anode_code(retval) == MEM_REF);
                 int src_off = 0;
+                const char *src_gname = nullptr;
                 int src_vbase_ptr = -1;
                 int src_const_off = 0;
                 if (src_is_global) {
-                    // handled per-eightbyte below
+                    anode nm = decl_name(src_var);
+                    src_gname = nm ? IDENTIFIER_POINTER(nm) : "unknown";
                 } else if (src_is_memref) {
                     anode src_mr = (anode_code(retval) == MEM_REF) ? retval : src_var;
                     anode src_base = ANODE_OPERAND(src_mr, 0);
@@ -1843,84 +1791,11 @@ private:
                     src_off = locs_.get_offset(src_var);
                 }
 
-                // Store each eightbyte from source to sret pointer
-                for (int i = 0; i < num_eb; i++) {
-                    // Load eightbyte from source
-                    int vreg = mf_->new_vreg();
-                    MInsn load;
-                    if (src_is_global) {
-                        load.op = MOP_LOAD_GLOBAL;
-                        load.vd = vreg;
-                        anode nm = decl_name(src_var);
-                        load.label = nm ? IDENTIFIER_POINTER(nm) : "unknown";
-                        load.fp_offset = i * 8;
-                        load.ptr_sz = true;
-                    } else if (src_is_memref) {
-                        int total_off = src_const_off + i * 8;
-                        int load_from;
-                        if (total_off == 0) {
-                            load_from = src_vbase_ptr;
-                        } else {
-                            int voff = mf_->new_vreg();
-                            MInsn mov_off;
-                            mov_off.op = MOP_MOV_IMM;
-                            mov_off.vd = voff;
-                            mov_off.imm = total_off;
-                            mf_->emit(mov_off);
-                            load_from = mf_->new_vreg();
-                            MInsn add_insn;
-                            add_insn.op = MOP_ADD;
-                            add_insn.vd = load_from;
-                            add_insn.vs[0] = src_vbase_ptr;
-                            add_insn.vs[1] = voff;
-                            mf_->emit(add_insn);
-                        }
-                        load.op = MOP_LOAD_IND;
-                        load.vd = vreg;
-                        load.vs[0] = load_from;
-                        load.ptr_sz = true;
-                    } else {
-                        load.op = MOP_LOAD;
-                        load.vd = vreg;
-                        load.fp_offset = src_off + i * 8;
-                        load.ptr_sz = true;
-                    }
-                    mf_->emit(load);
-
-                    // Store to sret pointer with offset via ADD+SPLIT_IND
-                    if (i == 0) {
-                        // First eightbyte: store directly (offset 0)
-                        MInsn store;
-                        store.op = MOP_STORE_IND;
-                        store.vs[0] = sret_vr;
-                        store.vs[1] = vreg;
-                        store.ptr_sz = true;
-                        mf_->emit(store);
-                    } else {
-                        // Non-zero offset: add offset to sret ptr, then store
-                        int voff = mf_->new_vreg();
-                        MInsn mov_off;
-                        mov_off.op = MOP_MOV_IMM;
-                        mov_off.vd = voff;
-                        mov_off.imm = i * 8;
-                        mf_->emit(mov_off);
-
-                        int vaddr = mf_->new_vreg();
-                        MInsn add;
-                        add.op = MOP_ADD;
-                        add.vd = vaddr;
-                        add.vs[0] = sret_vr;
-                        add.vs[1] = voff;
-                        mf_->emit(add);
-
-                        MInsn store;
-                        store.op = MOP_STORE_IND;
-                        store.vs[0] = vaddr;
-                        store.vs[1] = vreg;
-                        store.ptr_sz = true;
-                        mf_->emit(store);
-                    }
-                }
+                AggregateAddr src = src_is_global
+                    ? global_addr(src_gname)
+                    : (src_is_memref ? pointer_addr(src_vbase_ptr, src_const_off)
+                                     : stack_addr(src_off));
+                emit_aggregate_copy(pointer_addr(sret_vr), src, src_sz);
 
                 // Return sret pointer in %rax (x86-64 ABI: callee returns %rdi in %rax)
                 MInsn mov_ret;
@@ -1949,24 +1824,10 @@ private:
                     sentinel->type = retval->type ? retval->type : src_var->type;
                     src_off = locs_.alloc(sentinel);
                     int sz = sentinel->type ? sentinel->type->size() : 16;
-                    int num_eb = (sz + 7) / 8;
-                    for (int i = 0; i < num_eb; i++) {
-                        int vreg = mf_->new_vreg();
-                        MInsn load;
-                        load.op = MOP_LOAD_GLOBAL;
-                        load.vd = vreg;
-                        anode nm = decl_name(src_var);
-                        load.label = nm ? IDENTIFIER_POINTER(nm) : "unknown";
-                        load.fp_offset = i * 8;
-                        load.ptr_sz = true;
-                        mf_->emit(load);
-                        MInsn store;
-                        store.op = MOP_STORE;
-                        store.vs[0] = vreg;
-                        store.fp_offset = src_off + i * 8;
-                        store.ptr_sz = true;
-                        mf_->emit(store);
-                    }
+                    anode nm = decl_name(src_var);
+                    emit_aggregate_copy(stack_addr(src_off),
+                                        global_addr(nm ? IDENTIFIER_POINTER(nm) : "unknown"),
+                                        sz);
                 } else if (src_is_memref) {
                     // Return-via-pointer: e.g. `return (*g_ptr);` where ptr has aggregate pointee.
                     // Load each eightbyte through the pointer into a temp stack slot,
@@ -1986,41 +1847,9 @@ private:
                     sentinel->type = retval->type ? retval->type : src_var->type;
                     src_off = locs_.alloc(sentinel);
                     int sz = sentinel->type ? sentinel->type->size() : 16;
-                    int num_eb = (sz + 7) / 8;
-                    for (int i = 0; i < num_eb; i++) {
-                        int total_off = src_const_off + i * 8;
-                        int load_from;
-                        if (total_off == 0) {
-                            load_from = src_vbase_ptr;
-                        } else {
-                            int voff = mf_->new_vreg();
-                            MInsn mov_off;
-                            mov_off.op = MOP_MOV_IMM;
-                            mov_off.vd = voff;
-                            mov_off.imm = total_off;
-                            mf_->emit(mov_off);
-                            load_from = mf_->new_vreg();
-                            MInsn add_insn;
-                            add_insn.op = MOP_ADD;
-                            add_insn.vd = load_from;
-                            add_insn.vs[0] = src_vbase_ptr;
-                            add_insn.vs[1] = voff;
-                            mf_->emit(add_insn);
-                        }
-                        int vreg = mf_->new_vreg();
-                        MInsn load;
-                        load.op = MOP_LOAD_IND;
-                        load.vd = vreg;
-                        load.vs[0] = load_from;
-                        load.ptr_sz = true;
-                        mf_->emit(load);
-                        MInsn store;
-                        store.op = MOP_STORE;
-                        store.vs[0] = vreg;
-                        store.fp_offset = src_off + i * 8;
-                        store.ptr_sz = true;
-                        mf_->emit(store);
-                    }
+                    emit_aggregate_copy(stack_addr(src_off),
+                                        pointer_addr(src_vbase_ptr, src_const_off),
+                                        sz);
                 } else {
                     locs_.alloc(src_var);
                     src_off = locs_.get_offset(src_var);
@@ -2029,6 +1858,7 @@ private:
                 MInsn ret2;
                 ret2.op = MOP_RET_STRUCT2;
                 ret2.fp_offset = src_off;
+                ret2.op_size = mf_->func_ret_type ? mf_->func_ret_type->size() : 16;
                 mf_->emit(ret2);
             } else if (retval) {
                 // Normal scalar return (integer, pointer, single-register, float)
@@ -3265,6 +3095,7 @@ private:
                 MInsn cap;
                 cap.op = MOP_CAPTURE_STRUCT2;
                 cap.fp_offset = dest_off;
+                cap.op_size = call_type ? call_type->size() : 16;
 
                 mf_->emit(cap);
 
@@ -3789,6 +3620,7 @@ private:
                 MInsn cap;
                 cap.op = MOP_CAPTURE_STRUCT2;
                 cap.fp_offset = dest_off;
+                cap.op_size = ret_type ? ret_type->size() : 16;
                 mf_->emit(cap);
 
                 int vd = mf_->new_vreg();

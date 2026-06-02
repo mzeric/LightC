@@ -14,7 +14,7 @@ FAIL=0
 ERROR=0
 
 # Test cases: name=expected_exit_code
-TESTS="arith=8 div=5 sub=12 div_simple=14 div_test=16 for=45 ptr=42 ptr_simple=42 array=60 struct=7 zero_width_bitfield_init=0 compound_literal=0 restrict_typedef=0"
+TESTS="arith=8 div=5 sub=12 div_simple=14 div_test=16 for=45 ptr=42 ptr_simple=42 array=60 struct=7 zero_width_bitfield_init=0 compound_literal=0 restrict_typedef=0 aggregate_copy_tail=0 aggregate_memref_arg=0 packed_bitfield_zero_tail=0"
 
 for entry in $TESTS; do
     name=${entry%=*}

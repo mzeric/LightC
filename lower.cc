@@ -180,6 +180,21 @@ static anode make_zero() {
     return zero;
 }
 
+static int aggregate_zero_chunk_size(int remaining) {
+    if (remaining >= 8) return 8;
+    if (remaining >= 4) return 4;
+    if (remaining >= 2) return 2;
+    return 1;
+}
+
+static const lightc::Type *integer_type_for_size(int size) {
+    if (!g_type_ctx) return nullptr;
+    if (size == 8) return g_type_ctx->ulong_ty;
+    if (size == 4) return g_type_ctx->uint_ty;
+    if (size == 2) return g_type_ctx->ushort_ty;
+    return g_type_ctx->uchar_ty;
+}
+
 static anode make_int_cst(int val) {
     anode_int_cst *cst = new anode_int_cst(val);
     cst->type = g_type_ctx ? g_type_ctx->int_ty : nullptr;
@@ -1250,13 +1265,17 @@ static void lower_constructor_init(anode var, anode ctor, anode_seq *pre) {
         if (has_bitfield) {
             int sz = st->size();
             if (sz <= 0) sz = 4;
-            // Zero the storage by storing 0 to each 4-byte word
-            for (int off = 0; off < sz; off += 4) {
+            for (int off = 0; off < sz; ) {
+                int chunk = aggregate_zero_chunk_size(sz - off);
+                const lightc::Type *chunk_ty = integer_type_for_size(chunk);
                 anode mem = build_stmt(MEM_REF, base_addr, make_int_cst(off));
-                mem->type = g_type_ctx->int_ty;
-                anode zero_store = build_stmt(INIT_EXPR, mem, make_zero());
-                zero_store->type = g_type_ctx->int_ty;
+                mem->type = chunk_ty;
+                anode zero_val = make_zero();
+                zero_val->type = chunk_ty;
+                anode zero_store = build_stmt(INIT_EXPR, mem, zero_val);
+                zero_store->type = chunk_ty;
                 lower_and_add(zero_store, pre);
+                off += chunk;
             }
         }
 
