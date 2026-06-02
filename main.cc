@@ -4,6 +4,7 @@
 #include <vector>
 #include <string>
 #include <set>
+#include <map>
 #include "lexer.h"
 #include "anode.h"
 #include "parse.hh"
@@ -23,6 +24,40 @@ extern void build_ssa_legacy(basic_block_t *p);
 
 // Global variable tracking: set of VAR_DECL anodes that are at file scope
 std::set<anode> g_global_vars;
+
+struct StaticCompoundLiteral {
+    std::string label;
+    anode expr;
+};
+
+static std::vector<StaticCompoundLiteral> g_static_compound_literals;
+static std::map<anode, std::string> g_static_compound_literal_labels;
+
+static std::string intern_static_compound_literal(anode expr) {
+    auto it = g_static_compound_literal_labels.find(expr);
+    if (it != g_static_compound_literal_labels.end())
+        return it->second;
+
+    char buf[64];
+    snprintf(buf, sizeof(buf), ".Lcompound_literal_%zu", g_static_compound_literals.size());
+    std::string label = buf;
+    g_static_compound_literal_labels[expr] = label;
+    g_static_compound_literals.push_back({label, expr});
+    return label;
+}
+
+static anode compound_literal_static_init(anode expr) {
+    anode init = expr ? ANODE_OPERAND(expr, 0) : NULL;
+    const lightc::Type *ty = expr ? expr->type : nullptr;
+    if (init && ANODE_CODE(init) == CONSTRUCTOR && ty &&
+        !ty->is_array() && !ty->is_aggregate()) {
+        anode list = ANODE_OPERAND(init, 0);
+        return list ? ANODE_VALUE(list) : NULL;
+    }
+    return init;
+}
+
+static void emit_pending_static_compound_literals(int &str_label);
 
 // Resolve ADDR_EXPR target to (base_symbol_name, byte_offset).
 // Returns true if successfully resolved, false if unsupported.
@@ -66,6 +101,11 @@ static bool resolve_static_addr(anode target, std::string &sym, long long &offse
         }
         return false;
     }
+    if (ANODE_CODE(target) == COMPOUND_LITERAL_EXPR) {
+        sym = intern_static_compound_literal(target);
+        offset = 0;
+        return true;
+    }
     return false;
 }
 
@@ -84,7 +124,10 @@ static void emit_global_init_value(anode init, const lightc::Type *ty, int &str_
     int sz = ty ? ty->size() : 4;
     if (sz <= 0) sz = 4;
 
-    if (ANODE_CODE(init) == CONSTRUCTOR) {
+    if (ANODE_CODE(init) == COMPOUND_LITERAL_EXPR && ty && ty->is_pointer()) {
+        std::string label = intern_static_compound_literal(init);
+        printf("    .quad %s\n", label.c_str());
+    } else if (ANODE_CODE(init) == CONSTRUCTOR) {
         anode elems = ANODE_OPERAND(init, 0);
         if (ty && ty->is_array()) {
             auto *arr = static_cast<const lightc::ArrayType*>(ty);
@@ -272,6 +315,20 @@ static void emit_global_init_value(anode init, const lightc::Type *ty, int &str_
     }
 }
 
+static void emit_pending_static_compound_literals(int &str_label) {
+    static size_t emitted = 0;
+    while (emitted < g_static_compound_literals.size()) {
+        StaticCompoundLiteral item = g_static_compound_literals[emitted++];
+        const lightc::Type *ty = item.expr ? item.expr->type : nullptr;
+        int sz = ty ? ty->size() : 4;
+        if (sz <= 0) sz = 4;
+
+        printf("    .align %d\n", sz >= 8 ? 8 : 4);
+        printf("%s:\n", item.label.c_str());
+        emit_global_init_value(compound_literal_static_init(item.expr), ty, str_label);
+    }
+}
+
 void usage(const char* prog) {
     fprintf(stderr, "Usage: %s [options] [input.c]\n", prog);
     fprintf(stderr, "If no input file is given, reads from stdin.\n\n");
@@ -418,6 +475,11 @@ int main(int argc, char** argv){
 				}
 			}
 		}
+		if (!g_static_compound_literals.empty()) {
+			if (!has_data) { printf("    .data\n"); has_data = true; }
+			emit_pending_static_compound_literals(str_label);
+		}
+
 		// Second pass: emit .bss for uninitialized globals
 		for (anode stmt = top_ast_node; stmt; stmt = ANODE_CHAIN(stmt)) {
 			if (ANODE_CODE(stmt) != DECL_STMT) continue;

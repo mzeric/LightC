@@ -336,6 +336,38 @@ static anode type_size_node(const lightc::Type *ty) {
 	return new anode_int_cst(ty->size());
 }
 
+static int initializer_list_length(anode list) {
+	int n = 0;
+	for (anode t = list; t; t = ANODE_CHAIN(t))
+		n++;
+	return n;
+}
+
+static const lightc::Type *infer_compound_literal_type(const lightc::Type *ty,
+						       anode init_list) {
+	if (!ty || ty->is_array() || ty->is_aggregate())
+		return ty;
+
+	int n = initializer_list_length(init_list);
+	if (n > 1)
+		return g_type_ctx->get_array_type(ty, n);
+
+	anode first = init_list ? ANODE_VALUE(init_list) : NULL;
+	if (first && ANODE_CODE(first) == STRING_CST && ty->is_integer() && ty->size() == 1) {
+		int len = ((anode_string_cst*)first)->length + 1;
+		return g_type_ctx->get_array_type(ty, len);
+	}
+	return ty;
+}
+
+static anode build_compound_literal_expr(const lightc::Type *ty, anode init_list) {
+	anode ctor = build_stmt(CONSTRUCTOR, init_list);
+	anode expr = build_stmt(COMPOUND_LITERAL_EXPR, ctor);
+	expr->type = infer_compound_literal_type(ty, init_list);
+	ctor->type = expr->type;
+	return expr;
+}
+
 %}
 
 %%
@@ -468,8 +500,12 @@ postfix_expression
 	| postfix_expression DEC_OP{
 		$$ = build_stmt(POSTDECREMENT_EXPR, $1, incr_step_node($1->type));
 	}
-	| '(' type_name ')' LEFT_BRACE initializer_list RIGHT_BRACE { $$ = NULL; }
-	| '(' type_name ')' LEFT_BRACE initializer_list ',' RIGHT_BRACE { $$ = NULL; }
+	| '(' type_name ')' LEFT_BRACE initializer_list RIGHT_BRACE {
+		$$ = build_compound_literal_expr($2, $5);
+	}
+	| '(' type_name ')' LEFT_BRACE initializer_list ',' RIGHT_BRACE {
+		$$ = build_compound_literal_expr($2, $5);
+	}
 	;
 
 argument_expression_list
@@ -861,8 +897,7 @@ declaration_specifiers   // 各种声明类型
 		$$ = TypeBuilder::combine($1, $2, g_type_ctx);
 	}
 	| type_qualifier {
-		//$$ = new QualType($1);
-		//std::cout << "isConst: " << $1->hasConst() << std::endl;
+		$$ = NULL;
 	}
 	| type_qualifier declaration_specifiers{
 
@@ -1116,13 +1151,13 @@ enumerator
 
 type_qualifier
 	: CONST{
-		//$$ = new QualType(QualType::Qualifier_Const);
+		$$ = NULL;
 	}
 	| RESTRICT{
-		//$$ = new QualType(QualType::Qualifier_Restrict);
+		$$ = NULL;
 	}
 	| VOLATILE{
-		//$$ = new QualType(QualType::Qualifier_Volatile);
+		$$ = NULL;
 	}
 	| ATOMIC { $$ = NULL; }
 	;
@@ -1260,8 +1295,22 @@ direct_declarator /* 代表所有声明语句中的变量 */
 		check("函数指针_declarator");
 		$$ = $2;
 	}/* 下面都是数组声明 */
-	| direct_declarator '[' type_qualifier_list assignment_expression ']'{check("1");}
-	| direct_declarator '[' type_qualifier_list ']'{check("1");}
+	| direct_declarator '[' type_qualifier_list assignment_expression ']'{
+		$$ = $1;
+		if ($4 && ANODE_CODE($4) == INTEGER_CST) {
+			int dim = ((anode_int_cst*)$4)->cst();
+			((anode_decl*)$$)->array_length = dim;
+			((anode_decl*)$$)->array_dims.push_back(dim);
+		} else {
+			((anode_decl*)$$)->array_length = -1;
+			((anode_decl*)$$)->array_dims.push_back(-1);
+		}
+	}
+	| direct_declarator '[' type_qualifier_list ']'{
+		$$ = $1;
+		((anode_decl*)$$)->array_length = -1;
+		((anode_decl*)$$)->array_dims.push_back(-1);
+	}
 	| direct_declarator '[' assignment_expression ']'{
 		$$ = $1;
 		if ($3 && ANODE_CODE($3) == INTEGER_CST) {
@@ -1273,9 +1322,33 @@ direct_declarator /* 代表所有声明语句中的变量 */
 			((anode_decl*)$$)->array_dims.push_back(-1);
 		}
 	}
-	| direct_declarator '[' STATIC type_qualifier_list assignment_expression ']'{check("1");}
-	| direct_declarator '[' type_qualifier_list STATIC assignment_expression ']'{check("1");}
-	| direct_declarator '[' type_qualifier_list '*' ']'{check("1");}
+	| direct_declarator '[' STATIC type_qualifier_list assignment_expression ']'{
+		$$ = $1;
+		if ($5 && ANODE_CODE($5) == INTEGER_CST) {
+			int dim = ((anode_int_cst*)$5)->cst();
+			((anode_decl*)$$)->array_length = dim;
+			((anode_decl*)$$)->array_dims.push_back(dim);
+		} else {
+			((anode_decl*)$$)->array_length = -1;
+			((anode_decl*)$$)->array_dims.push_back(-1);
+		}
+	}
+	| direct_declarator '[' type_qualifier_list STATIC assignment_expression ']'{
+		$$ = $1;
+		if ($5 && ANODE_CODE($5) == INTEGER_CST) {
+			int dim = ((anode_int_cst*)$5)->cst();
+			((anode_decl*)$$)->array_length = dim;
+			((anode_decl*)$$)->array_dims.push_back(dim);
+		} else {
+			((anode_decl*)$$)->array_length = -1;
+			((anode_decl*)$$)->array_dims.push_back(-1);
+		}
+	}
+	| direct_declarator '[' type_qualifier_list '*' ']'{
+		$$ = $1;
+		((anode_decl*)$$)->array_length = -1;
+		((anode_decl*)$$)->array_dims.push_back(-1);
+	}
 	| direct_declarator '[' '*' ']'{check("1");}
 	| direct_declarator '[' ']'{
 		$$ = $1;

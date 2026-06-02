@@ -423,6 +423,7 @@ enum lower_status lower_and_add(anode stmt, anode_seq *pre) {
 
 // forward declarations
 static anode build_scaled_addr(anode base, anode index, int elem_size, anode_seq *pre);
+static anode materialize_compound_literal(anode expr, anode_seq *pre);
 
 // ── lower_address: get the address of a base for MEM_REF ─────────────
 
@@ -463,6 +464,10 @@ anode lower_address(anode base, anode_seq *pre) {
         // ptr->field → address is the pointer value
         return lower_rvalue(ANODE_OPERAND(base, 0), pre);
     }
+    if (ANODE_CODE(base) == COMPOUND_LITERAL_EXPR) {
+        anode obj = materialize_compound_literal(base, pre);
+        return build_addr_expr(obj);
+    }
     return lower_rvalue(base, pre);
 }
 
@@ -489,6 +494,8 @@ static anode build_scaled_addr(anode base, anode index, int elem_size, anode_seq
 anode normalize_lhs(anode lhs, anode_seq *pre) {
     if (!lhs) return lhs;
     switch (ANODE_CODE(lhs)) {
+    case COMPOUND_LITERAL_EXPR:
+        return materialize_compound_literal(lhs, pre);
     case VAR_DECL:
     case PARM_DECL:
     case RESULT_DECL:
@@ -551,6 +558,31 @@ anode normalize_lhs(anode lhs, anode_seq *pre) {
 }
 
 void lower_self_mod_expr(anode expr, anode_seq *pre);
+static void lower_constructor_init(anode var, anode ctor, anode_seq *pre);
+
+static anode first_constructor_value(anode ctor) {
+    if (!ctor || ANODE_CODE(ctor) != CONSTRUCTOR)
+        return ctor;
+    anode list = ANODE_OPERAND(ctor, 0);
+    return list ? ANODE_VALUE(list) : make_zero();
+}
+
+static anode materialize_compound_literal(anode expr, anode_seq *pre) {
+    const lightc::Type *ty = expr ? expr->type : nullptr;
+    anode tmp = create_tmp_var_raw(ty, "compound");
+    anode init = expr ? ANODE_OPERAND(expr, 0) : NULL;
+
+    if (init && ANODE_CODE(init) == CONSTRUCTOR && ty &&
+        (ty->is_array() || ty->is_aggregate())) {
+        lower_constructor_init(tmp, init, pre);
+    } else {
+        anode val = lower_rvalue(first_constructor_value(init), pre);
+        anode store = build_stmt(INIT_EXPR, tmp, val);
+        store->type = ty;
+        lower_and_add(store, pre);
+    }
+    return tmp;
+}
 
 // ── lower_rvalue: lower any expression to an atom ────────────────────
 
@@ -560,6 +592,12 @@ anode lower_rvalue(anode expr, anode_seq *pre) {
     if (is_ir_atom(expr)) return expr;
 
     switch (ANODE_CODE(expr)) {
+    case COMPOUND_LITERAL_EXPR: {
+        anode obj = materialize_compound_literal(expr, pre);
+        if (obj && obj->type && obj->type->is_array())
+            return build_addr_expr(obj);
+        return obj;
+    }
     case ARRAY_REF: {
         anode base = ANODE_OPERAND(expr, 0);
         anode index = ANODE_OPERAND(expr, 1);
