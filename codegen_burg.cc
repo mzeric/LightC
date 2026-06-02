@@ -1938,6 +1938,8 @@ private:
 
                 bool src_is_global = (anode_code(src_var) == VAR_DECL &&
                                       g_global_vars.count(src_var) > 0);
+                bool src_is_memref = (anode_code(src_var) == MEM_REF ||
+                                      anode_code(retval) == MEM_REF);
                 int src_off;
                 if (src_is_global) {
                     static int ret2_tmp_counter = 0;
@@ -1956,6 +1958,60 @@ private:
                         anode nm = decl_name(src_var);
                         load.label = nm ? IDENTIFIER_POINTER(nm) : "unknown";
                         load.fp_offset = i * 8;
+                        load.ptr_sz = true;
+                        mf_->emit(load);
+                        MInsn store;
+                        store.op = MOP_STORE;
+                        store.vs[0] = vreg;
+                        store.fp_offset = src_off + i * 8;
+                        store.ptr_sz = true;
+                        mf_->emit(store);
+                    }
+                } else if (src_is_memref) {
+                    // Return-via-pointer: e.g. `return (*g_ptr);` where ptr has aggregate pointee.
+                    // Load each eightbyte through the pointer into a temp stack slot,
+                    // then MOP_RET_STRUCT2 reads from that slot to %rax/%rdx.
+                    anode src_mr = (anode_code(retval) == MEM_REF) ? retval : src_var;
+                    anode src_base = ANODE_OPERAND(src_mr, 0);
+                    anode src_off_node = ANODE_OPERAND(src_mr, 1);
+                    int src_const_off = 0;
+                    if (src_off_node && anode_code(src_off_node) == INTEGER_CST)
+                        src_const_off = (int)((anode_int_cst*)src_off_node)->int_cst;
+                    int src_vbase_ptr = emit_expr(src_base);
+
+                    static int ret2_tmp_counter_mr = 0;
+                    char tmp_buf[32];
+                    snprintf(tmp_buf, sizeof(tmp_buf), "__ret2_mr_tmp_%d__", ret2_tmp_counter_mr++);
+                    anode sentinel = (anode)new anode_identifier(tmp_buf);
+                    sentinel->type = retval->type ? retval->type : src_var->type;
+                    src_off = locs_.alloc(sentinel);
+                    int sz = sentinel->type ? sentinel->type->size() : 16;
+                    int num_eb = (sz + 7) / 8;
+                    for (int i = 0; i < num_eb; i++) {
+                        int total_off = src_const_off + i * 8;
+                        int load_from;
+                        if (total_off == 0) {
+                            load_from = src_vbase_ptr;
+                        } else {
+                            int voff = mf_->new_vreg();
+                            MInsn mov_off;
+                            mov_off.op = MOP_MOV_IMM;
+                            mov_off.vd = voff;
+                            mov_off.imm = total_off;
+                            mf_->emit(mov_off);
+                            load_from = mf_->new_vreg();
+                            MInsn add_insn;
+                            add_insn.op = MOP_ADD;
+                            add_insn.vd = load_from;
+                            add_insn.vs[0] = src_vbase_ptr;
+                            add_insn.vs[1] = voff;
+                            mf_->emit(add_insn);
+                        }
+                        int vreg = mf_->new_vreg();
+                        MInsn load;
+                        load.op = MOP_LOAD_IND;
+                        load.vd = vreg;
+                        load.vs[0] = load_from;
                         load.ptr_sz = true;
                         mf_->emit(load);
                         MInsn store;
