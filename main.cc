@@ -162,10 +162,9 @@ static void emit_global_init_value(anode init, const lightc::Type *ty, int &str_
             };
             for (anode el = elems; el && idx < (int)fields.size(); idx++) {
                 auto &fld = fields[idx];
-                // Anonymous zero-width bitfield: an alignment-only marker that
-                // does not consume an initializer element. Skip without
-                // advancing `el`.
-                if (fld.bit_width == 0 && fld.bit_offset == 0) {
+                // Anonymous bitfields are layout-only members and do not
+                // consume initializer elements.
+                if (fld.bit_width >= 0 && fld.name.empty()) {
                     continue;
                 }
                 anode val = ANODE_VALUE(el);

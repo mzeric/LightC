@@ -1223,12 +1223,15 @@ static void lower_constructor_init(anode var, anode ctor, anode_seq *pre) {
         }
 
         int idx = 0;
-        for (anode el = init_list; el; el = ANODE_CHAIN(el), idx++) {
+        for (anode el = init_list; el && idx < (int)st->fields().size(); idx++) {
+            auto &fld = st->fields()[idx];
+            if (fld.bit_width >= 0 && fld.name.empty())
+                continue;
+
             anode val = ANODE_VALUE(el);
+            el = ANODE_CHAIN(el);
             if (!val) continue;
 
-            if (idx >= (int)st->fields().size()) break;
-            auto &fld = st->fields()[idx];
             int fld_offset = fld.offset;
             const lightc::Type *fld_ty = fld.type;
             int fld_size = fld_ty ? fld_ty->size() : 4;
