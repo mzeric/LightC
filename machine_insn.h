@@ -58,6 +58,8 @@ enum MOp {
     MOP_FNEG,         // xmm_dst = -xmm_src
     MOP_FLOAD,        // xmm = [rbp + fp_offset]
     MOP_FSTORE,       // [rbp + fp_offset] = xmm
+    MOP_FLOAD_GLOBAL, // xmm = [global_label]
+    MOP_FSTORE_GLOBAL,// [global_label] = xmm
     MOP_FLOAD_IND,    // xmm = [reg]
     MOP_FSTORE_IND,   // [reg] = xmm
     MOP_I2F,          // xmm = (float)int_reg  cvtsi2ss/cvtsi2sd
@@ -388,6 +390,12 @@ public:
             break;
         case MOP_FSTORE:
             fprintf(out, "FSTORE [%d(rbp)] v%d\n", insn.fp_offset, insn.vs[0]);
+            break;
+        case MOP_FLOAD_GLOBAL:
+            fprintf(out, "v%d = FLOAD_GLOBAL [%s]\n", insn.vd, insn.label ? insn.label : "?");
+            break;
+        case MOP_FSTORE_GLOBAL:
+            fprintf(out, "FSTORE_GLOBAL [%s], v%d\n", insn.label ? insn.label : "?", insn.vs[0]);
             break;
         case MOP_FLOAD_IND:
             fprintf(out, "v%d = FLOAD_IND v%d\n", insn.vd, insn.vs[0]);

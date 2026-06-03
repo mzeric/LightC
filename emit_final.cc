@@ -246,7 +246,8 @@ void emit_final_assembly(MachineFunction &mf, MFRegisterAllocator *ra, TargetABI
             if (insn.vd >= 0 && !ptr_vregs.count(insn.vd)) {
                 bool src_is_ptr = false;
                 // vs[0] of indirect ops is always a pointer (mark the base)
-                if ((insn.op == MOP_LOAD_IND || insn.op == MOP_STORE_IND) && insn.vs[0] >= 0) {
+                if ((insn.op == MOP_LOAD_IND || insn.op == MOP_STORE_IND ||
+                     insn.op == MOP_FLOAD_IND || insn.op == MOP_FSTORE_IND) && insn.vs[0] >= 0) {
                     if (!ptr_vregs.count(insn.vs[0])) {
                         ptr_vregs.insert(insn.vs[0]);
                         changed = true;
@@ -1715,6 +1716,45 @@ void emit_final_assembly(MachineFunction &mf, MFRegisterAllocator *ra, TargetABI
                            spill_offset(ra->get_spill_slot(insn.vs[0]), var_stack), src);
                 }
                 printf("    %s %s, %d(%%rbp)\n", mn, src, insn.fp_offset);
+                break;
+            }
+
+            case MOP_FLOAD_GLOBAL: {
+                const char *dst = xmm_name(insn.pd >= 0 ? insn.pd : 14);
+                const char *mn = insn.is_double ? "movsd" : "movss";
+                const char *name = insn.label ? insn.label : "unknown";
+                int goff = (int)insn.fp_offset;
+                const char *off_str = "";
+                char off_buf[32];
+                if (goff != 0) {
+                    snprintf(off_buf, sizeof(off_buf), "%+d", goff);
+                    off_str = off_buf;
+                }
+                printf("    %s %s%s(%%rip), %s\n", mn, name, off_str, dst);
+                if (insn.vd >= 0 && ra->is_spilled(insn.vd)) {
+                    printf("    %s %s, %d(%%rbp)\n", mn, dst,
+                           spill_offset(ra->get_spill_slot(insn.vd), var_stack));
+                }
+                break;
+            }
+
+            case MOP_FSTORE_GLOBAL: {
+                const char *src = xmm_name(insn.ps[0] >= 0 ? insn.ps[0] : 14);
+                const char *mn = insn.is_double ? "movsd" : "movss";
+                const char *name = insn.label ? insn.label : "unknown";
+                int goff = (int)insn.fp_offset;
+                const char *off_str = "";
+                char off_buf[32];
+                if (goff != 0) {
+                    snprintf(off_buf, sizeof(off_buf), "%+d", goff);
+                    off_str = off_buf;
+                }
+                if (insn.vs[0] >= 0 && ra->is_spilled(insn.vs[0])) {
+                    printf("    %s %d(%%rbp), %%xmm15\n", mn,
+                           spill_offset(ra->get_spill_slot(insn.vs[0]), var_stack));
+                    src = "%xmm15";
+                }
+                printf("    %s %s, %s%s(%%rip)\n", mn, src, name, off_str);
                 break;
             }
 

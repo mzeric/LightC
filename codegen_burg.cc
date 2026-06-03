@@ -826,6 +826,25 @@ private:
         return v;
     }
 
+    const lightc::Type *value_type(anode expr) {
+        if (!expr) return nullptr;
+        if (expr->type) return expr->type;
+        int code = anode_code(expr);
+        if (code == IR_SSA_NAME) {
+            anode var = ((anode_ssa_name*)expr)->var;
+            return var ? var->type : nullptr;
+        }
+        if (code == MEM_REF) {
+            anode base = ANODE_OPERAND(expr, 0);
+            const lightc::Type *base_ty = value_type(base);
+            if (base_ty && base_ty->is_pointer()) {
+                auto *pt = static_cast<const lightc::PointerType*>(base_ty);
+                return pt->pointee();
+            }
+        }
+        return nullptr;
+    }
+
     bool is_float_expr(anode expr) {
         if (!expr) return false;
         int code = anode_code(expr);
@@ -836,13 +855,9 @@ private:
             code == TRUTH_ANDIF_EXPR || code == TRUTH_ORIF_EXPR ||
             code == TRUTH_NOT_EXPR || code == TRUTH_XOR_EXPR)
             return false;
-        if (expr->type)
-            return expr->type->is_float();
+        if (const lightc::Type *ty = value_type(expr))
+            return ty->is_float();
         if (code == REAL_CST) return true;
-        if (code == IR_SSA_NAME) {
-            anode var = ((anode_ssa_name*)expr)->var;
-            return var && var->type && var->type->is_float();
-        }
         if (code == PLUS_EXPR || code == MINUS_EXPR || code == MULT_EXPR ||
             code == TRUNC_DIV_EXPR || code == NEGATE_EXPR ||
             code == CONVERT_EXPR || code == NOP_EXPR || code == NON_LVALUE_EXPR) {
@@ -858,8 +873,8 @@ private:
     // Get operand size in bytes from expression type (1=byte, 2=word, 4=dword, 8=qword)
     int get_op_size(anode expr) {
         if (!expr) return 0;
-        if (expr->type) {
-            int sz = expr->type->size();
+        if (const lightc::Type *ty = value_type(expr)) {
+            int sz = ty->size();
             if (sz == 1 || sz == 2 || sz == 4 || sz == 8) return sz;
         }
         // For MEM_REF with missing/invalid type, derive from pointer base's pointee
@@ -930,9 +945,10 @@ private:
     }
 
     bool is_type_unsigned(anode expr) {
-        if (!expr || !expr->type) return false;
-        if (expr->type->is_integer()) {
-            auto *it = static_cast<const lightc::IntegerType*>(expr->type);
+        const lightc::Type *ty = value_type(expr);
+        if (!ty) return false;
+        if (ty->is_integer()) {
+            auto *it = static_cast<const lightc::IntegerType*>(ty);
             return it->is_unsigned();
         }
         return false;
@@ -962,8 +978,9 @@ private:
 
     bool is_double_expr(anode expr) {
         if (!expr) return false;
-        if (expr->type && expr->type->is_float()) {
-            return expr->type->size() == 8;
+        const lightc::Type *ty = value_type(expr);
+        if (ty && ty->is_float()) {
+            return ty->size() == 8;
         }
         if (anode_code(expr) == REAL_CST)
             return ((anode_real_cst*)expr)->is_double_;
@@ -1505,7 +1522,7 @@ private:
                     MInsn store;
                     // Check if this is a global variable
                     if (g_global_vars.count(lhs)) {
-                        store.op = MOP_STORE_GLOBAL;
+                        store.op = is_fp ? MOP_FSTORE_GLOBAL : MOP_STORE_GLOBAL;
                         store.vs[0] = vr;
                         anode nm = decl_name(lhs);
                         store.label = nm ? IDENTIFIER_POINTER(nm) : "unknown";
@@ -1568,33 +1585,11 @@ private:
                         : (rhs_is_memref ? pointer_addr(rhs_vbase_ptr, rhs_const_off)
                                          : stack_addr(rhs_stack_off));
                     emit_aggregate_copy(dst, src, lhs_sz);
-                } else if (offset == 0) {
-                    int lhs_sz = get_op_size(lhs);
-                    int rhs_sz = get_op_size(rhs);
-                    if (lhs_sz > rhs_sz && (rhs_sz == 1 || rhs_sz == 2 || rhs_sz == 4)) {
-                        bool rhs_unsigned = (rhs && rhs->type && rhs->type->is_integer()) ?
-                            static_cast<const lightc::IntegerType*>(rhs->type)->is_unsigned() : false;
-                        int vw = mf_->new_vreg();
-                        MInsn ext;
-                        ext.op = MOP_MOV_REG;
-                        ext.vd = vw;
-                        ext.vs[0] = vr;
-                        ext.op_size = lhs_sz;
-                        ext.src_size = rhs_sz;
-                        ext.is_unsigned = rhs_unsigned;
-                        mf_->emit(ext);
-                        vr = vw;
-                    }
-                    MInsn store;
-                    store.op = MOP_STORE_IND;
-                    store.vs[0] = vbase;
-                    store.vs[1] = vr;
-                    store.op_size = get_op_size(lhs);
-                    mf_->emit(store);
                 } else {
+                    bool is_fp = is_float_expr(lhs);
                     int lhs_sz = get_op_size(lhs);
                     int rhs_sz = get_op_size(rhs);
-                    if (lhs_sz > rhs_sz && (rhs_sz == 1 || rhs_sz == 2 || rhs_sz == 4)) {
+                    if (!is_fp && lhs_sz > rhs_sz && (rhs_sz == 1 || rhs_sz == 2 || rhs_sz == 4)) {
                         bool rhs_unsigned = (rhs && rhs->type && rhs->type->is_integer()) ?
                             static_cast<const lightc::IntegerType*>(rhs->type)->is_unsigned() : false;
                         int vw = mf_->new_vreg();
@@ -1608,26 +1603,33 @@ private:
                         mf_->emit(ext);
                         vr = vw;
                     }
-                    int voff = mf_->new_vreg();
-                    MInsn mov_off;
-                    mov_off.op = MOP_MOV_IMM;
-                    mov_off.vd = voff;
-                    mov_off.imm = offset;
-                    mf_->emit(mov_off);
 
-                    int vaddr = mf_->new_vreg();
-                    MInsn add;
-                    add.op = MOP_ADD;
-                    add.vd = vaddr;
-                    add.vs[0] = vbase;
-                    add.vs[1] = voff;
-                    mf_->emit(add);
+                    int store_base = vbase;
+                    if (offset != 0) {
+                        int voff = mf_->new_vreg();
+                        MInsn mov_off;
+                        mov_off.op = MOP_MOV_IMM;
+                        mov_off.vd = voff;
+                        mov_off.imm = offset;
+                        mf_->emit(mov_off);
+
+                        int vaddr = mf_->new_vreg();
+                        MInsn add;
+                        add.op = MOP_ADD;
+                        add.vd = vaddr;
+                        add.vs[0] = vbase;
+                        add.vs[1] = voff;
+                        mf_->emit(add);
+                        store_base = vaddr;
+                    }
 
                     MInsn store;
-                    store.op = MOP_STORE_IND;
-                    store.vs[0] = vaddr;
+                    store.op = is_fp ? MOP_FSTORE_IND : MOP_STORE_IND;
+                    store.vs[0] = store_base;
                     store.vs[1] = vr;
                     store.op_size = get_op_size(lhs);
+                    store.is_fp = is_fp;
+                    store.is_double = is_fp && is_double_expr(lhs);
                     mf_->emit(store);
                 }
             }
@@ -2464,7 +2466,7 @@ private:
             // Check if this is a global variable
             if (anode_code(node->ir_node) == VAR_DECL &&
                 g_global_vars.count(node->ir_node)) {
-                insn.op = MOP_LOAD_GLOBAL;
+                insn.op = is_fp ? MOP_FLOAD_GLOBAL : MOP_LOAD_GLOBAL;
                 insn.vd = vd;
                 anode nm = decl_name(node->ir_node);
                 insn.label = nm ? IDENTIFIER_POINTER(nm) : "unknown";
@@ -2964,7 +2966,8 @@ private:
             if (offset == 0) {
                 int vd = mf_->new_vreg();
                 MInsn insn;
-                insn.op = MOP_LOAD_IND;
+                bool is_fp = is_float_expr(node->ir_node);
+                insn.op = is_fp ? MOP_FLOAD_IND : MOP_LOAD_IND;
                 insn.vd = vd;
                 insn.vs[0] = vleft;
                 if (node->ir_node && node->ir_node->type) {
@@ -2973,6 +2976,8 @@ private:
                     if (node->ir_node->type->is_pointer())
                         insn.ptr_sz = true;
                 }
+                insn.is_fp = is_fp;
+                insn.is_double = is_fp && is_double_expr(node->ir_node);
                 mf_->emit(insn);
                 return vd;
             } else {
@@ -2993,7 +2998,8 @@ private:
 
                 int vd = mf_->new_vreg();
                 MInsn load;
-                load.op = MOP_LOAD_IND;
+                bool is_fp = is_float_expr(node->ir_node);
+                load.op = is_fp ? MOP_FLOAD_IND : MOP_LOAD_IND;
                 load.vd = vd;
                 load.vs[0] = vaddr;
                 if (node->ir_node && node->ir_node->type) {
@@ -3002,6 +3008,8 @@ private:
                     if (node->ir_node->type->is_pointer())
                         load.ptr_sz = true;
                 }
+                load.is_fp = is_fp;
+                load.is_double = is_fp && is_double_expr(node->ir_node);
                 mf_->emit(load);
                 return vd;
             }
@@ -3176,7 +3184,7 @@ private:
             int vd = mf_->new_vreg();
             MInsn insn;
             if (anode_code(expr) == VAR_DECL && g_global_vars.count(expr)) {
-                insn.op = MOP_LOAD_GLOBAL;
+                insn.op = is_fp ? MOP_FLOAD_GLOBAL : MOP_LOAD_GLOBAL;
                 insn.vd = vd;
                 anode nm = decl_name(expr);
                 insn.label = nm ? IDENTIFIER_POINTER(nm) : "unknown";
@@ -3497,7 +3505,8 @@ private:
                 // Simple indirect load: vd = [base]
                 int vd = mf_->new_vreg();
                 MInsn insn;
-                insn.op = MOP_LOAD_IND;
+                bool is_fp = is_float_expr(expr);
+                insn.op = is_fp ? MOP_FLOAD_IND : MOP_LOAD_IND;
                 insn.vd = vd;
                 insn.vs[0] = vbase;
                 if (expr->type) {
@@ -3506,6 +3515,8 @@ private:
                     if (expr->type->is_pointer())
                         insn.ptr_sz = true;
                 }
+                insn.is_fp = is_fp;
+                insn.is_double = is_fp && is_double_expr(expr);
                 mf_->emit(insn);
                 return vd;
             } else {
@@ -3527,7 +3538,8 @@ private:
 
                 int vd = mf_->new_vreg();
                 MInsn load;
-                load.op = MOP_LOAD_IND;
+                bool is_fp = is_float_expr(expr);
+                load.op = is_fp ? MOP_FLOAD_IND : MOP_LOAD_IND;
                 load.vd = vd;
                 load.vs[0] = vaddr;
                 if (expr->type) {
@@ -3536,6 +3548,8 @@ private:
                     if (expr->type->is_pointer())
                         load.ptr_sz = true;
                 }
+                load.is_fp = is_fp;
+                load.is_double = is_fp && is_double_expr(expr);
                 mf_->emit(load);
                 return vd;
             }
