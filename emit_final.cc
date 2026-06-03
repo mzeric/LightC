@@ -166,6 +166,16 @@ static const char* preg_name_by_size(int r, int size) {
     }
 }
 
+static const char* preg_name_by_size_by_id(int id, int size) {
+    switch (size) {
+    case 1: return preg_name_8(id);
+    case 2: return preg_name_16(id);
+    case 4: return preg_name_32_by_id(id);
+    case 8: return preg_name_64_by_id(id);
+    default: return preg_name_32_by_id(id);
+    }
+}
+
 // Get mov mnemonic by operand size
 static const char* mov_mnemonic(int size) {
     switch (size) {
@@ -393,8 +403,7 @@ void emit_final_assembly(MachineFunction &mf, MFRegisterAllocator *ra, TargetABI
                 auto pn = [&](int r) -> const char* { return preg_name_by_size(r, sz); };
                 if (insn.abi_reg == ABI_GP_ARG || insn.abi_reg == ABI_SRET_PTR) {
                     // Callee loads param from ABI GP register to vreg
-                    const char* src = (sz == 8) ? preg_name_64_by_id(insn.abi_index)
-                                           : preg_name_32_by_id(insn.abi_index);
+                    const char* src = preg_name_by_size_by_id(insn.abi_index, sz);
                     const char* dst = pn(insn.pd >= 0 ? insn.pd : 0);
                     printf("    %s %s, %s\n", mn, src, dst);
                     if (insn.vd >= 0 && ra->is_spilled(insn.vd)) {
