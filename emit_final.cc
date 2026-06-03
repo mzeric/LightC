@@ -924,6 +924,79 @@ void emit_final_assembly(MachineFunction &mf, MFRegisterAllocator *ra, TargetABI
                 break;
             }
 
+            case MOP_POPCNT:
+            case MOP_PARITY: {
+                int sz = (insn.op_size == 8) ? 8 : 4;
+                const char *mn = (sz == 8) ? "popcntq" : "popcntl";
+                int dp = insn.pd >= 0 ? insn.pd : 0;
+                const char *dst = preg_name_by_size(dp, sz);
+                if (insn.vs[0] >= 0 && ra->is_spilled(insn.vs[0])) {
+                    printf("    %s %d(%%rbp), %s\n", mn,
+                           spill_offset(ra->get_spill_slot(insn.vs[0]), var_stack), dst);
+                } else {
+                    const char *src = preg_name_by_size(insn.ps[0] >= 0 ? insn.ps[0] : dp, sz);
+                    printf("    %s %s, %s\n", mn, src, dst);
+                }
+                if (insn.op == MOP_PARITY)
+                    printf("    andl $1, %s\n", preg_name_by_size(dp, 4));
+                if (insn.vd >= 0 && ra->is_spilled(insn.vd)) {
+                    printf("    movl %s, %d(%%rbp)\n", preg_name_by_size(dp, 4),
+                           spill_offset(ra->get_spill_slot(insn.vd), var_stack));
+                }
+                break;
+            }
+
+            case MOP_FFS: {
+                int sz = (insn.op_size == 8) ? 8 : 4;
+                int dp = insn.pd >= 0 ? insn.pd : 0;
+                const char *dst = preg_name_by_size(dp, sz);
+                const char *dst32 = preg_name_by_size(dp, 4);
+                const char *mov_mn = mov_mnemonic(sz);
+                const char *test_mn = (sz == 8) ? "testq" : "testl";
+                const char *bsf_mn = (sz == 8) ? "bsfq" : "bsfl";
+                if (insn.vs[0] >= 0 && ra->is_spilled(insn.vs[0])) {
+                    printf("    %s %d(%%rbp), %s\n", mov_mn,
+                           spill_offset(ra->get_spill_slot(insn.vs[0]), var_stack), dst);
+                } else if (insn.ps[0] >= 0 && insn.ps[0] != dp) {
+                    printf("    %s %s, %s\n", mov_mn, preg_name_by_size(insn.ps[0], sz), dst);
+                }
+                printf("    %s %s, %s\n", test_mn, dst, dst);
+                printf("    je .L_lightc_ffs_zero_%s_%zu\n", mf.func_name.c_str(), i);
+                printf("    %s %s, %s\n", bsf_mn, dst, dst);
+                printf("    addl $1, %s\n", dst32);
+                printf("    jmp .L_lightc_ffs_done_%s_%zu\n", mf.func_name.c_str(), i);
+                printf(".L_lightc_ffs_zero_%s_%zu:\n", mf.func_name.c_str(), i);
+                printf("    xorl %s, %s\n", dst32, dst32);
+                printf(".L_lightc_ffs_done_%s_%zu:\n", mf.func_name.c_str(), i);
+                if (insn.vd >= 0 && ra->is_spilled(insn.vd)) {
+                    printf("    movl %s, %d(%%rbp)\n", dst32,
+                           spill_offset(ra->get_spill_slot(insn.vd), var_stack));
+                }
+                break;
+            }
+
+            case MOP_CRC32QI: {
+                int dp = insn.pd >= 0 ? insn.pd : 0;
+                const char *dst32 = preg_name_by_size(dp, 4);
+                if (insn.vs[0] >= 0 && ra->is_spilled(insn.vs[0])) {
+                    printf("    movl %d(%%rbp), %s\n",
+                           spill_offset(ra->get_spill_slot(insn.vs[0]), var_stack), dst32);
+                } else if (insn.ps[0] >= 0 && insn.ps[0] != dp) {
+                    printf("    movl %s, %s\n", preg_name_by_size(insn.ps[0], 4), dst32);
+                }
+                if (insn.vs[1] >= 0 && ra->is_spilled(insn.vs[1])) {
+                    printf("    crc32b %d(%%rbp), %s\n",
+                           spill_offset(ra->get_spill_slot(insn.vs[1]), var_stack), dst32);
+                } else {
+                    printf("    crc32b %s, %s\n", preg_name_by_size(insn.ps[1] >= 0 ? insn.ps[1] : 0, 1), dst32);
+                }
+                if (insn.vd >= 0 && ra->is_spilled(insn.vd)) {
+                    printf("    movl %s, %d(%%rbp)\n", dst32,
+                           spill_offset(ra->get_spill_slot(insn.vd), var_stack));
+                }
+                break;
+            }
+
             case MOP_CMP: {
                 int sz = insn.op_size > 0 ? insn.op_size : (insn.ptr_sz ? 8 : 4);
                 const char* mn = mov_mnemonic(sz);

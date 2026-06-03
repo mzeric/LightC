@@ -30,6 +30,10 @@ enum MOp {
     MOP_SAR,          // vd = vs[0] >> vs[1]  (arithmetic/signed)
     MOP_NOT,          // vd = ~vs[0]
     MOP_NEG,          // vd = -vs[0]
+    MOP_POPCNT,       // vd = popcount(vs[0])
+    MOP_FFS,          // vd = ffs(vs[0])
+    MOP_PARITY,       // vd = popcount(vs[0]) & 1
+    MOP_CRC32QI,      // vd = crc32qi(vs[0], vs[1])
     MOP_CMP,          // flags = vs[0] cmp vs[1]
     MOP_JCC,          // j<cc> label
     MOP_JMP,          // jmp label
@@ -309,6 +313,18 @@ public:
             break;
         case MOP_NEG:
             fprintf(out, "v%d = NEG v%d\n", insn.vd, insn.vs[0]);
+            break;
+        case MOP_POPCNT:
+            fprintf(out, "v%d = POPCNT v%d\n", insn.vd, insn.vs[0]);
+            break;
+        case MOP_FFS:
+            fprintf(out, "v%d = FFS v%d\n", insn.vd, insn.vs[0]);
+            break;
+        case MOP_PARITY:
+            fprintf(out, "v%d = PARITY v%d\n", insn.vd, insn.vs[0]);
+            break;
+        case MOP_CRC32QI:
+            fprintf(out, "v%d = CRC32QI v%d, v%d\n", insn.vd, insn.vs[0], insn.vs[1]);
             break;
         case MOP_CMP:
             fprintf(out, "CMP v%d, v%d\n", insn.vs[0], insn.vs[1]);

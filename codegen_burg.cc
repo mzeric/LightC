@@ -515,6 +515,19 @@ private:
             return vd;
         }
 
+        auto emit_unary_bitop = [&](MOp op, int arg_size) -> int {
+            if (!args) return -1;
+            int va = emit_expr(ANODE_VALUE(args));
+            int vd = mf_->new_vreg();
+            MInsn insn;
+            insn.op = op;
+            insn.vd = vd;
+            insn.vs[0] = va;
+            insn.op_size = arg_size;
+            mf_->emit(insn);
+            return vd;
+        };
+
         // __builtin_bswap16/32/64(x)
         if (strncmp(fn_name, "__builtin_bswap", 15) == 0) {
             int bits = atoi(fn_name + 15);
@@ -541,18 +554,41 @@ private:
             }
         }
 
-        // __builtin_popcount(x) → emit popcnt
+        // __builtin_ffs(x) family: 1-based index of least significant set bit, or 0.
+        if (strcmp(fn_name, "__builtin_ffs") == 0)
+            return emit_unary_bitop(MOP_FFS, 4);
+        if (strcmp(fn_name, "__builtin_ffsl") == 0 ||
+            strcmp(fn_name, "__builtin_ffsll") == 0)
+            return emit_unary_bitop(MOP_FFS, 8);
+
+        // __builtin_popcount(x) family.
         if (strcmp(fn_name, "__builtin_popcount") == 0 ||
-            strcmp(fn_name, "__builtin_popcountl") == 0) {
-            if (!args) return -1;
-            int va = emit_expr(ANODE_VALUE(args));
+            strcmp(fn_name, "__builtin_popcountl") == 0)
+            return emit_unary_bitop(MOP_POPCNT, strcmp(fn_name, "__builtin_popcount") == 0 ? 4 : 8);
+        if (strcmp(fn_name, "__builtin_popcountll") == 0)
+            return emit_unary_bitop(MOP_POPCNT, 8);
+
+        // __builtin_parity(x) family.
+        if (strcmp(fn_name, "__builtin_parity") == 0 ||
+            strcmp(fn_name, "__builtin_parityl") == 0)
+            return emit_unary_bitop(MOP_PARITY, strcmp(fn_name, "__builtin_parity") == 0 ? 4 : 8);
+        if (strcmp(fn_name, "__builtin_parityll") == 0)
+            return emit_unary_bitop(MOP_PARITY, 8);
+
+        // __builtin_ia32_crc32qi(crc, byte) → x86-64 crc32b.
+        if (strcmp(fn_name, "__builtin_ia32_crc32qi") == 0) {
+            if (!args || !ANODE_CHAIN(args)) return -1;
+            int vcrc = emit_expr(ANODE_VALUE(args));
+            int vbyte = emit_expr(ANODE_VALUE(ANODE_CHAIN(args)));
             int vd = mf_->new_vreg();
-            // popcnt src, dst
-            MInsn mov;
-            mov.op = MOP_MOV_REG;
-            mov.vd = vd;
-            mov.vs[0] = va;
-            mf_->emit(mov);
+            MInsn insn;
+            insn.op = MOP_CRC32QI;
+            insn.vd = vd;
+            insn.vs[0] = vcrc;
+            insn.vs[1] = vbyte;
+            insn.op_size = 4;
+            insn.src_size = 1;
+            mf_->emit(insn);
             return vd;
         }
 
