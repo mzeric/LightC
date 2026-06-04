@@ -429,47 +429,7 @@ const lightc::Type *SemanticAnalyzer::analyze_call(anode expr) {
     // If fn is a variable, its type might be a function type
     if (fn_type->is_function()) {
         auto *fty = static_cast<const lightc::FunctionType *>(fn_type);
-
-        // Check argument count
-        int n_args = 0;
-        for (anode a = args; a; a = ANODE_CHAIN(a)) n_args++;
-
-        int n_params = fty->num_params();
-        if (!fty->is_variadic() && n_args != n_params) {
-            // Allow calling functions declared with unknown params (builtins)
-            if (n_params > 0) {
-                error("too %s arguments to function call "
-                      "(expected %d, have %d)",
-                      n_args < n_params ? "few" : "many", n_params, n_args);
-            }
-        }
-
-        // Check argument types
-        anode a = args;
-        for (int i = 0; i < n_params && a; i++, a = ANODE_CHAIN(a)) {
-            anode arg = ANODE_VALUE(a);
-            const lightc::Type *at = analyze_expr(arg);
-            const lightc::Type *pt = fty->param_types()[i];
-
-            if (at && pt && !lightc::TypeContext::types_equal(at, pt)) {
-                lightc::ConversionPlan plan =
-                    type_rules_.argument_conversion(pt, at);
-                if (plan.is_valid) {
-                    if (plan.needs_conversion)
-                        insert_conversion(&ANODE_VALUE(a), plan.target);
-                } else {
-                    error("incompatible type for argument %d of function call "
-                          "(expected %s, have %s)",
-                          i + 1, pt->to_string().c_str(),
-                          at->to_string().c_str());
-                }
-            }
-        }
-        if (fty->is_variadic())
-            apply_default_argument_promotions(a);
-
-        set_type(expr, fty->return_type());
-        return fty->return_type();
+        return analyze_call_with_function_type(expr, args, fty);
     }
 
     // If fn_type is a pointer to function, dereference it
@@ -477,47 +437,60 @@ const lightc::Type *SemanticAnalyzer::analyze_call(anode expr) {
         auto *pt = static_cast<const lightc::PointerType *>(fn_type);
         if (pt->pointee()->is_function()) {
             auto *fty = static_cast<const lightc::FunctionType *>(pt->pointee());
-
-            int n_args = 0;
-            for (anode a = args; a; a = ANODE_CHAIN(a)) n_args++;
-
-            int n_params = fty->num_params();
-            if (!fty->is_variadic() && n_args != n_params) {
-                // Allow calling functions declared with unknown params (builtins)
-                if (n_params > 0) {
-                    error("too %s arguments to function call "
-                          "(expected %d, have %d)",
-                          n_args < n_params ? "few" : "many", n_params, n_args);
-                }
-            }
-
-            anode a = args;
-            for (int i = 0; i < n_params && a; i++, a = ANODE_CHAIN(a)) {
-                anode arg = ANODE_VALUE(a);
-                const lightc::Type *at = analyze_expr(arg);
-                const lightc::Type *pt2 = fty->param_types()[i];
-
-                if (at && pt2 && !lightc::TypeContext::types_equal(at, pt2)) {
-                    lightc::ConversionPlan plan =
-                        type_rules_.argument_conversion(pt2, at);
-                    if (plan.is_valid) {
-                        if (plan.needs_conversion)
-                            insert_conversion(&ANODE_VALUE(a), plan.target);
-                    } else {
-                        error("incompatible type for argument %d", i + 1);
-                    }
-                }
-            }
-            if (fty->is_variadic())
-                apply_default_argument_promotions(a);
-
-            set_type(expr, fty->return_type());
-            return fty->return_type();
+            return analyze_call_with_function_type(expr, args, fty);
         }
     }
 
     error("called object is not a function or function pointer");
     return nullptr;
+}
+
+const lightc::Type *SemanticAnalyzer::analyze_call_with_function_type(
+    anode expr, anode args, const lightc::FunctionType *fty) {
+    int n_args = 0;
+    for (anode a = args; a; a = ANODE_CHAIN(a)) n_args++;
+
+    int n_params = fty->num_params();
+    if (!fty->is_variadic() && n_args != n_params) {
+        // A zero-parameter FunctionType is also used for declarations whose
+        // parameter list is unavailable here. Keep them permissive, but still
+        // type every argument so lowering/codegen see stable typed IR.
+        if (n_params > 0) {
+            error("too %s arguments to function call "
+                  "(expected %d, have %d)",
+                  n_args < n_params ? "few" : "many", n_params, n_args);
+        }
+    }
+
+    anode a = args;
+    for (int i = 0; i < n_params && a; i++, a = ANODE_CHAIN(a)) {
+        anode arg = ANODE_VALUE(a);
+        const lightc::Type *at = analyze_expr(arg);
+        const lightc::Type *pt = fty->param_types()[i];
+
+        if (at && pt && !lightc::TypeContext::types_equal(at, pt)) {
+            lightc::ConversionPlan plan = type_rules_.argument_conversion(pt, at);
+            if (plan.is_valid) {
+                if (plan.needs_conversion)
+                    insert_conversion(&ANODE_VALUE(a), plan.target);
+            } else {
+                error("incompatible type for argument %d of function call "
+                      "(expected %s, have %s)",
+                      i + 1, pt->to_string().c_str(),
+                      at->to_string().c_str());
+            }
+        }
+    }
+
+    if (fty->is_variadic() || n_params == 0) {
+        apply_default_argument_promotions(a);
+    } else {
+        for (; a; a = ANODE_CHAIN(a))
+            analyze_expr(ANODE_VALUE(a));
+    }
+
+    set_type(expr, fty->return_type());
+    return fty->return_type();
 }
 
 const lightc::Type *SemanticAnalyzer::analyze_assign(anode expr) {

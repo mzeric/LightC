@@ -595,6 +595,26 @@ TEST(no_prototype_call_promotes_arguments) {
     ASSERT_EQ(sema.error_count(), 0);
 }
 
+TEST(empty_param_function_call_analyzes_double_argument) {
+    std::vector<const Type *> params;
+    anode_decl *fn = new anode_decl();
+    fn->name = new anode_identifier("h");
+    fn->code = FUNCTION_DECL;
+    fn->type = ctx.get_function_type(ctx.int_ty, params, false);
+
+    anode dbl = new anode_real_cst(1.5, true);
+    anode args = build_list(NULL, dbl);
+    anode call = build_stmt(CALL_EXPR, fn, args);
+
+    SemanticAnalyzer sema(&ctx);
+    sema.analyze(call);
+
+    ASSERT_EQ(ANODE_VALUE(args), dbl);
+    ASSERT_EQ(dbl->type, ctx.double_ty);
+    ASSERT_EQ(call->type, ctx.int_ty);
+    ASSERT_EQ(sema.error_count(), 0);
+}
+
 TEST(csmith_safe_helper_uses_typed_builtin_signature) {
     std::vector<const Type *> params;
     anode_decl *fn = new anode_decl();

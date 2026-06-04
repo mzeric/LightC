@@ -46,6 +46,8 @@ private:
     const lightc::Type* analyze_binary(anode expr);
     const lightc::Type* analyze_unary(anode expr);
     const lightc::Type* analyze_call(anode expr);
+    const lightc::Type* analyze_call_with_function_type(
+        anode expr, anode args, const lightc::FunctionType *fty);
     const lightc::Type* analyze_assign(anode expr);
     const lightc::Type* analyze_comparison(anode expr);
     const lightc::Type* analyze_modify(anode expr);
