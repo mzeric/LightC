@@ -3,6 +3,7 @@
 // Run:   ./test_types
 
 #include "types.h"
+#include "type_rules.h"
 #include <cstdio>
 #include <cassert>
 #include <cstring>
@@ -90,6 +91,33 @@ TEST(size_t_type) {
     ASSERT_TRUE(ctx.size_t_ty->is_unsigned());
     ASSERT_EQ(ctx.size_t_ty->width(), 64);
     ASSERT_EQ(ctx.size_t_ty->size(), 8);
+}
+
+TEST(type_rules_return_conversion_plan) {
+    TypeRules rules(&ctx);
+    ConversionPlan plan = rules.return_conversion(ctx.long_ty, ctx.int_ty);
+
+    ASSERT_TRUE(plan.needs_conversion);
+    ASSERT_EQ(plan.source, ctx.int_ty);
+    ASSERT_EQ(plan.target, ctx.long_ty);
+}
+
+TEST(type_rules_default_argument_promotes_char_to_int) {
+    TypeRules rules(&ctx);
+    ConversionPlan plan = rules.default_argument_promotion(ctx.char_ty);
+
+    ASSERT_TRUE(plan.needs_conversion);
+    ASSERT_EQ(plan.source, ctx.char_ty);
+    ASSERT_EQ(plan.target, ctx.int_ty);
+}
+
+TEST(type_rules_default_argument_promotes_float_to_double) {
+    TypeRules rules(&ctx);
+    ConversionPlan plan = rules.default_argument_promotion(ctx.float_ty);
+
+    ASSERT_TRUE(plan.needs_conversion);
+    ASSERT_EQ(plan.source, ctx.float_ty);
+    ASSERT_EQ(plan.target, ctx.double_ty);
 }
 
 TEST(bool_type) {
