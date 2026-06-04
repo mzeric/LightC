@@ -63,6 +63,7 @@ private:
     bool narrow_unsigned_bitfield_promotes_to_int(anode expr) const;
     const lightc::Type* arithmetic_conversion_input_type(anode expr,
                                                          const lightc::Type *t) const;
+    void apply_default_argument_promotions(anode args);
     void set_type(anode node, const lightc::Type *t);
     void insert_conversion(anode *slot, const lightc::Type *target);
     bool check_arithmetic(anode expr, const char *op);

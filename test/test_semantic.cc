@@ -71,6 +71,15 @@ static anode make_char_var(const char *name) {
     return d;
 }
 
+// Helper: create a float variable declaration
+static anode make_float_var(const char *name) {
+    anode_decl *d = new anode_decl();
+    d->name = new anode_identifier(name);
+    d->code = VAR_DECL;
+    d->type = ctx.float_ty;
+    return d;
+}
+
 // Helper: create a pointer variable declaration
 static anode make_ptr_var(const char *name, const Type *pointee) {
     anode_decl *d = new anode_decl();
@@ -531,6 +540,58 @@ TEST(cond_expr_converts_arithmetic_branches) {
     ASSERT_EQ(ANODE_OPERAND(expr, 1)->type, ctx.int_ty);
     ASSERT_EQ(ANODE_OPERAND(ANODE_OPERAND(expr, 1), 0), then_e);
     ASSERT_EQ(ANODE_OPERAND(expr, 2), else_e);
+    ASSERT_EQ(sema.error_count(), 0);
+}
+
+TEST(variadic_call_promotes_tail_arguments) {
+    std::vector<const Type *> params = {ctx.int_ty};
+    anode_decl *fn = new anode_decl();
+    fn->name = new anode_identifier("f");
+    fn->code = FUNCTION_DECL;
+    fn->type = ctx.get_function_type(ctx.int_ty, params, true);
+
+    anode fixed = make_int_var("fixed");
+    anode narrow = make_char_var("narrow");
+    anode flt = make_float_var("flt");
+    anode args = build_list(NULL, fixed);
+    args = chain_cat(args, build_list(NULL, narrow));
+    args = chain_cat(args, build_list(NULL, flt));
+    anode call = build_stmt(CALL_EXPR, fn, args);
+
+    SemanticAnalyzer sema(&ctx);
+    sema.analyze(call);
+
+    anode second = ANODE_VALUE(ANODE_CHAIN(args));
+    anode third = ANODE_VALUE(ANODE_CHAIN(ANODE_CHAIN(args)));
+    ASSERT_EQ(ANODE_CODE(second), CONVERT_EXPR);
+    ASSERT_EQ(second->type, ctx.int_ty);
+    ASSERT_EQ(ANODE_OPERAND(second, 0), narrow);
+    ASSERT_EQ(ANODE_CODE(third), CONVERT_EXPR);
+    ASSERT_EQ(third->type, ctx.double_ty);
+    ASSERT_EQ(ANODE_OPERAND(third, 0), flt);
+    ASSERT_EQ(call->type, ctx.int_ty);
+    ASSERT_EQ(sema.error_count(), 0);
+}
+
+TEST(no_prototype_call_promotes_arguments) {
+    std::vector<const Type *> params;
+    anode_decl *fn = new anode_decl();
+    fn->name = new anode_identifier("g");
+    fn->code = FUNCTION_DECL;
+    fn->type = ctx.get_function_type(ctx.int_ty, params, true);
+
+    anode narrow = make_char_var("narrow");
+    anode args = build_list(NULL, narrow);
+    anode call = build_stmt(CALL_EXPR, fn, args);
+
+    SemanticAnalyzer sema(&ctx);
+    sema.analyze(call);
+
+    anode first = ANODE_VALUE(args);
+    ASSERT_EQ(ANODE_CODE(first), CONVERT_EXPR);
+    ASSERT_EQ(first->type, ctx.int_ty);
+    ASSERT_EQ(ANODE_OPERAND(first, 0), narrow);
+    ASSERT_EQ(call->type, ctx.int_ty);
     ASSERT_EQ(sema.error_count(), 0);
 }
 

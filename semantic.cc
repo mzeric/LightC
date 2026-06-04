@@ -451,6 +451,8 @@ const lightc::Type *SemanticAnalyzer::analyze_call(anode expr) {
                 }
             }
         }
+        if (fty->is_variadic())
+            apply_default_argument_promotions(a);
 
         set_type(expr, fty->return_type());
         return fty->return_type();
@@ -492,6 +494,8 @@ const lightc::Type *SemanticAnalyzer::analyze_call(anode expr) {
                     }
                 }
             }
+            if (fty->is_variadic())
+                apply_default_argument_promotions(a);
 
             set_type(expr, fty->return_type());
             return fty->return_type();
@@ -745,6 +749,17 @@ const lightc::FieldDecl *SemanticAnalyzer::field_decl_for_member(anode expr) con
 
     auto *st = static_cast<const lightc::StructType*>(base_ty);
     return st->find_field(IDENTIFIER_POINTER(field));
+}
+
+void SemanticAnalyzer::apply_default_argument_promotions(anode args) {
+    for (anode a = args; a; a = ANODE_CHAIN(a)) {
+        anode arg = ANODE_VALUE(a);
+        const lightc::Type *arg_type = analyze_expr(arg);
+        lightc::ConversionPlan plan =
+            type_rules_.default_argument_promotion(arg_type);
+        if (plan.is_valid && plan.needs_conversion)
+            insert_conversion(&ANODE_VALUE(a), plan.target);
+    }
 }
 
 bool SemanticAnalyzer::narrow_unsigned_bitfield_promotes_to_int(anode expr) const {
