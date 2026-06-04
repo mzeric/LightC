@@ -517,6 +517,23 @@ TEST(logical_or) {
     ASSERT_EQ(expr->type, ctx.int_ty);
 }
 
+TEST(cond_expr_converts_arithmetic_branches) {
+    anode cond = make_int_var("cond");
+    anode then_e = make_char_var("c");
+    anode else_e = make_int_var("i");
+    anode expr = build_stmt(COND_EXPR, cond, then_e, else_e);
+
+    SemanticAnalyzer sema(&ctx);
+    sema.analyze(expr);
+
+    ASSERT_EQ(expr->type, ctx.int_ty);
+    ASSERT_EQ(ANODE_CODE(ANODE_OPERAND(expr, 1)), CONVERT_EXPR);
+    ASSERT_EQ(ANODE_OPERAND(expr, 1)->type, ctx.int_ty);
+    ASSERT_EQ(ANODE_OPERAND(ANODE_OPERAND(expr, 1), 0), then_e);
+    ASSERT_EQ(ANODE_OPERAND(expr, 2), else_e);
+    ASSERT_EQ(sema.error_count(), 0);
+}
+
 // ── CONVERT_EXPR passthrough ───────────────────────────────────────
 
 TEST(convert_passthrough) {

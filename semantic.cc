@@ -580,6 +580,10 @@ const lightc::Type *SemanticAnalyzer::analyze_cond(anode expr) {
             const lightc::Type *conv_et = arithmetic_conversion_input_type(else_e, et);
             const lightc::Type *common =
                 ctx_->usual_arithmetic_conversion(conv_tt, conv_et);
+            if (!lightc::TypeContext::types_equal(tt, common))
+                insert_conversion(&ANODE_OPERAND(expr, 1), common);
+            if (!lightc::TypeContext::types_equal(et, common))
+                insert_conversion(&ANODE_OPERAND(expr, 2), common);
             set_type(expr, common);
             return common;
         }
