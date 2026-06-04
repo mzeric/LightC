@@ -5,6 +5,7 @@
 #include <string>
 #include <set>
 #include <map>
+#include <stdint.h>
 #include "lexer.h"
 #include "anode.h"
 #include "parse.hh"
@@ -58,6 +59,25 @@ static anode compound_literal_static_init(anode expr) {
 }
 
 static void emit_pending_static_compound_literals(int &str_label);
+
+static void emit_global_real_bits(double val, const lightc::Type *ty) {
+    int sz = ty ? ty->size() : 8;
+    if (sz == 4) {
+        union {
+            float f;
+            uint32_t u;
+        } bits;
+        bits.f = (float)val;
+        printf("    .long %u\n", bits.u);
+    } else {
+        union {
+            double d;
+            uint64_t u;
+        } bits;
+        bits.d = val;
+        printf("    .quad %llu\n", (unsigned long long)bits.u);
+    }
+}
 
 // Resolve ADDR_EXPR target to (base_symbol_name, byte_offset).
 // Returns true if successfully resolved, false if unsupported.
@@ -284,6 +304,12 @@ static void emit_global_init_value(anode init, const lightc::Type *ty, int &str_
         else if (sz == 2) printf("    .word %d\n", (int)(short)val);
         else if (sz == 8) printf("    .quad %lld\n", val);
         else printf("    .long %d\n", (int)val);
+    } else if (ANODE_CODE(init) == REAL_CST) {
+        emit_global_real_bits(((anode_real_cst*)init)->real_cst, ty);
+    } else if (ANODE_CODE(init) == NEGATE_EXPR &&
+               ANODE_OPERAND(init, 0) &&
+               ANODE_CODE(ANODE_OPERAND(init, 0)) == REAL_CST) {
+        emit_global_real_bits(-((anode_real_cst*)ANODE_OPERAND(init, 0))->real_cst, ty);
     } else if (ANODE_CODE(init) == STRING_CST) {
         const char *s = ((anode_string_cst*)init)->pointer;
         if (s[0] == '"') s++;

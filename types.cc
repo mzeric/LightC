@@ -156,9 +156,11 @@ void StructType::layout_struct() {
         if (field.bit_width == 0 && field.bit_offset == 0) {
             // Anonymous zero-width bitfield: force flush to next storage unit boundary
             flush_bitfield();
-            // Align to the storage unit boundary for this type
+            // Align to the storage-unit boundary for this bitfield's declared
+            // type. GCC still applies this zero-width boundary under
+            // #pragma pack(1); packing only lowers the aggregate alignment.
             if (field.type) {
-                int align = is_packed_ ? 1 : field.type->align();
+                int align = field.type->align();
                 offset = (offset + align - 1) & ~(align - 1);
             }
             continue;

@@ -680,6 +680,19 @@ const lightc::Type *SemanticAnalyzer::get_type(anode node) const {
 
 const lightc::FieldDecl *SemanticAnalyzer::field_decl_for_member(anode expr) const {
     if (!expr) return nullptr;
+
+    while (expr) {
+        int wrapper_code = ANODE_CODE(expr);
+        if (wrapper_code == NON_LVALUE_EXPR) {
+            expr = ANODE_OPERAND(expr, 0);
+        } else if (wrapper_code == COMPOUND_EXPR) {
+            expr = ANODE_OPERAND(expr, 1);
+        } else {
+            break;
+        }
+    }
+    if (!expr) return nullptr;
+
     int code = ANODE_CODE(expr);
     if (code != COMPONENT_REF && code != ARROW_EXPR) return nullptr;
 
@@ -732,8 +745,7 @@ void SemanticAnalyzer::insert_conversion(anode *slot,
 
 
     // Create a CONVERT_EXPR wrapping the original expression
-    anode conv = build1(CONVERT_EXPR, expr->type, expr);
-    conv->type = target;
+    anode conv = build1(CONVERT_EXPR, target, expr);
     *slot = conv;
 }
 

@@ -162,28 +162,17 @@ public:
                     mf_->emit(store);
                 } else if (loc.kind == ArgLoc::REG_GP) {
                     bool is_agg = val->type && val->type->is_aggregate();
-                    if (is_agg && loc.num_regs > 1) {
+                    if (is_agg && loc.num_regs > 0) {
                         int base_off = locs_.get_offset(val);
                         int total_sz = val->type ? val->type->size() : loc.num_regs * 8;
                         for (int i = 0, off = 0; i < loc.num_regs && off < total_sz; i++) {
-                            int chunk = aggregate_chunk_size(total_sz - off);
-                            int vreg = mf_->new_vreg();
-                            MInsn mov;
-                            mov.op = MOP_MOV_REG;
-                            mov.vd = vreg;
-                            mov.vs[0] = -1;
-                            mov.abi_reg = ABI_GP_ARG;
-                            mov.abi_index = loc.regs[i];
-                            mov.op_size = chunk;
-                            mov.ptr_sz = (chunk == 8);
-                            mf_->emit(mov);
-
+                            int chunk = total_sz - off;
+                            if (chunk > 8) chunk = 8;
                             MInsn store;
-                            store.op = MOP_STORE;
-                            store.vs[0] = vreg;
+                            store.op = MOP_STORE_AGGREGATE_ARG;
                             store.fp_offset = base_off + off;
+                            store.abi_index = loc.regs[i];
                             store.op_size = chunk;
-                            store.ptr_sz = (chunk == 8);
                             mf_->emit(store);
                             off += chunk;
                         }
@@ -649,8 +638,13 @@ private:
             int src_sz = get_op_size(arg);
             if (src_sz <= 0)
                 src_sz = 4;
-            if (src_sz == dst_sz)
+            bool normalize_small_param = (dst_sz < 4);
+            if (src_sz == dst_sz && !normalize_small_param)
                 return vreg;
+
+            bool extend_unsigned = is_unsigned;
+            if (dst_sz > src_sz)
+                extend_unsigned = is_type_unsigned(arg);
 
             int vd = mf_->new_vreg();
             MInsn conv;
@@ -659,7 +653,7 @@ private:
             conv.vs[0] = vreg;
             conv.op_size = dst_sz;
             conv.src_size = src_sz;
-            conv.is_unsigned = is_unsigned;
+            conv.is_unsigned = extend_unsigned;
             mf_->emit(conv);
             return vd;
         };
@@ -1277,6 +1271,8 @@ private:
 
     const lightc::Type *value_type(anode expr) {
         if (!expr) return nullptr;
+        if (anode_code(expr) == COMPOUND_EXPR)
+            return value_type(ANODE_OPERAND(expr, 1));
         if (expr->type) return expr->type;
         int code = anode_code(expr);
         if (code == IR_SSA_NAME) {
@@ -1341,8 +1337,15 @@ private:
     }
 
     anode strip_non_lvalue(anode expr) {
-        while (expr && anode_code(expr) == NON_LVALUE_EXPR)
-            expr = ANODE_OPERAND(expr, 0);
+        while (expr) {
+            if (anode_code(expr) == NON_LVALUE_EXPR) {
+                expr = ANODE_OPERAND(expr, 0);
+            } else if (anode_code(expr) == COMPOUND_EXPR) {
+                expr = ANODE_OPERAND(expr, 1);
+            } else {
+                break;
+            }
+        }
         return expr;
     }
 
@@ -1559,6 +1562,7 @@ private:
             int vreg;
             int fp_offset;
             int size_bytes;
+            int outgoing_offset;
             bool is_global;
             std::string label;
             int global_off;
@@ -1574,9 +1578,12 @@ private:
             bool ptr_sz;
             bool is_sse;
             bool is_double;
+            bool is_aggregate;
+            int fp_offset;
         };
         std::vector<StackArg> stack_args;
         std::vector<RegArg> reg_args;
+        int stack_area_bytes = 0;
 
         // Phase 1: compute all argument values into vregs
         for (anode a = args; a; a = ANODE_CHAIN(a)) {
@@ -1588,19 +1595,37 @@ private:
 
             if (loc.kind == ArgLoc::STACK) {
                 int arg_sz = is_agg ? arg_type->size() : (arg_type ? arg_type->size() : 8);
+                int arg_slot_bytes = ((arg_sz + 7) / 8) * 8;
+                int arg_base_offset = loc.index * 8;
+                int arg_end = arg_base_offset + arg_slot_bytes;
+                if (arg_end > stack_area_bytes)
+                    stack_area_bytes = arg_end;
 
-                if (is_agg && arg_sz > 8) {
-                    anode base_var = arg;
-                    if (anode_code(arg) == IR_SSA_NAME)
-                        base_var = ((anode_ssa_name*)arg)->var;
-                    int acode = anode_code(base_var);
-                    AggregateAddr src = aggregate_addr_for_arg(arg);
+                if (is_agg) {
+                    AggregateAddr src;
+                    if (anode_code(arg) == CALL_EXPR) {
+                        static int stack_agg_arg_call_tmp_counter = 0;
+                        char tmp_buf[48];
+                        snprintf(tmp_buf, sizeof(tmp_buf), "__stack_agg_arg_call_tmp_%d__",
+                                 stack_agg_arg_call_tmp_counter++);
+                        anode sentinel = (anode)new anode_identifier(tmp_buf);
+                        sentinel->type = arg_type;
+                        int tmp_off = locs_.alloc(sentinel);
+                        int saved_dest = struct_ret_dest_;
+                        struct_ret_dest_ = tmp_off;
+                        emit_expr(arg);
+                        struct_ret_dest_ = saved_dest;
+                        src = stack_addr(tmp_off);
+                    } else {
+                        src = aggregate_addr_for_arg(arg);
+                    }
 
                     for (int off = 0; off < arg_sz; ) {
                         int chunk = aggregate_chunk_size(arg_sz - off);
                         StackArg sa;
                         sa.vreg = -1;
                         sa.size_bytes = chunk;
+                        sa.outgoing_offset = arg_base_offset + off;
                         sa.is_global = false;
                         sa.global_off = 0;
                         sa.is_pointer = false;
@@ -1626,6 +1651,7 @@ private:
                     sa.vreg = vr;
                     sa.fp_offset = 0;
                     sa.size_bytes = 8;
+                    sa.outgoing_offset = arg_base_offset;
                     sa.is_global = false;
                     sa.global_off = 0;
                     sa.is_pointer = false;
@@ -1633,22 +1659,50 @@ private:
                     sa.pointer_off = 0;
                     stack_args.push_back(sa);
                 }
-            } else if (is_agg && loc.kind == ArgLoc::REG_GP && loc.num_regs > 1) {
+            } else if (is_agg && loc.kind == ArgLoc::REG_GP && loc.num_regs > 0) {
                 int arg_sz = arg_type ? arg_type->size() : loc.num_regs * 8;
-                AggregateAddr src = aggregate_addr_for_arg(arg);
+                AggregateAddr src;
+                if (anode_code(arg) == CALL_EXPR) {
+                    static int agg_arg_call_tmp_counter = 0;
+                    char tmp_buf[40];
+                    snprintf(tmp_buf, sizeof(tmp_buf), "__agg_arg_call_tmp_%d__", agg_arg_call_tmp_counter++);
+                    anode sentinel = (anode)new anode_identifier(tmp_buf);
+                    sentinel->type = arg_type;
+                    int tmp_off = locs_.alloc(sentinel);
+                    int saved_dest = struct_ret_dest_;
+                    struct_ret_dest_ = tmp_off;
+                    emit_expr(arg);
+                    struct_ret_dest_ = saved_dest;
+                    src = stack_addr(tmp_off);
+                } else {
+                    src = aggregate_addr_for_arg(arg);
+                }
+                int src_stack_off = 0;
+                if (src.kind == AggregateAddr::STACK) {
+                    src_stack_off = src.fp_offset;
+                } else {
+                    static int agg_arg_tmp_counter = 0;
+                    char tmp_buf[32];
+                    snprintf(tmp_buf, sizeof(tmp_buf), "__agg_arg_tmp_%d__", agg_arg_tmp_counter++);
+                    anode sentinel = (anode)new anode_identifier(tmp_buf);
+                    sentinel->type = arg_type;
+                    src_stack_off = locs_.alloc(sentinel);
+                    emit_aggregate_copy(stack_addr(src_stack_off), src, arg_sz);
+                }
                 for (int i = 0, off = 0; i < loc.num_regs && off < arg_sz; i++) {
-                    int chunk = aggregate_chunk_size(arg_sz - off);
-                    int vreg = mf_->new_vreg();
-                    emit_aggregate_load(src, off, chunk, vreg);
+                    int chunk = arg_sz - off;
+                    if (chunk > 8) chunk = 8;
 
                     RegArg ra;
-                    ra.vreg = vreg;
+                    ra.vreg = -1;
                     ra.reg_index = loc.regs[i];
                     ra.op_size = chunk;
                     ra.is_unsigned = true;
                     ra.ptr_sz = (chunk == 8);
                     ra.is_sse = false;
                     ra.is_double = false;
+                    ra.is_aggregate = true;
+                    ra.fp_offset = src_stack_off + off;
                     reg_args.push_back(ra);
                     off += chunk;
                 }
@@ -1661,6 +1715,8 @@ private:
                 ra.ptr_sz = false;
                 ra.is_sse = false;
                 ra.is_double = false;
+                ra.is_aggregate = false;
+                ra.fp_offset = 0;
                 if (loc.kind == ArgLoc::REG_SSE) {
                     ra.reg_index = loc.index;
                     ra.is_sse = true;
@@ -1677,22 +1733,17 @@ private:
             }
         }
 
-        // Phase 2: push stack args in reverse order (BEFORE SET_ARGs to avoid
-        // RA assigning stack-arg vregs to registers that SET_ARGs will clobber)
-        // x86-64 SysV ABI requires 16-byte stack alignment before CALL.
-        // After prologue, %rsp is 16-aligned. Each pushq subtracts 8.
-        // If odd number of stack args, push a padding slot first.
-        int total_stack_bytes = 0;
-        bool need_align_pad = (stack_args.size() % 2 != 0);
-        if (need_align_pad) {
-            // Push dummy padding for 16-byte alignment
+        // Phase 2: materialize stack arguments in one contiguous outgoing
+        // argument area. MEMORY-class aggregates must be byte-contiguous; a
+        // sequence of pushq instructions would add padding between chunks.
+        int total_stack_bytes = (stack_area_bytes + 15) & ~15;
+        if (total_stack_bytes > 0) {
             MInsn sub;
             sub.op = MOP_ADJSP;
-            sub.imm = 8;  // subq $8, %rsp
+            sub.imm = total_stack_bytes;
             mf_->emit(sub);
-            total_stack_bytes += 8;
         }
-        for (int i = (int)stack_args.size() - 1; i >= 0; i--) {
+        for (int i = 0; i < (int)stack_args.size(); i++) {
             int vr = stack_args[i].vreg;
             if (vr < 0) {
                 vr = mf_->new_vreg();
@@ -1723,12 +1774,13 @@ private:
                     mf_->emit(load);
                 }
             }
-            MInsn push;
-            push.op = MOP_PUSH_ARG;
-            push.vs[0] = vr;
-            push.imm = stack_args[i].size_bytes;
-            mf_->emit(push);
-            total_stack_bytes += 8;
+            MInsn store_arg;
+            store_arg.op = MOP_STORE_STACK_ARG;
+            store_arg.vs[0] = vr;
+            store_arg.imm = stack_args[i].outgoing_offset;
+            store_arg.op_size = stack_args[i].size_bytes;
+            store_arg.ptr_sz = (stack_args[i].size_bytes == 8);
+            mf_->emit(store_arg);
         }
 
         // Phase 3: emit all SET_ARG/SET_FARG together (tight group before CALL)
@@ -1750,7 +1802,14 @@ private:
             mf_->emit(set_arg);
         }
         for (auto &ra : reg_args) {
-            if (ra.is_sse) {
+            if (ra.is_aggregate) {
+                MInsn set_arg;
+                set_arg.op = MOP_SET_AGGREGATE_ARG;
+                set_arg.fp_offset = ra.fp_offset;
+                set_arg.abi_index = ra.reg_index;
+                set_arg.op_size = ra.op_size;
+                mf_->emit(set_arg);
+            } else if (ra.is_sse) {
                 MInsn set_arg;
                 set_arg.op = MOP_SET_FARG;
                 set_arg.vs[0] = ra.vreg;
@@ -1792,27 +1851,47 @@ private:
                     anode_decl *vd = (anode_decl*)var;
                     if (vd->initial && var->type && var->type->is_aggregate()) {
                         int sz = var->type->size();
-                        int num_eb = (sz + 7) / 8;
-                        if (num_eb > 1) {
+                        if (sz > 0) {
+                            locs_.alloc(var);
+                            int dst_off = locs_.get_offset(var);
                             anode init_var = vd->initial;
                             if (anode_code(init_var) == IR_SSA_NAME)
                                 init_var = ((anode_ssa_name*)init_var)->var;
-                            if (anode_code(init_var) == VAR_DECL) {
-                                locs_.alloc(var);
-                                int dst_off = locs_.get_offset(var);
-                                bool src_is_global = g_global_vars.count(init_var) > 0;
+                            if (anode_code(vd->initial) == CALL_EXPR) {
+                                int saved_dest = struct_ret_dest_;
+                                struct_ret_dest_ = dst_off;
+                                emit_expr(vd->initial);
+                                struct_ret_dest_ = saved_dest;
+                                continue;
+                            }
+                            bool src_is_global = (anode_code(init_var) == VAR_DECL &&
+                                                  g_global_vars.count(init_var) > 0);
+                            bool src_is_memref = (anode_code(init_var) == MEM_REF ||
+                                                  anode_code(vd->initial) == MEM_REF);
+                            if (anode_code(init_var) == VAR_DECL || anode_code(init_var) == PARM_DECL ||
+                                src_is_global || src_is_memref) {
                                 int src_off = 0;
                                 const char *src_gname = nullptr;
-                                if (!src_is_global) {
-                                    locs_.alloc(init_var);
-                                    src_off = locs_.get_offset(init_var);
-                                } else {
+                                int src_vbase_ptr = -1;
+                                int src_const_off = 0;
+                                if (src_is_global) {
                                     anode nm = decl_name(init_var);
                                     src_gname = nm ? IDENTIFIER_POINTER(nm) : "unknown";
+                                } else if (src_is_memref) {
+                                    anode src_mr = (anode_code(vd->initial) == MEM_REF) ? vd->initial : init_var;
+                                    anode src_base = ANODE_OPERAND(src_mr, 0);
+                                    anode src_off_node = ANODE_OPERAND(src_mr, 1);
+                                    src_vbase_ptr = emit_expr(src_base);
+                                    if (src_off_node && anode_code(src_off_node) == INTEGER_CST)
+                                        src_const_off = (int)((anode_int_cst*)src_off_node)->int_cst;
+                                } else {
+                                    locs_.alloc(init_var);
+                                    src_off = locs_.get_offset(init_var);
                                 }
                                 AggregateAddr src = src_is_global
                                     ? global_addr(src_gname)
-                                    : stack_addr(src_off);
+                                    : (src_is_memref ? pointer_addr(src_vbase_ptr, src_const_off)
+                                                     : stack_addr(src_off));
                                 emit_aggregate_copy(stack_addr(dst_off), src, sz);
                                 continue;
                             }
@@ -1862,7 +1941,7 @@ private:
             bool lhs_is_agg = eff_lhs_type && eff_lhs_type->is_aggregate();
             int lhs_sz = eff_lhs_type ? eff_lhs_type->size() : 0;
             int num_eb = (lhs_sz + 7) / 8;
-            bool is_struct_call = lhs_is_agg && num_eb > 1 &&
+            bool is_struct_call = lhs_is_agg && lhs_sz > 0 &&
                 (anode_code(lhs_var) == VAR_DECL || anode_code(lhs_var) == PARM_DECL) &&
                 anode_code(rhs) == CALL_EXPR;
             bool is_struct_copy = lhs_is_agg && lhs_sz > 0 &&
@@ -1875,7 +1954,7 @@ private:
             }
 
             // Struct call result assigned to MEM_REF target (e.g., global array element)
-            bool is_memref_struct_call = !is_struct_call && lhs_is_agg && num_eb > 1 &&
+            bool is_memref_struct_call = !is_struct_call && lhs_is_agg && lhs_sz > 0 &&
                 anode_code(lhs) == MEM_REF && anode_code(rhs) == CALL_EXPR;
             // Fallback: check rhs (CALL_EXPR) return type for struct
             if (!is_memref_struct_call && !is_struct_call &&
@@ -1891,7 +1970,7 @@ private:
                 if (call_ret && call_ret->is_aggregate()) {
                     int csz = call_ret->size();
                     int ceb = (csz + 7) / 8;
-                    if (ceb > 1) {
+                    if (csz > 0) {
                         eff_lhs_type = call_ret;
                         lhs_is_agg = true;
                         lhs_sz = csz;
@@ -2325,8 +2404,9 @@ private:
                 mov_ret.abi_reg = ABI_RETURN_GP;
                 mov_ret.ptr_sz = true;
                 mf_->emit(mov_ret);
-            } else if (retval && ret_loc.kind == ArgLoc::REG_GP && ret_loc.num_regs > 1) {
-                // Two-register struct return: emit dedicated MOP_RET_STRUCT2
+            } else if (retval && ret_loc.kind == ArgLoc::REG_GP &&
+                       mf_->func_ret_type && mf_->func_ret_type->is_aggregate()) {
+                // Small aggregate return: materialize bytes, then move them into %rax/%rdx.
                 anode src_var = retval;
                 if (anode_code(retval) == IR_SSA_NAME)
                     src_var = ((anode_ssa_name*)retval)->var;
@@ -2335,6 +2415,7 @@ private:
                                       g_global_vars.count(src_var) > 0);
                 bool src_is_memref = (anode_code(src_var) == MEM_REF ||
                                       anode_code(retval) == MEM_REF);
+                bool src_is_call = (anode_code(retval) == CALL_EXPR);
                 int src_off;
                 if (src_is_global) {
                     static int ret2_tmp_counter = 0;
@@ -2370,6 +2451,17 @@ private:
                     emit_aggregate_copy(stack_addr(src_off),
                                         pointer_addr(src_vbase_ptr, src_const_off),
                                         sz);
+                } else if (src_is_call) {
+                    static int ret2_call_tmp_counter = 0;
+                    char tmp_buf[32];
+                    snprintf(tmp_buf, sizeof(tmp_buf), "__ret2_call_tmp_%d__", ret2_call_tmp_counter++);
+                    anode sentinel = (anode)new anode_identifier(tmp_buf);
+                    sentinel->type = mf_->func_ret_type;
+                    src_off = locs_.alloc(sentinel);
+                    int saved_dest = struct_ret_dest_;
+                    struct_ret_dest_ = src_off;
+                    emit_expr(retval);
+                    struct_ret_dest_ = saved_dest;
                 } else {
                     locs_.alloc(src_var);
                     src_off = locs_.get_offset(src_var);
@@ -2469,11 +2561,11 @@ private:
                     int rhs_code = anode_code(rhs);
 
 
-                    if (lhs_is_agg && num_eb > 1 &&
+                    if (lhs_is_agg && lhs_sz > 0 &&
                         (lhs_code == VAR_DECL || lhs_code == PARM_DECL) &&
                         rhs_code == CALL_EXPR) {
-                        // Multi-eightbyte struct from call: set dest so CAPTURE_STRUCT2
-                        // stores directly to lhs's stack location
+                        // Small aggregate from call: set dest so CAPTURE_STRUCT2
+                        // stores directly to lhs's stack location.
                         locs_.alloc(lhs);
                         struct_ret_dest_ = locs_.get_offset(lhs);
                         int vr = emit_expr(rhs);
@@ -3268,7 +3360,9 @@ private:
             insn.op = MOP_NOT;
             insn.vd = vd;
             insn.vs[0] = vleft;
-            insn.op_size = get_op_size(node->ir_node);
+            insn.op_size = get_promoted_op_size(ANODE_OPERAND(node->ir_node, 0));
+            if (insn.op_size == 0)
+                insn.op_size = get_op_size(node->ir_node);
             mf_->emit(insn);
             return vd;
         }
@@ -3710,8 +3804,9 @@ private:
                 load.ptr_sz = true;
                 mf_->emit(load);
                 return vd;
-            } else if (ret_loc.kind == ArgLoc::REG_GP && ret_loc.num_regs > 1) {
-                // Two-register struct return: capture %rax/%rdx
+            } else if (ret_loc.kind == ArgLoc::REG_GP &&
+                       call_type && call_type->is_aggregate()) {
+                // Small aggregate return: capture %rax/%rdx bytes into a stack object.
                 int dest_off = struct_ret_dest_;
 
                 if (dest_off == -1) {
@@ -4006,7 +4101,9 @@ private:
             MInsn insn;
             insn.op = MOP_NOT;
             insn.vd = vd; insn.vs[0] = va;
-            insn.op_size = get_op_size(expr);
+            insn.op_size = get_promoted_op_size(ANODE_OPERAND(expr, 0));
+            if (insn.op_size == 0)
+                insn.op_size = get_op_size(expr);
             mf_->emit(insn);
             return vd;
         }
@@ -4238,7 +4335,8 @@ private:
                 load.ptr_sz = true;
                 mf_->emit(load);
                 return vd;
-            } else if (ret_loc.kind == ArgLoc::REG_GP && ret_loc.num_regs > 1) {
+            } else if (ret_loc.kind == ArgLoc::REG_GP &&
+                       ret_type && ret_type->is_aggregate()) {
                 int dest_off = struct_ret_dest_;
 
                 if (dest_off == -1) {

@@ -187,6 +187,64 @@ static const char* mov_mnemonic(int size) {
     }
 }
 
+static int aggregate_reg_chunk_size(int remaining) {
+    if (remaining >= 8) return 8;
+    if (remaining >= 4) return 4;
+    if (remaining >= 2) return 2;
+    return 1;
+}
+
+static void emit_load_aggregate_reg_from_stack(int fp_offset, int bytes,
+                                               const char *dst64,
+                                               const char *dst32) {
+    if (bytes >= 8) {
+        printf("    movq %d(%%rbp), %s\n", fp_offset, dst64);
+        return;
+    }
+
+    printf("    xorl %s, %s\n", dst32, dst32);
+    for (int off = 0; off < bytes; ) {
+        int chunk = aggregate_reg_chunk_size(bytes - off);
+        if (chunk == 4)
+            printf("    movl %d(%%rbp), %%r11d\n", fp_offset + off);
+        else if (chunk == 2)
+            printf("    movzwl %d(%%rbp), %%r11d\n", fp_offset + off);
+        else
+            printf("    movzbl %d(%%rbp), %%r11d\n", fp_offset + off);
+        if (off > 0)
+            printf("    shlq $%d, %%r11\n", off * 8);
+        printf("    orq %%r11, %s\n", dst64);
+        off += chunk;
+    }
+}
+
+static void emit_store_aggregate_reg_to_stack(int fp_offset, int bytes,
+                                              const char *src64,
+                                              const char *src32,
+                                              const char *src16,
+                                              const char *src8) {
+    if (bytes >= 8) {
+        printf("    movq %s, %d(%%rbp)\n", src64, fp_offset);
+        return;
+    }
+
+    for (int off = 0; off < bytes; ) {
+        int chunk = aggregate_reg_chunk_size(bytes - off);
+        const char *reg = nullptr;
+        if (off == 0) {
+            reg = (chunk == 4) ? src32 : (chunk == 2) ? src16 : src8;
+        } else {
+            printf("    movq %s, %%r11\n", src64);
+            printf("    shrq $%d, %%r11\n", off * 8);
+            reg = (chunk == 4) ? "%r11d" : (chunk == 2) ? "%r11w" : "%r11b";
+        }
+
+        const char *mn = mov_mnemonic(chunk);
+        printf("    %s %s, %d(%%rbp)\n", mn, reg, fp_offset + off);
+        off += chunk;
+    }
+}
+
 // Get sign/zero extension mov mnemonic: src_size → dst_size (both registers)
 static const char* movsx_mnemonic(int src_size, int dst_size) {
     if (src_size == 1 && dst_size == 8) return "movsbq";
@@ -1536,6 +1594,29 @@ void emit_final_assembly(MachineFunction &mf, MFRegisterAllocator *ra, TargetABI
                 std::vector<bool> done(batch.size(), false);
                 for (int k : reg_moves) done[k] = false;
 
+                auto emit_arg_reg_move = [&](int src, int dst, int sz, bool is_unsigned) {
+                    const char *d64 = preg_name_64_by_id(dst);
+                    if (sz > 0 && sz < 8) {
+                        if (is_unsigned) {
+                            if (sz == 4)
+                                printf("    movl %s, %s\n", preg_name(src), preg_name_32_by_id(dst));
+                            else if (sz == 2)
+                                printf("    movzwq %s, %s\n", preg_name_16(src), d64);
+                            else
+                                printf("    movzbq %s, %s\n", preg_name_8(src), d64);
+                        } else {
+                            if (sz == 4)
+                                printf("    movslq %s, %s\n", preg_name(src), d64);
+                            else if (sz == 2)
+                                printf("    movswq %s, %s\n", preg_name_16(src), d64);
+                            else
+                                printf("    movsbq %s, %s\n", preg_name_8(src), d64);
+                        }
+                    } else if (strcmp(preg_name_64(src), d64) != 0) {
+                        printf("    movq %s, %s\n", preg_name_64(src), d64);
+                    }
+                };
+
                 bool progress = true;
                 while (progress) {
                     progress = false;
@@ -1543,7 +1624,12 @@ void emit_final_assembly(MachineFunction &mf, MFRegisterAllocator *ra, TargetABI
                         if (done[k]) continue;
                         int src = batch[k].src_reg;
                         int dst = batch[k].dst_reg;
-                        if (src == dst) { done[k] = true; progress = true; continue; }
+                        if (src == dst) {
+                            emit_arg_reg_move(src, dst, batch[k].op_size, batch[k].is_unsigned);
+                            done[k] = true;
+                            progress = true;
+                            continue;
+                        }
                         // Check if dst is a source for another pending move
                         bool dst_is_src = false;
                         for (int m : reg_moves) {
@@ -1555,17 +1641,7 @@ void emit_final_assembly(MachineFunction &mf, MFRegisterAllocator *ra, TargetABI
                         if (!dst_is_src) {
                             // Safe to emit: dst not needed by anyone else
                             int sz = batch[k].op_size;
-                            const char *d = preg_name_64_by_id(dst);
-                            if (sz > 0 && sz < 8 && !batch[k].is_unsigned) {
-                                if (sz == 4)
-                                    printf("    movslq %s, %s\n", preg_name(src), d);
-                                else if (sz == 2)
-                                    printf("    movswq %s, %s\n", preg_name_16(src), d);
-                                else
-                                    printf("    movsbq %s, %s\n", preg_name_8(src), d);
-                            } else if (strcmp(preg_name_64(src), d) != 0) {
-                                printf("    movq %s, %s\n", preg_name_64(src), d);
-                            }
+                            emit_arg_reg_move(src, dst, sz, batch[k].is_unsigned);
                             done[k] = true;
                             progress = true;
                         }
@@ -1601,24 +1677,23 @@ void emit_final_assembly(MachineFunction &mf, MFRegisterAllocator *ra, TargetABI
                     for (int ci = (int)cycle.size() - 1; ci >= 1; ci--) {
                         int midx = cycle[ci];
                         int sz = batch[midx].op_size;
-                        const char *d = preg_name_64_by_id(batch[midx].dst_reg);
                         int src = batch[midx].src_reg;
-                        if (sz > 0 && sz < 8 && !batch[midx].is_unsigned) {
-                            if (sz == 4) printf("    movslq %s, %s\n", preg_name(src), d);
-                            else if (sz == 2) printf("    movswq %s, %s\n", preg_name_16(src), d);
-                            else printf("    movsbq %s, %s\n", preg_name_8(src), d);
-                        } else if (strcmp(preg_name_64(src), d) != 0) {
-                            printf("    movq %s, %s\n", preg_name_64(src), d);
-                        }
+                        emit_arg_reg_move(src, batch[midx].dst_reg, sz, batch[midx].is_unsigned);
                     }
                     // First move: source is %r11 (saved)
                     int first = cycle[0];
                     int sz = batch[first].op_size;
                     const char *d = preg_name_64_by_id(batch[first].dst_reg);
-                    if (sz > 0 && sz < 8 && !batch[first].is_unsigned) {
-                        if (sz == 4) printf("    movslq %%r11d, %s\n", d);
-                        else if (sz == 2) printf("    movswq %%r11w, %s\n", d);
-                        else printf("    movsbq %%r11b, %s\n", d);
+                    if (sz > 0 && sz < 8) {
+                        if (batch[first].is_unsigned) {
+                            if (sz == 4) printf("    movl %%r11d, %s\n", preg_name_32_by_id(batch[first].dst_reg));
+                            else if (sz == 2) printf("    movzwq %%r11w, %s\n", d);
+                            else printf("    movzbq %%r11b, %s\n", d);
+                        } else {
+                            if (sz == 4) printf("    movslq %%r11d, %s\n", d);
+                            else if (sz == 2) printf("    movswq %%r11w, %s\n", d);
+                            else printf("    movsbq %%r11b, %s\n", d);
+                        }
                     } else {
                         printf("    movq %%r11, %s\n", d);
                     }
@@ -1695,6 +1770,22 @@ void emit_final_assembly(MachineFunction &mf, MFRegisterAllocator *ra, TargetABI
                 break;
             }
 
+            case MOP_STORE_STACK_ARG: {
+                int sz = insn.op_size > 0 ? insn.op_size : 8;
+                const char *mn = mov_mnemonic(sz);
+                long long off = (long long)insn.imm;
+                if (insn.vs[0] >= 0 && ra->is_spilled(insn.vs[0])) {
+                    const char *tmp = preg_name_by_size(9, sz);  // %r11*
+                    printf("    %s %d(%%rbp), %s\n", mn,
+                           spill_offset(ra->get_spill_slot(insn.vs[0]), var_stack), tmp);
+                    printf("    %s %s, %lld(%%rsp)\n", mn, tmp, off);
+                } else if (insn.ps[0] >= 0) {
+                    printf("    %s %s, %lld(%%rsp)\n", mn,
+                           preg_name_by_size(insn.ps[0], sz), off);
+                }
+                break;
+            }
+
             case MOP_STORE_SRET: {
                 // Store to sret buffer: *(sret_ptr + fp_offset) = vs[0]
                 // sret pointer is in %rdi (first arg) — but callee may have saved it
@@ -1725,56 +1816,53 @@ void emit_final_assembly(MachineFunction &mf, MFRegisterAllocator *ra, TargetABI
 
             case MOP_RET_STRUCT2: {
                 int sz = insn.op_size > 0 ? insn.op_size : 16;
-                printf("    movq %d(%%rbp), %%rax\n", insn.fp_offset);
+                int first = sz < 8 ? sz : 8;
+                emit_load_aggregate_reg_from_stack(insn.fp_offset, first,
+                                                   "%rax", "%eax");
                 int tail = sz - 8;
                 if (tail >= 8) {
                     printf("    movq %d(%%rbp), %%rdx\n", insn.fp_offset + 8);
                 } else if (tail > 0) {
-                    printf("    xorl %%edx, %%edx\n");
-                    int off = 8;
-                    int shift = 0;
-                    while (tail > 0) {
-                        int chunk = tail >= 4 ? 4 : tail >= 2 ? 2 : 1;
-                        if (chunk == 4)
-                            printf("    movl %d(%%rbp), %%ecx\n", insn.fp_offset + off);
-                        else if (chunk == 2)
-                            printf("    movzwl %d(%%rbp), %%ecx\n", insn.fp_offset + off);
-                        else
-                            printf("    movzbl %d(%%rbp), %%ecx\n", insn.fp_offset + off);
-                        if (shift > 0)
-                            printf("    shlq $%d, %%rcx\n", shift);
-                        printf("    orq %%rcx, %%rdx\n");
-                        off += chunk;
-                        shift += chunk * 8;
-                        tail -= chunk;
-                    }
+                    emit_load_aggregate_reg_from_stack(insn.fp_offset + 8, tail,
+                                                       "%rdx", "%edx");
                 }
                 break;
             }
 
             case MOP_CAPTURE_STRUCT2: {
                 int sz = insn.op_size > 0 ? insn.op_size : 16;
-                printf("    movq %%rax, %d(%%rbp)\n", insn.fp_offset);
+                int first = sz < 8 ? sz : 8;
+                emit_store_aggregate_reg_to_stack(insn.fp_offset, first,
+                                                  "%rax", "%eax", "%ax", "%al");
                 int tail = sz - 8;
                 if (tail >= 8) {
                     printf("    movq %%rdx, %d(%%rbp)\n", insn.fp_offset + 8);
                 } else if (tail > 0) {
-                    printf("    movq %%rdx, %%rcx\n");
-                    int off = 8;
-                    while (tail > 0) {
-                        int chunk = tail >= 4 ? 4 : tail >= 2 ? 2 : 1;
-                        if (chunk == 4)
-                            printf("    movl %%ecx, %d(%%rbp)\n", insn.fp_offset + off);
-                        else if (chunk == 2)
-                            printf("    movw %%cx, %d(%%rbp)\n", insn.fp_offset + off);
-                        else
-                            printf("    movb %%cl, %d(%%rbp)\n", insn.fp_offset + off);
-                        if (tail > chunk)
-                            printf("    shrq $%d, %%rcx\n", chunk * 8);
-                        off += chunk;
-                        tail -= chunk;
-                    }
+                    emit_store_aggregate_reg_to_stack(insn.fp_offset + 8, tail,
+                                                      "%rdx", "%edx", "%dx", "%dl");
                 }
+                break;
+            }
+
+            case MOP_SET_AGGREGATE_ARG: {
+                int sz = insn.op_size > 0 ? insn.op_size : 8;
+                emit_load_aggregate_reg_from_stack(
+                    insn.fp_offset,
+                    sz,
+                    preg_name_by_size_by_id(insn.abi_index, 8),
+                    preg_name_by_size_by_id(insn.abi_index, 4));
+                break;
+            }
+
+            case MOP_STORE_AGGREGATE_ARG: {
+                int sz = insn.op_size > 0 ? insn.op_size : 8;
+                emit_store_aggregate_reg_to_stack(
+                    insn.fp_offset,
+                    sz,
+                    preg_name_by_size_by_id(insn.abi_index, 8),
+                    preg_name_by_size_by_id(insn.abi_index, 4),
+                    preg_name_by_size_by_id(insn.abi_index, 2),
+                    preg_name_by_size_by_id(insn.abi_index, 1));
                 break;
             }
 

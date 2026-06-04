@@ -93,10 +93,13 @@ enum MOp {
     MOP_SET_ARG,      // move vs[0] to integer arg register (imm = arg index 0-5)
     MOP_SET_FARG,     // move vs[0] to float arg register (imm = arg index 0-7)
     MOP_PUSH_ARG,     // push vs[0] onto stack for stack arguments (imm = size in bytes)
+    MOP_STORE_STACK_ARG, // caller: store vs[0] at outgoing stack arg offset imm
     MOP_STORE_SRET,   // store vs[0] to sret pointer (fp_offset = offset in struct)
     MOP_ADJSP,        // adjust stack pointer: imm > 0 = sub (allocate), imm < 0 = add (deallocate)
     MOP_RET_STRUCT2,  // return 2-eightbyte struct: load from fp_offset+%rax, fp_offset+8→%rdx
     MOP_CAPTURE_STRUCT2, // caller capture: store %rax→fp_offset, %rdx→fp_offset+8 after call
+    MOP_SET_AGGREGATE_ARG,   // caller: load aggregate bytes at fp_offset into GP arg register
+    MOP_STORE_AGGREGATE_ARG, // callee: store aggregate bytes from GP arg register to fp_offset
     MOP_SET_EAX,      // set %eax to imm (for vararg calls: number of XMM args)
 };
 
@@ -492,6 +495,10 @@ public:
         case MOP_PUSH_ARG:
             fprintf(out, "PUSH_ARG v%d (size=%lld)\n", insn.vs[0], (long long)insn.imm);
             break;
+        case MOP_STORE_STACK_ARG:
+            fprintf(out, "STORE_STACK_ARG v%d -> %lld(rsp) size=%d\n",
+                    insn.vs[0], (long long)insn.imm, insn.op_size);
+            break;
         case MOP_STORE_SRET:
             fprintf(out, "STORE_SRET v%d [%d(sret)]\n", insn.vs[0], insn.fp_offset);
             break;
@@ -503,6 +510,14 @@ public:
             break;
         case MOP_CAPTURE_STRUCT2:
             fprintf(out, "CAPTURE_STRUCT2 [%d(rbp)]\n", insn.fp_offset);
+            break;
+        case MOP_SET_AGGREGATE_ARG:
+            fprintf(out, "SET_AGGREGATE_ARG [%d(rbp)] -> reg%d size=%d\n",
+                    insn.fp_offset, insn.abi_index, insn.op_size);
+            break;
+        case MOP_STORE_AGGREGATE_ARG:
+            fprintf(out, "STORE_AGGREGATE_ARG reg%d -> [%d(rbp)] size=%d\n",
+                    insn.abi_index, insn.fp_offset, insn.op_size);
             break;
         case MOP_ASM:
             fprintf(out, "ASM \"%s\"\n", insn.label ? insn.label : "");

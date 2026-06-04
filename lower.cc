@@ -132,6 +132,41 @@ anode create_tmp_var_raw(const lightc::Type *type, const char *prefix) {
     return build_decl(VAR_DECL, create_tmp_var_name(prefix), type);
 }
 
+static const lightc::Type *integer_promoted_expr_type(anode val) {
+    if (!g_type_ctx || !val)
+        return nullptr;
+    int code = anode_code(val);
+    if (code == BIT_NOT_EXPR || code == NEGATE_EXPR) {
+        anode op = ANODE_OPERAND(val, 0);
+        const lightc::Type *op_ty = op ? op->type : nullptr;
+        if (!op_ty || !op_ty->is_integer())
+            return nullptr;
+        return g_type_ctx->integer_promotion(op_ty);
+    }
+
+    if (code == LSHIFT_EXPR || code == RSHIFT_EXPR) {
+        anode lhs = ANODE_OPERAND(val, 0);
+        const lightc::Type *lhs_ty = lhs ? lhs->type : nullptr;
+        if (!lhs_ty || !lhs_ty->is_integer())
+            return nullptr;
+        return g_type_ctx->integer_promotion(lhs_ty);
+    }
+
+    if (code == BIT_AND_EXPR || code == BIT_IOR_EXPR || code == BIT_XOR_EXPR ||
+        code == PLUS_EXPR || code == MINUS_EXPR || code == MULT_EXPR ||
+        code == TRUNC_DIV_EXPR || code == TRUNC_MOD_EXPR) {
+        anode lhs = ANODE_OPERAND(val, 0);
+        anode rhs = ANODE_OPERAND(val, 1);
+        const lightc::Type *lhs_ty = lhs ? lhs->type : nullptr;
+        const lightc::Type *rhs_ty = rhs ? rhs->type : nullptr;
+        if (!lhs_ty || !rhs_ty || !lhs_ty->is_arithmetic() || !rhs_ty->is_arithmetic())
+            return nullptr;
+        return g_type_ctx->usual_arithmetic_conversion(lhs_ty, rhs_ty);
+    }
+
+    return nullptr;
+}
+
 anode create_tmp_var(anode val) {
     const lightc::Type *type = val->type;
     // Comparison and logical ops always produce int, regardless of operand types
@@ -142,6 +177,8 @@ anode create_tmp_var(anode val) {
         vc == TRUTH_ANDIF_EXPR || vc == TRUTH_ORIF_EXPR ||
         vc == TRUTH_NOT_EXPR || vc == TRUTH_XOR_EXPR)
         type = g_type_ctx->int_ty;
+    if (const lightc::Type *promoted = integer_promoted_expr_type(val))
+        type = promoted;
     if (anode_code(val) == IR_SSA_NAME)
         val = ((anode_ssa_name*)val)->var;
     const char *name = "T";
@@ -355,6 +392,20 @@ static int get_field_bitwidth(anode base, anode field_name, bool &is_signed,
     return 0;
 }
 
+static const lightc::Type *bitfield_rvalue_type(bool is_signed,
+                                                int bit_width,
+                                                int storage_size) {
+    if (!g_type_ctx || bit_width <= 0)
+        return nullptr;
+    if (bit_width < 32 || (is_signed && bit_width == 32))
+        return g_type_ctx->int_ty;
+    if (storage_size == 8)
+        return is_signed ? (const lightc::Type*)g_type_ctx->long_ty
+                         : (const lightc::Type*)g_type_ctx->ulong_ty;
+    return is_signed ? (const lightc::Type*)g_type_ctx->int_ty
+                     : (const lightc::Type*)g_type_ctx->uint_ty;
+}
+
 int get_arrow_offset(anode expr) {
     anode base = ANODE_OPERAND(expr, 0);
     anode field_name = ANODE_OPERAND(expr, 1);
@@ -437,6 +488,8 @@ static void emit_bitfield_write(anode addr, int byte_offset, int bit_offset,
 
 anode emit_tmp(anode value, anode_seq *pre) {
     anode tmp = create_tmp_var(value);
+    if (const lightc::Type *promoted = integer_promoted_expr_type(value))
+        value->type = promoted;
     // Propagate type from value to temp if not already set
     if (!tmp->type && value->type)
         tmp->type = value->type;
@@ -447,6 +500,58 @@ anode emit_tmp(anode value, anode_seq *pre) {
     init->type = tmp->type;
     lower_and_add(init, pre);
     return tmp;
+}
+
+static anode emit_convert_tmp(anode value, const lightc::Type *type, anode_seq *pre) {
+    if (!value || !type)
+        return value;
+    if (value->type && lightc::TypeContext::types_equal(value->type, type)) {
+        value->type = type;
+        return value;
+    }
+    anode conv = build1(CONVERT_EXPR, type, value);
+    return emit_tmp(conv, pre);
+}
+
+static anode lower_bitfield_stored_value(anode value, bool is_signed,
+                                         int bit_width, int storage_size,
+                                         anode_seq *pre) {
+    if (!value || bit_width <= 0 || bit_width >= 64)
+        return value;
+
+    const lightc::Type *unit_ty =
+        (storage_size == 8) ? (const lightc::Type*)g_type_ctx->long_ty
+                            : (const lightc::Type*)g_type_ctx->int_ty;
+    const lightc::Type *rvalue_ty =
+        bitfield_rvalue_type(is_signed, bit_width, storage_size);
+    int total_bits = storage_size * 8;
+
+    anode unit_value = emit_convert_tmp(value, unit_ty, pre);
+    uint64_t mask_bits = (1ULL << bit_width) - 1ULL;
+    anode mask_val = (storage_size == 8)
+        ? make_long_cst((int64_t)mask_bits)
+        : make_int_cst((int)mask_bits);
+    anode mask = build_stmt(BIT_AND_EXPR, unit_value, mask_val);
+    mask->type = unit_ty;
+    anode masked = emit_tmp(mask, pre);
+
+    if (is_signed) {
+        int shift = total_bits - bit_width;
+        anode result = masked;
+        if (shift > 0) {
+            anode sh_amt = make_int_cst(shift);
+            anode lsh = build_stmt(LSHIFT_EXPR, masked, sh_amt);
+            lsh->type = unit_ty;
+            anode lsh_result = emit_tmp(lsh, pre);
+
+            anode rsh = build_stmt(RSHIFT_EXPR, lsh_result, sh_amt);
+            rsh->type = unit_ty;
+            result = emit_tmp(rsh, pre);
+        }
+        return emit_convert_tmp(result, rvalue_ty, pre);
+    }
+
+    return emit_convert_tmp(masked, rvalue_ty, pre);
 }
 
 // ── lower_and_add ────────────────────────────────────────────────────
@@ -721,6 +826,7 @@ anode lower_rvalue(anode expr, anode_seq *pre) {
             const lightc::Type *unit_ty =
                 (bf_storage == 8) ? (const lightc::Type*)g_type_ctx->long_ty
                                   : (const lightc::Type*)g_type_ctx->int_ty;
+            const lightc::Type *rvalue_ty = bitfield_rvalue_type(bf_signed, bf_width, bf_storage);
             int total_bits = bf_storage * 8;
             auto make_cst = [&](int64_t v) {
                 return (bf_storage == 8) ? make_long_cst(v) : make_int_cst((int)v);
@@ -755,9 +861,9 @@ anode lower_rvalue(anode expr, anode_seq *pre) {
                 anode rsh = build_stmt(RSHIFT_EXPR, lsh_result, sh_amt);
                 rsh->type = unit_ty;
                 anode result = emit_tmp(rsh, pre);
-                return result;
+                return emit_convert_tmp(result, rvalue_ty, pre);
             }
-            return masked;
+            return emit_convert_tmp(masked, rvalue_ty, pre);
         }
         return mem;
     }
@@ -787,6 +893,8 @@ anode lower_rvalue(anode expr, anode_seq *pre) {
                         const lightc::Type *unit_ty =
                             (bf_storage == 8) ? (const lightc::Type*)g_type_ctx->long_ty
                                               : (const lightc::Type*)g_type_ctx->int_ty;
+                        const lightc::Type *rvalue_ty = bitfield_rvalue_type(
+                            bf_signed, fd->bit_width, bf_storage);
                         int total_bits = bf_storage * 8;
                         auto make_cst = [&](int64_t v) {
                             return (bf_storage == 8) ? make_long_cst(v) : make_int_cst((int)v);
@@ -815,9 +923,10 @@ anode lower_rvalue(anode expr, anode_seq *pre) {
                             anode lsh_result = emit_tmp(lsh, pre);
                             anode rsh = build_stmt(RSHIFT_EXPR, lsh_result, sh_amt);
                             rsh->type = unit_ty;
-                            return emit_tmp(rsh, pre);
+                            anode result = emit_tmp(rsh, pre);
+                            return emit_convert_tmp(result, rvalue_ty, pre);
                         }
-                        return masked;
+                        return emit_convert_tmp(masked, rvalue_ty, pre);
                     }
                 }
             }
@@ -911,10 +1020,12 @@ anode lower_rvalue(anode expr, anode_seq *pre) {
                 anode new_val = build_stmt(arith_code, old_rvalue, rhs);
                 new_val->type = old_rvalue->type;
                 new_val = emit_tmp(new_val, pre);
+                anode stored_val = lower_bitfield_stored_value(new_val, bf_signed,
+                                                               bf_width, bf_storage, pre);
                 anode addr = lower_address(base, pre);
                 int byte_offset = get_field_offset(base, field_name);
-                emit_bitfield_write(addr, byte_offset, bf_bit_offset, bf_width, new_val, pre, bf_storage);
-                return new_val;
+                emit_bitfield_write(addr, byte_offset, bf_bit_offset, bf_width, stored_val, pre, bf_storage);
+                return stored_val;
             }
         }
         anode norm_lval = normalize_lhs(lvalue, pre);
@@ -942,8 +1053,10 @@ anode lower_rvalue(anode expr, anode_seq *pre) {
                 anode addr = lower_address(base, pre);
                 int byte_offset = get_field_offset(base, field_name);
                 anode norm_rhs = lower_rvalue(rhs, pre);
-                emit_bitfield_write(addr, byte_offset, bf_bit_offset, bf_width, norm_rhs, pre, bf_storage);
-                return norm_rhs;
+                anode stored_val = lower_bitfield_stored_value(norm_rhs, bf_signed,
+                                                               bf_width, bf_storage, pre);
+                emit_bitfield_write(addr, byte_offset, bf_bit_offset, bf_width, stored_val, pre, bf_storage);
+                return stored_val;
             }
         }
         anode norm_lhs = normalize_lhs(lhs, pre);
@@ -962,8 +1075,7 @@ anode lower_rvalue(anode expr, anode_seq *pre) {
         // Wrap in CONVERT_EXPR to LHS type so downstream sees correct value.
         if (norm_lhs && norm_lhs->type && norm_rhs && norm_rhs->type &&
             !lightc::TypeContext::types_equal(norm_lhs->type, norm_rhs->type)) {
-            anode conv = build1(CONVERT_EXPR, norm_rhs->type, norm_rhs);
-            conv->type = norm_lhs->type;
+            anode conv = build1(CONVERT_EXPR, norm_lhs->type, norm_rhs);
             return conv;
         }
         return norm_rhs;
