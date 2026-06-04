@@ -1,0 +1,186 @@
+# Type System and ABI Roadmap
+
+Date: 2026-06-04
+Branch: `dev_mimo_c99`
+Baseline: `8dd52a51`
+
+## Goal
+
+Make C type semantics explicit in the frontend, preserve those semantics through lowering, and make the backend execute typed ABI plans instead of re-inferring C conversions from AST fragments.
+
+## Current Problems
+
+1. `_Bool` is represented as `IntegerType(1, false)`, so `Type::size()` reports zero bytes. This can break layout, arrays, loads, stores, and ABI classification.
+2. Implicit conversion rules are duplicated across `semantic.cc`, `lower.cc`, `codegen_burg.cc`, and `emit_final.cc`.
+3. `RETURN_EXPR` is analyzed without checking or converting to the current function return type.
+4. Conditional expressions compute a common result type but do not reliably insert conversions into both result branches.
+5. Function call semantics are incomplete for variadic and no-prototype calls. Default argument promotions are not centralized.
+6. Builtins are registered loosely and then repaired in backend special cases.
+7. ABI classification is split between `TargetABI::assign_arg`, caller emission, callee prologue, return emission, and final assembly emission.
+8. SysV x86-64 aggregate classification is simplified: small aggregates are mostly treated as GP eightbytes, with mixed SSE/INTEGER classes not fully modeled.
+9. MIR uses scattered fields such as `op_size`, `src_size`, `is_unsigned`, `is_fp`, and `ptr_sz` instead of a single machine value type.
+10. Type qualifiers are parsed only partially and do not form a first-class type/decl qualifier model.
+
+## Roadmap
+
+### P0: Baseline and Regression Coverage
+
+Purpose: prevent the architecture work from regressing already-fixed csmith behavior.
+
+Work:
+- Add narrow tests for `_Bool` storage size, conditional conversion, return conversion, variadic/default argument promotions, and ABI call/return cases.
+- Keep existing csmith regression tests available as the broader safety net.
+
+Commit point:
+- Commit tests that expose a current bug before production changes when practical.
+
+### P1: Fix Concrete Type-Semantics Bugs
+
+Purpose: fix known correctness bugs without large-scale refactoring.
+
+Work:
+- Model `_Bool` as one byte of storage with boolean semantics.
+- Insert conversions for conditional expression result branches.
+- Track current function return type during semantic analysis and insert return conversions.
+- Keep qualifier work minimal unless needed by tests.
+
+Commit point:
+- Commit `_Bool` fix separately.
+- Commit return/conditional conversion fix separately.
+
+### P2: Introduce `TypeRules` / `ConversionManager`
+
+Purpose: centralize C implicit conversion logic.
+
+Proposed API:
+
+```cpp
+struct ConversionPlan {
+    const lightc::Type *source;
+    const lightc::Type *target;
+    bool needs_conversion;
+};
+
+class TypeRules {
+public:
+    explicit TypeRules(lightc::TypeContext *ctx);
+    const lightc::Type *integer_promotion(anode expr, const lightc::Type *type) const;
+    const lightc::Type *usual_arithmetic_conversion(anode lhs, const lightc::Type *lhs_type,
+                                                     anode rhs, const lightc::Type *rhs_type) const;
+    ConversionPlan assignment_conversion(const lightc::Type *lhs_type, const lightc::Type *rhs_type) const;
+    ConversionPlan return_conversion(const lightc::Type *return_type, const lightc::Type *value_type) const;
+    ConversionPlan argument_conversion(const lightc::Type *param_type, const lightc::Type *arg_type) const;
+    ConversionPlan default_argument_promotion(const lightc::Type *arg_type) const;
+};
+```
+
+Rules:
+- `TypeRules` decides conversions.
+- `SemanticAnalyzer` inserts `CONVERT_EXPR`.
+- `lower.cc` and `codegen_burg.cc` should stop re-implementing C conversion rules.
+
+Commit point:
+- Commit the manager introduction with only semantic-side migration for a small set of rules.
+- Commit later migrations in small follow-up changes.
+
+### P3: Unify Function Call Semantics
+
+Purpose: make all function calls fully typed before ABI lowering.
+
+Work:
+- Add a builtin registry with real signatures for known builtins and csmith helper functions.
+- For prototyped calls, convert fixed args to parameter types.
+- For variadic tails, apply default argument promotions.
+- For no-prototype calls, apply default argument promotions.
+- Store enough call metadata for ABI planning: fixed arg count, variadic flag, promoted arg types.
+
+Commit point:
+- Commit default argument promotion support separately.
+- Commit builtin signature migration separately.
+
+### P4: Introduce Full Call ABI Plans
+
+Purpose: make caller, callee, and return handling consume the same ABI plan.
+
+Proposed data model:
+
+```cpp
+struct ABIArgPlan {
+    const lightc::Type *source_type;
+    const lightc::Type *passed_type;
+    ArgLoc location;
+    int size_bytes;
+};
+
+struct ABICallPlan {
+    std::vector<ABIArgPlan> args;
+    ArgLoc return_location;
+    bool uses_sret;
+    int sret_gp_reg;
+    int stack_bytes;
+    int vararg_xmm_count;
+};
+```
+
+Work:
+- Build a call plan once per function call.
+- Use it for caller argument emission.
+- Use equivalent function-entry planning for callee parameter loads.
+- Generate `%al` for SysV variadic calls from `vararg_xmm_count`.
+- Remove duplicate call emission paths.
+
+Commit point:
+- Commit call-plan infrastructure before replacing all call sites.
+- Commit caller migration and callee migration separately.
+
+### P5: Complete SysV Aggregate Classification
+
+Purpose: improve compatibility with GCC/Clang linked code.
+
+Work:
+- Implement eightbyte classification for INTEGER, SSE, SSEUP, and MEMORY classes.
+- Handle mixed aggregate returns and parameters.
+- Add cross-link ABI tests: LC caller to GCC callee, and GCC caller to LC callee.
+
+Commit point:
+- Commit classifier and tests together.
+
+### P6: Type MIR Values
+
+Purpose: stop encoding type semantics in scattered instruction flags.
+
+Proposed data model:
+
+```cpp
+struct MachineValueType {
+    enum class Kind { Int, Pointer, Float, Aggregate } kind;
+    int bits;
+    bool is_unsigned;
+};
+```
+
+Work:
+- Attach `MachineValueType` to vregs or instruction results.
+- Replace ad-hoc use of `op_size`, `src_size`, `is_unsigned`, `is_fp`, and `ptr_sz` where feasible.
+- Make final emission choose mov/movsx/movzx/movss/movsd from machine value types.
+
+Commit point:
+- Commit metadata introduction first.
+- Commit instruction-family migrations separately.
+
+### P7: Cleanup and Full Verification
+
+Purpose: remove old fallback logic after the new architecture is proven.
+
+Work:
+- Remove duplicate conversion helpers in `lower.cc` and `codegen_burg.cc`.
+- Remove csmith helper-specific parameter repair when builtin signatures cover it.
+- Split broad `TypeContext::is_convertible` into context-specific APIs.
+- Run focused tests, existing regression scripts, and a bounded csmith sample before any long full run.
+
+Commit point:
+- Commit cleanup only after focused verification passes.
+
+## Execution Log
+
+- 2026-06-04: Roadmap written. Next step is P0/P1 `_Bool` regression and fix.
