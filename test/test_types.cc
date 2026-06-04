@@ -95,6 +95,9 @@ TEST(size_t_type) {
 TEST(bool_type) {
     ASSERT_TRUE(ctx.bool_ty->is_integer());
     ASSERT_EQ(ctx.bool_ty->width(), 1);
+    ASSERT_EQ(ctx.bool_ty->size(), 1);
+    ASSERT_EQ(ctx.bool_ty->align(), 1);
+    ASSERT_TRUE(ctx.bool_ty->is_complete());
     ASSERT_FALSE(ctx.bool_ty->is_unsigned());
 }
 

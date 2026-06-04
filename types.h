@@ -84,7 +84,7 @@ public:
     int width() const { return width_; }
     bool is_unsigned() const { return is_unsigned_; }
 
-    int size() const override { return width_ / 8; }
+    int size() const override { return (width_ + 7) / 8; }
     int align() const override { return size(); }
     std::string to_string() const override;
 
