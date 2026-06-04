@@ -209,6 +209,10 @@ static anode make_long_cst(int64_t val) {
     return cst;
 }
 
+static const lightc::Type *pointer_offset_type() {
+    return g_type_ctx ? g_type_ctx->long_ty : nullptr;
+}
+
 // ── Type Helpers ─────────────────────────────────────────────────────
 
 int get_elem_size(anode base) {
@@ -496,7 +500,7 @@ static anode build_scaled_addr(anode base, anode index, int elem_size, anode_seq
     }
     anode scale = make_int_cst(elem_size);
     anode scaled = build_stmt(MULT_EXPR, index, scale);
-    scaled->type = index->type;
+    scaled->type = pointer_offset_type();
     scaled = emit_tmp(scaled, pre);
 
     anode addr = build_stmt(PLUS_EXPR, base, scaled);
@@ -1561,7 +1565,7 @@ static anode build_mem_ref_from_array(anode array_ref) {
     if (elem_size != 1) {
         anode scale = make_int_cst(elem_size);
         anode scaled = build_stmt(MULT_EXPR, index, scale);
-        scaled->type = index->type;
+        scaled->type = pointer_offset_type();
         anode sum = build_stmt(PLUS_EXPR, addr, scaled);
         sum->type = ptr_ty;
         addr = sum;
