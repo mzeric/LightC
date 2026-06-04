@@ -1528,7 +1528,6 @@ void emit_final_assembly(MachineFunction &mf, MFRegisterAllocator *ra, TargetABI
                 break;
 
             case MOP_CALL:
-                printf("    xorl %%eax, %%eax\n");
                 printf("    call %s\n", insn.label ? insn.label : "?");
                 break;
 

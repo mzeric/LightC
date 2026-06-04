@@ -238,6 +238,10 @@ int ISelContext::emit_expr(anode expr) {
                 mf_.emit(mov_arg);
             }
         }
+        MInsn set_eax;
+        set_eax.op = MOP_SET_EAX;
+        set_eax.imm = 0;
+        mf_.emit(set_eax);
         MInsn call;
         call.op = MOP_CALL;
         call.label = name_copy;
@@ -551,6 +555,10 @@ void ISelContext::emit_statement(anode stmt) {
                 mf_.emit(mov_arg);
             }
         }
+        MInsn set_eax;
+        set_eax.op = MOP_SET_EAX;
+        set_eax.imm = 0;
+        mf_.emit(set_eax);
         MInsn call;
         call.op = MOP_CALL;
         call.label = name_copy;

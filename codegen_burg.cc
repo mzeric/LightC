@@ -30,6 +30,11 @@ class BurgCodegen : public Codegen {
     int sret_spill_off_;  // stack offset where sret pointer is spilled (-1 if not sret)
     int struct_ret_dest_;  // target stack offset for struct call results (-1 = use temp)
 
+    struct CallArgInfo {
+        int stack_bytes = 0;
+        int sse_reg_count = 0;
+    };
+
 public:
     BurgCodegen(LocationManager &locs, TargetABI *abi = nullptr)
         : locs_(locs), mf_(NULL), label_counter_(0), abi_(abi), sret_vreg_(-1), sret_spill_off_(-1), struct_ret_dest_(-1) {
@@ -1493,11 +1498,11 @@ private:
         return false;
     }
 
-    // Emit call arguments using ABI to assign registers/stack
-    // Returns number of stack bytes pushed (for stack adjustment after call)
-    int emit_call_args(anode args, bool sret_call, int sret_offset) {
-        if (!args && !sret_call) return 0;
-        if (!abi_ && !sret_call) return 0;
+    // Emit call arguments using ABI to assign registers/stack.
+    CallArgInfo emit_call_args(anode args, bool sret_call, int sret_offset) {
+        CallArgInfo info;
+        if (!args && !sret_call) return info;
+        if (!abi_ && !sret_call) return info;
 
         ABICumulative cum;
         if (abi_) abi_->init_cumulative(cum, false, true);
@@ -1535,7 +1540,7 @@ private:
             }
         }
 
-        if ((!args || !abi_) && !sret_call) return 0;
+        if ((!args || !abi_) && !sret_call) return info;
         if (!abi_) {
             if (sret_call) {
                 int reload_vr = mf_->new_vreg();
@@ -1552,7 +1557,7 @@ private:
                 set_arg.ptr_sz = true;
                 mf_->emit(set_arg);
             }
-            return 0;
+            return info;
         }
 
         // Two-phase approach: compute all arg values first, then emit SET_ARGs.
@@ -1832,7 +1837,9 @@ private:
             }
         }
 
-        return total_stack_bytes;
+        info.stack_bytes = total_stack_bytes;
+        info.sse_reg_count = cum.sse_used;
+        return info;
     }
 
     void emit_stmt(anode stmt, map<string,string>& label_map) {
@@ -2298,21 +2305,22 @@ private:
             if (builtin_result == -2) break; // no-return builtin (unreachable/trap)
             if (builtin_result >= 0) break;  // builtin handled, result in vreg
             // Normal call
-            int stack_bytes = emit_call_args(args, false, 0);
-            // Set %al = 0 for vararg ABI compliance (callee checks %al for XMM count)
+            CallArgInfo call_args = emit_call_args(args, false, 0);
+            // SysV variadic callees read %al as the XMM argument register count.
+            // Fixed-prototype callees ignore it, so setting it for every call is safe.
             MInsn set_eax;
             set_eax.op = MOP_SET_EAX;
-            set_eax.imm = 0;
+            set_eax.imm = call_args.sse_reg_count;
             mf_->emit(set_eax);
             MInsn call;
             call.op = MOP_CALL;
             call.label = strdup(fn_name ? fn_name : "");
             mf_->emit(call);
             // Clean up stack if we pushed arguments
-            if (stack_bytes > 0) {
+            if (call_args.stack_bytes > 0) {
                 MInsn adjsp;
                 adjsp.op = MOP_ADJSP;
-                adjsp.imm = -stack_bytes;
+                adjsp.imm = -call_args.stack_bytes;
                 mf_->emit(adjsp);
             }
             break;
@@ -3772,20 +3780,20 @@ private:
             }
 
             // Normal call
-            int stack_bytes = emit_call_args(args, is_sret_call, sret_offset);
+            CallArgInfo call_args = emit_call_args(args, is_sret_call, sret_offset);
             MInsn set_eax;
             set_eax.op = MOP_SET_EAX;
-            set_eax.imm = 0;
+            set_eax.imm = call_args.sse_reg_count;
             mf_->emit(set_eax);
             MInsn call;
             call.op = MOP_CALL;
             call.label = strdup(fn_name ? fn_name : "");
             mf_->emit(call);
             // Clean up stack if we pushed arguments
-            if (stack_bytes > 0) {
+            if (call_args.stack_bytes > 0) {
                 MInsn adjsp;
                 adjsp.op = MOP_ADJSP;
-                adjsp.imm = -stack_bytes;
+                adjsp.imm = -call_args.stack_bytes;
                 mf_->emit(adjsp);
             }
 
@@ -4310,19 +4318,19 @@ private:
             }
 
             // Normal call
-            int stack_bytes = emit_call_args(args, is_sret_call, sret_offset);
+            CallArgInfo call_args = emit_call_args(args, is_sret_call, sret_offset);
             MInsn set_eax;
             set_eax.op = MOP_SET_EAX;
-            set_eax.imm = 0;
+            set_eax.imm = call_args.sse_reg_count;
             mf_->emit(set_eax);
             MInsn call;
             call.op = MOP_CALL;
             call.label = strdup(fn_name ? fn_name : "");
             mf_->emit(call);
-            if (stack_bytes > 0) {
+            if (call_args.stack_bytes > 0) {
                 MInsn adjsp;
                 adjsp.op = MOP_ADJSP;
-                adjsp.imm = -stack_bytes;
+                adjsp.imm = -call_args.stack_bytes;
                 mf_->emit(adjsp);
             }
 
