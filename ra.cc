@@ -551,106 +551,220 @@ public:
 
 // IRA (Graph Coloring) on MachineFunction vregs
 class MFIraRA : public MFRegisterAllocator {
-    std::map<int, LiveInterval> intervals_;
-    std::map<int, int> vreg_to_preg_;
-    std::map<int, int> vreg_to_spill_;
-    std::map<int, std::set<int>> conflict_graph_;
-    std::set<int> fp_vregs_;
+    static const size_t GRAPH_COLORING_INTERVAL_LIMIT = 100000;
+
+    std::vector<LiveInterval> intervals_;
+    std::vector<char> has_interval_;
+    std::vector<int> vreg_to_preg_;
+    std::vector<int> vreg_to_spill_;
+    std::vector<std::vector<int>> conflict_graph_;
+    std::vector<char> fp_vregs_;
+
+    bool valid_vreg(int vreg) const {
+        return vreg >= 0 && vreg < (int)vreg_to_preg_.size();
+    }
+
+    void fill_phys_regs(MachineFunction& mf) {
+        for (size_t i = 0; i < mf.insns.size(); i++) {
+            MInsn& insn = mf.insns[i];
+            if (valid_vreg(insn.vd) && vreg_to_preg_[insn.vd] >= 0)
+                insn.pd = vreg_to_preg_[insn.vd];
+            for (int j = 0; j < 2; j++) {
+                if (valid_vreg(insn.vs[j]) && vreg_to_preg_[insn.vs[j]] >= 0)
+                    insn.ps[j] = vreg_to_preg_[insn.vs[j]];
+            }
+        }
+
+        mf.stack_slots = num_spill_slots_;
+    }
+
+    void allocate_linear_scan(std::vector<LiveInterval*> sorted) {
+        std::sort(sorted.begin(), sorted.end(),
+                  [](LiveInterval* a, LiveInterval* b) {
+                      if (a->start != b->start) return a->start < b->start;
+                      return a->end < b->end;
+                  });
+
+        int reg_alloc[NUM_REGS];
+        bool reg_free[NUM_REGS];
+        for (int i = 0; i < NUM_REGS; i++) {
+            reg_alloc[i] = -1;
+            reg_free[i] = true;
+        }
+
+        for (LiveInterval* iv : sorted) {
+            bool is_fp = fp_vregs_[iv->vreg];
+            int reg_start = is_fp ? XMM_BASE : 0;
+            int reg_end = is_fp ? NUM_REGS : NUM_GPR_REGS;
+
+            for (int r = reg_start; r < reg_end; r++) {
+                if (!reg_free[r] && reg_alloc[r] >= 0 &&
+                    intervals_[reg_alloc[r]].end <= iv->start) {
+                    reg_free[r] = true;
+                    reg_alloc[r] = -1;
+                }
+            }
+
+            int assigned = -1;
+            for (int r = reg_start; r < reg_end; r++) {
+                if (reg_free[r]) {
+                    assigned = r;
+                    break;
+                }
+            }
+
+            if (assigned >= 0) {
+                iv->preg = assigned;
+                reg_alloc[assigned] = iv->vreg;
+                reg_free[assigned] = false;
+                vreg_to_preg_[iv->vreg] = assigned;
+                continue;
+            }
+
+            int spill_reg = -1;
+            int latest_end = -1;
+            for (int r = reg_start; r < reg_end; r++) {
+                if (reg_alloc[r] >= 0 && intervals_[reg_alloc[r]].end > latest_end) {
+                    latest_end = intervals_[reg_alloc[r]].end;
+                    spill_reg = r;
+                }
+            }
+
+            if (spill_reg >= 0 && intervals_[reg_alloc[spill_reg]].end > iv->end) {
+                int evicted_vreg = reg_alloc[spill_reg];
+                intervals_[evicted_vreg].preg = -1;
+                intervals_[evicted_vreg].spill_slot = num_spill_slots_++;
+                vreg_to_preg_[evicted_vreg] = -1;
+                vreg_to_spill_[evicted_vreg] = intervals_[evicted_vreg].spill_slot;
+
+                iv->preg = spill_reg;
+                reg_alloc[spill_reg] = iv->vreg;
+                vreg_to_preg_[iv->vreg] = spill_reg;
+            } else {
+                iv->preg = -1;
+                iv->spill_slot = num_spill_slots_++;
+                vreg_to_spill_[iv->vreg] = iv->spill_slot;
+            }
+        }
+    }
 
 public:
     const char* name() const override { return "MF-IRA"; }
 
     bool is_fp_vreg(int vreg) const override {
-        return fp_vregs_.count(vreg) > 0;
+        return valid_vreg(vreg) && fp_vregs_[vreg];
     }
 
     void allocate(MachineFunction& mf) override {
-        intervals_.clear();
-        vreg_to_preg_.clear();
-        vreg_to_spill_.clear();
+        int num_vregs = mf.next_vreg;
+        intervals_.assign(num_vregs, LiveInterval());
+        has_interval_.assign(num_vregs, 0);
+        vreg_to_preg_.assign(num_vregs, -1);
+        vreg_to_spill_.assign(num_vregs, -1);
         conflict_graph_.clear();
-        fp_vregs_.clear();
+        fp_vregs_.assign(num_vregs, 0);
         num_spill_slots_ = 0;
 
         // 0. Detect FP vregs from MInsn flags
         for (size_t i = 0; i < mf.insns.size(); i++) {
             MInsn& insn = mf.insns[i];
-            if (insn.is_fp && insn.vd >= 0)
-                fp_vregs_.insert(insn.vd);
+            if (insn.is_fp && valid_vreg(insn.vd) && !fp_vregs_[insn.vd]) {
+                fp_vregs_[insn.vd] = 1;
+            }
         }
 
         // 1. Collect live intervals
-        std::map<int, int> first_def;
-        std::map<int, int> last_use;
+        std::vector<int> first_def(num_vregs, -1);
+        std::vector<int> last_use(num_vregs, -1);
         for (size_t i = 0; i < mf.insns.size(); i++) {
             MInsn& insn = mf.insns[i];
-            if (insn.vd >= 0) {
-                if (first_def.find(insn.vd) == first_def.end())
+            if (valid_vreg(insn.vd)) {
+                if (first_def[insn.vd] < 0)
                     first_def[insn.vd] = (int)i;
             }
             for (int j = 0; j < 2; j++) {
-                if (insn.vs[j] >= 0)
+                if (valid_vreg(insn.vs[j]))
                     last_use[insn.vs[j]] = (int)i;
             }
         }
 
-        for (auto& kv : first_def) {
-            int vreg = kv.first;
-            int start = kv.second;
-            int end = last_use.count(vreg) ? last_use[vreg] + 1 : start + 1;
+        size_t interval_count = 0;
+        for (int vreg = 0; vreg < num_vregs; vreg++) {
+            if (first_def[vreg] < 0)
+                continue;
+            int start = first_def[vreg];
+            int end = last_use[vreg] >= 0 ? last_use[vreg] + 1 : start + 1;
             intervals_[vreg] = LiveInterval(vreg, start, end);
+            has_interval_[vreg] = 1;
+            interval_count++;
         }
-        for (auto& kv : last_use) {
-            if (!first_def.count(kv.first)) {
-                intervals_[kv.first] = LiveInterval(kv.first, 0, kv.second + 1);
+        for (int vreg = 0; vreg < num_vregs; vreg++) {
+            if (last_use[vreg] >= 0 && first_def[vreg] < 0) {
+                intervals_[vreg] = LiveInterval(vreg, 0, last_use[vreg] + 1);
+                has_interval_[vreg] = 1;
+                interval_count++;
             }
         }
 
         // 2. Build conflict graph (sorted sweep: O(n log n + k) instead of O(n²))
         std::vector<LiveInterval*> sorted_intervals;
-        for (auto& kv : intervals_)
-            sorted_intervals.push_back(&kv.second);
+        sorted_intervals.reserve(interval_count);
+        for (int vreg = 0; vreg < num_vregs; vreg++) {
+            if (has_interval_[vreg])
+                sorted_intervals.push_back(&intervals_[vreg]);
+        }
         std::sort(sorted_intervals.begin(), sorted_intervals.end(),
                   [](LiveInterval* a, LiveInterval* b) { return a->start < b->start; });
+
+        if (sorted_intervals.size() > GRAPH_COLORING_INTERVAL_LIMIT) {
+            allocate_linear_scan(sorted_intervals);
+            fill_phys_regs(mf);
+            return;
+        }
+
+        conflict_graph_.resize(num_vregs);
 
         for (size_t i = 0; i < sorted_intervals.size(); i++) {
             for (size_t j = i + 1; j < sorted_intervals.size(); j++) {
                 if (!sorted_intervals[i]->overlaps(*sorted_intervals[j]))
                     break;  // sorted by start, so no further j can overlap
-                conflict_graph_[sorted_intervals[i]->vreg].insert(sorted_intervals[j]->vreg);
-                conflict_graph_[sorted_intervals[j]->vreg].insert(sorted_intervals[i]->vreg);
+                conflict_graph_[sorted_intervals[i]->vreg].push_back(sorted_intervals[j]->vreg);
+                conflict_graph_[sorted_intervals[j]->vreg].push_back(sorted_intervals[i]->vreg);
             }
         }
 
         // 3. Graph coloring (degree-based priority)
         std::vector<LiveInterval*> sorted;
-        for (auto& kv : intervals_) {
-            sorted.push_back(&kv.second);
+        sorted.reserve(interval_count);
+        for (int vreg = 0; vreg < num_vregs; vreg++) {
+            if (has_interval_[vreg])
+                sorted.push_back(&intervals_[vreg]);
         }
         sort(sorted.begin(), sorted.end(), [this](LiveInterval* a, LiveInterval* b) {
-            int deg_a = conflict_graph_.count(a->vreg) ? conflict_graph_[a->vreg].size() : 0;
-            int deg_b = conflict_graph_.count(b->vreg) ? conflict_graph_[b->vreg].size() : 0;
-            return deg_a > deg_b;
+            size_t deg_a = conflict_graph_[a->vreg].size();
+            size_t deg_b = conflict_graph_[b->vreg].size();
+            if (deg_a != deg_b)
+                return deg_a > deg_b;
+            return a->vreg < b->vreg;
         });
 
-        std::map<int, int> coloring;
         for (LiveInterval* iv : sorted) {
-            bool is_fp = fp_vregs_.count(iv->vreg) > 0;
+            bool is_fp = fp_vregs_[iv->vreg];
             int reg_start = is_fp ? XMM_BASE : 0;
             int reg_end = is_fp ? NUM_REGS : NUM_GPR_REGS;
 
             // Collect colors used by neighbors
-            std::set<int> used_colors;
+            bool used_colors[NUM_REGS] = { false };
             for (int neighbor : conflict_graph_[iv->vreg]) {
-                if (coloring.count(neighbor)) {
-                    used_colors.insert(coloring[neighbor]);
-                }
+                int neighbor_color = vreg_to_preg_[neighbor];
+                if (neighbor_color >= 0 && neighbor_color < NUM_REGS)
+                    used_colors[neighbor_color] = true;
             }
 
             // Find lowest available color in correct register class
             int color = -1;
             for (int r = reg_start; r < reg_end; r++) {
-                if (used_colors.find(r) == used_colors.end()) {
+                if (!used_colors[r]) {
                     color = r;
                     break;
                 }
@@ -658,7 +772,6 @@ public:
 
             if (color >= 0) {
                 iv->preg = color;
-                coloring[iv->vreg] = color;
                 vreg_to_preg_[iv->vreg] = color;
             } else {
                 iv->preg = -1;
@@ -668,31 +781,19 @@ public:
         }
 
         // 4. Fill pd/ps in MInsns
-        for (size_t i = 0; i < mf.insns.size(); i++) {
-            MInsn& insn = mf.insns[i];
-            if (insn.vd >= 0 && vreg_to_preg_.count(insn.vd))
-                insn.pd = vreg_to_preg_[insn.vd];
-            for (int j = 0; j < 2; j++) {
-                if (insn.vs[j] >= 0 && vreg_to_preg_.count(insn.vs[j]))
-                    insn.ps[j] = vreg_to_preg_[insn.vs[j]];
-            }
-        }
-
-        mf.stack_slots = num_spill_slots_;
+        fill_phys_regs(mf);
     }
 
     int get_preg(int vreg) const override {
-        auto it = vreg_to_preg_.find(vreg);
-        return it != vreg_to_preg_.end() ? it->second : -1;
+        return valid_vreg(vreg) ? vreg_to_preg_[vreg] : -1;
     }
 
     bool is_spilled(int vreg) const override {
-        return vreg_to_spill_.count(vreg) > 0;
+        return valid_vreg(vreg) && vreg_to_spill_[vreg] >= 0;
     }
 
     int get_spill_slot(int vreg) const override {
-        auto it = vreg_to_spill_.find(vreg);
-        return it != vreg_to_spill_.end() ? it->second : -1;
+        return valid_vreg(vreg) ? vreg_to_spill_[vreg] : -1;
     }
 };
 

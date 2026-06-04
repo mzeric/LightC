@@ -4,6 +4,7 @@
 #include "types.h"
 #include <map>
 #include <string>
+#include <vector>
 
 // Encapsulates scope management and symbol lookup for the parser.
 // Replaces the global current_declspaces / declspace_stack / push_namespace / pop_namespace.
@@ -27,7 +28,7 @@ public:
 
     // Access the current decl context (for AST node storage)
     anode current_context() const { return current_declspaces_; }
-    void set_context(anode ctx) { current_declspaces_ = ctx; }
+    void set_context(anode ctx);
 
     // Typedef flag (set during declaration parsing)
     bool is_typedef() const { return is_typedef_; }
@@ -44,6 +45,7 @@ public:
 private:
     anode current_declspaces_;
     anode declspace_stack_;
+    std::vector<std::map<std::string, anode>> scope_maps_;
 
     std::map<std::string, const lightc::Type*> typedef_map_;
     bool is_typedef_ = false;
@@ -52,7 +54,9 @@ private:
 
     // Helper: get identifier from a decl or identifier node
     static anode get_identifier(anode node);
+    static const char *get_symbol_name(anode node);
     static int compare_name(anode node, const char *name);
+    void rebuild_current_scope_index();
 };
 
 // Global symbol table instance (replaces global variables)

@@ -1,6 +1,7 @@
 #include "ssa_destruct.h"
 #include "lower.h"
 #include <cstdio>
+#include <cstdlib>
 #include <map>
 #include <vector>
 #include <set>
@@ -145,7 +146,9 @@ static void order_copies_for_pred(vector<Copy> &copies, basic_block_t *pred) {
 // ── eliminate_phis ───────────────────────────────────────────────────
 
 void eliminate_phis(basic_block_t *start) {
-    fprintf(stderr, "=== SSA Deconstruction: eliminate_phis ===\n");
+    bool trace_ssa = getenv("LC_TRACE_SSA") != NULL;
+    if (trace_ssa)
+        fprintf(stderr, "=== SSA Deconstruction: eliminate_phis ===\n");
 
     for (basic_block_t *b = start; b && b != EXIT_BLOCK_PTR; b = b->next) {
         if (!b->phi)
@@ -199,7 +202,8 @@ void eliminate_phis(basic_block_t *start) {
         b->phi = NULL;
     }
 
-    fprintf(stderr, "=== eliminate_phis done ===\n");
+    if (trace_ssa)
+        fprintf(stderr, "=== eliminate_phis done ===\n");
 }
 
 // ── resolve_expr: recursively replace IR_SSA_NAME with VAR_DECL ──────
@@ -210,14 +214,30 @@ static void resolve_expr(anode *expr_ptr) {
 
     anode node = *expr_ptr;
 
-    if (anode_code(node) == IR_SSA_NAME) {
+    int code = anode_code(node);
+
+    if (code == IR_SSA_NAME) {
         anode_ssa_name *ssa = (anode_ssa_name*)node;
         *expr_ptr = ssa->var; // replace with underlying VAR_DECL
         return;
     }
 
+    switch(code) {
+    case LABEL_EXPR:
+    case GOTO_EXPR:
+    case IR_GOTO:
+    case IR_LABEL:
+        return;
+    case IR_JUMP:
+    case IR_BRANCH:
+        resolve_expr(&ANODE_OPERAND(node, 0));
+        return;
+    default:
+        break;
+    }
+
     // Recurse into expression operands
-    int len = anode_code_length(anode_code(node));
+    int len = anode_code_length(code);
     if (len > 0 && EXPR_P(node)) {
         for (int i = 0; i < len; i++) {
             resolve_expr(&ANODE_OPERAND(node, i));
@@ -228,7 +248,9 @@ static void resolve_expr(anode *expr_ptr) {
 // ── resolve_ssa_names ────────────────────────────────────────────────
 
 void resolve_ssa_names(basic_block_t *start) {
-    fprintf(stderr, "=== Resolving SSA names ===\n");
+    bool trace_ssa = getenv("LC_TRACE_SSA") != NULL;
+    if (trace_ssa)
+        fprintf(stderr, "=== Resolving SSA names ===\n");
 
     for (basic_block_t *b = start; b && b != EXIT_BLOCK_PTR; b = b->next) {
         for (anode s = b->entry; s; s = ANODE_CHAIN(s)) {
@@ -236,17 +258,21 @@ void resolve_ssa_names(basic_block_t *start) {
             if (!stmt)
                 continue;
 
+            int code = anode_code(stmt);
+
             // For MODIFY_EXPR, resolve both LHS and RHS
             // But LHS of MODIFY_EXPR could be IR_SSA_NAME
-            if (anode_code(stmt) == MODIFY_EXPR) {
+            if (code == MODIFY_EXPR) {
                 resolve_expr(&ANODE_OPERAND(stmt, 0)); // LHS
                 resolve_expr(&ANODE_OPERAND(stmt, 1)); // RHS
-            } else if (anode_code(stmt) == IR_JUMP) {
-                // IR_JUMP has condition and target
+            } else if (code == LABEL_EXPR || code == GOTO_EXPR ||
+                       code == IR_GOTO || code == IR_LABEL) {
+                continue;
+            } else if (code == IR_JUMP || code == IR_BRANCH) {
+                // Conditional control-flow nodes carry labels in later operands.
                 resolve_expr(&ANODE_OPERAND(stmt, 0)); // condition
-                // operand 1 is the label (IR_LABEL), skip
             } else if (EXPR_P(stmt)) {
-                int len = anode_code_length(anode_code(stmt));
+                int len = anode_code_length(code);
                 for (int i = 0; i < len; i++) {
                     resolve_expr(&ANODE_OPERAND(stmt, i));
                 }
@@ -254,13 +280,16 @@ void resolve_ssa_names(basic_block_t *start) {
         }
     }
 
-    fprintf(stderr, "=== resolve_ssa_names done ===\n");
+    if (trace_ssa)
+        fprintf(stderr, "=== resolve_ssa_names done ===\n");
 }
 
 // ── remove_dead_copies ───────────────────────────────────────────────
 
 void remove_dead_copies(basic_block_t *start) {
-    fprintf(stderr, "=== Removing dead copies (x = x) ===\n");
+    bool trace_ssa = getenv("LC_TRACE_SSA") != NULL;
+    if (trace_ssa)
+        fprintf(stderr, "=== Removing dead copies (x = x) ===\n");
 
     int removed = 0;
 
@@ -287,6 +316,8 @@ void remove_dead_copies(basic_block_t *start) {
         }
     }
 
-    fprintf(stderr, "  removed %d dead copies\n", removed);
-    fprintf(stderr, "=== remove_dead_copies done ===\n");
+    if (trace_ssa) {
+        fprintf(stderr, "  removed %d dead copies\n", removed);
+        fprintf(stderr, "=== remove_dead_copies done ===\n");
+    }
 }

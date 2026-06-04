@@ -152,24 +152,43 @@ anode create_tmp_var(anode val) {
 
 // ── Sequence Utilities ───────────────────────────────────────────────
 
+static anode lower_seq_tail(anode_seq seq) {
+    if (!seq)
+        return NULL;
+    anode tail = ANODE_PURPOSE(seq);
+    if (!tail) {
+        tail = chain_last(seq);
+        ANODE_PURPOSE(seq) = tail;
+    }
+    return tail;
+}
+
+static void lower_append_seq(anode_seq *dst, anode src) {
+    if (src == NULL)
+        return;
+    if (*dst == NULL)
+        *dst = new anode_list();
+
+    anode tail = lower_seq_tail(*dst);
+    ANODE_CHAIN(tail) = src;
+    ANODE_PURPOSE(*dst) = chain_last(src);
+}
+
 void lower_add_ir(anode_seq *dst, anode_seq src) {
-    anode last;
+    if (*dst == NULL)
+        *dst = new anode_list();
     assert(ANODE_CODE(*dst) == ANODE_LIST);
     if (src == NULL) return;
-    last = chain_last(*dst);
     if (ANODE_CODE(src) == ANODE_LIST) {
-        chain_cat(last, src);
+        lower_append_seq(dst, src);
     } else {
         anode n = build_list(NULL, src);
-        ANODE_CHAIN(last) = n;
+        lower_append_seq(dst, n);
     }
 }
 
 void lower_seq_add(anode_seq *dst, anode_seq src) {
-    if (src == NULL) return;
-    if (*dst == NULL)
-        *dst = new anode_list();
-    chain_cat(*dst, src);
+    lower_append_seq(dst, src);
 }
 
 // ── Helper: make constants ───────────────────────────────────────────
@@ -433,10 +452,8 @@ anode emit_tmp(anode value, anode_seq *pre) {
 // ── lower_and_add ────────────────────────────────────────────────────
 
 enum lower_status lower_and_add(anode stmt, anode_seq *pre) {
-    if (*pre == NULL)
-        *pre = new anode_list();
     anode list = build_list(NULL, stmt);
-    chain_cat(*pre, list);
+    lower_append_seq(pre, list);
     return LS_DONE;
 }
 
@@ -1678,10 +1695,11 @@ static void normalize_stmt(anode stmt) {
 
 // lower_normalize: lower-a entry point — normalize all BBs after SSA
 void lower_normalize(basic_block_t *start) {
+    bool trace_lower = getenv("LC_TRACE_LOWER") != NULL;
     for (basic_block_t *bb = start; bb != EXIT_BLOCK_PTR; bb = bb->next) {
         for (anode expr = bb->entry; expr; expr = ANODE_CHAIN(expr)) {
             anode stmt = ANODE_VALUE(expr);
-            if (stmt)
+            if (trace_lower && stmt)
                 fprintf(stderr, "[lower-a] bb=%s stmt=%s\n",
                         bb->comment ? bb->comment : "?",
                         anode_code_name(ANODE_CODE(stmt)));

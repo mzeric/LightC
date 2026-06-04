@@ -4,9 +4,9 @@ OBJS=token.o anode.o main.o decl.o ssa_cons2.o parse.o dfa.o ra.o lower.o \
      symbol_table.o type_builder.o abi_x86_64.o
 Headers= anode.h
 
-CFLAGS=-g -std=c++0x
-CXXFLAGS=-g -std=c++0x
-LDFLAGS=
+CFLAGS?=-g -O2 -std=c++17
+CXXFLAGS?=-g -O2 -std=c++17
+LDFLAGS?=
 
 all: lc
 lc: ${OBJS} ${Headers}

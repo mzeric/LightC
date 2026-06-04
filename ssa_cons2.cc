@@ -51,24 +51,39 @@ void get_stmt_use_def(anode &expr, anode decl, live_set_p_t &r_use, live_set_p_t
         if(expr == &undefine_variable){
                 return;
         }
-        char c = anode_code_class(anode_code(expr));
+        int code = anode_code(expr);
+        switch(code){
+        case LABEL_EXPR:
+        case GOTO_EXPR:
+        case IR_GOTO:
+        case IR_LABEL:
+                return;
+        case IR_JUMP:
+        case IR_BRANCH:
+                get_stmt_use_def(ANODE_OPERAND(expr, 0), decl, r_use, r_def);
+                return;
+        default:
+                break;
+        }
+
+        char c = anode_code_class(code);
         if(c == 'c')
                 return;
         if(c == 'd'){
-                int dc = anode_code(expr);
+                int dc = code;
                 if(dc == VAR_DECL || dc == PARM_DECL)
                         r_use.insert(&expr);
                 return;
         }
-        int len = anode_code_length(anode_code(expr));
+        int len = anode_code_length(code);
         if(len == 0)
                 return;
-        if(anode_code(expr) == DECL_STMT){
+        if(code == DECL_STMT){
                 for(anode *t = &ANODE_VALUE(ANODE_OPERAND(expr,0)); *t; t = &ANODE_CHAIN(*t)){
                         r_def.insert(t);
                 }
 
-        }else if(anode_code(expr) == MODIFY_EXPR || anode_code(expr) == INIT_EXPR){
+        }else if(code == MODIFY_EXPR || code == INIT_EXPR){
                 anode lhs = ANODE_OPERAND(expr, 0);
                 int lhs_code = anode_code(lhs);
                 if(lhs_code == VAR_DECL || lhs_code == PARM_DECL || lhs_code == RESULT_DECL){

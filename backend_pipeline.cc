@@ -23,9 +23,12 @@ void BackendPipeline::run(basic_block_t *start, const char *func_name,
     mf.func_ret_type = func_ret_type;
     mf.is_variadic = is_variadic;
 
-    fprintf(stderr, "=== BackendPipeline isel=%s ra=%s emit=%s abi=%s func=%s ===\n",
-            isel_->name(), ra_->name(), emitter_->name(),
-            abi_ ? abi_->name() : "none", mf.func_name.c_str());
+    bool trace_backend = getenv("LC_TRACE_BACKEND") != NULL;
+    if (trace_backend) {
+        fprintf(stderr, "=== BackendPipeline isel=%s ra=%s emit=%s abi=%s func=%s ===\n",
+                isel_->name(), ra_->name(), emitter_->name(),
+                abi_ ? abi_->name() : "none", mf.func_name.c_str());
+    }
 
     // 1. Instruction selection
     isel_->select(start, locs_, mf);
@@ -52,5 +55,6 @@ void BackendPipeline::run(basic_block_t *start, const char *func_name,
     // 5. Code emission
     emitter_->emit(mf, ra_);
 
-    fprintf(stderr, "=== BackendPipeline done ===\n");
+    if (trace_backend)
+        fprintf(stderr, "=== BackendPipeline done ===\n");
 }

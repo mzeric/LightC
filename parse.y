@@ -31,6 +31,29 @@ extern "C" int get_pragma_pack(void);
 static int parameter_list_num = 0;
 static const char* current_func_name = "main";
 anode top_ast_node;
+static std::vector<anode> block_item_tail_stack;
+
+static anode chain_last_or_null(anode chain) {
+	return chain ? chain_last(chain) : NULL;
+}
+
+static anode append_block_item(anode head, anode item) {
+	if (block_item_tail_stack.empty())
+		block_item_tail_stack.push_back(NULL);
+	anode &tail = block_item_tail_stack.back();
+	if (!head) {
+		tail = chain_last_or_null(item);
+		return item;
+	}
+	if (!item)
+		return head;
+	if (!tail)
+		tail = chain_last_or_null(head);
+	ANODE_CHAIN(tail) = item;
+	tail = chain_last_or_null(item);
+	return head;
+}
+
 extern "C" void yyerror(char const *s);
 extern "C" void check(const char *msg, ...){
 	return;
@@ -1554,6 +1577,7 @@ compound_statement
 	| LEFT_BRACE
 	{
 		g_symbol_table->push_scope();
+		block_item_tail_stack.push_back(NULL);
 		// Push pending function parameters into the new scope
 		if (_pending_func_params) {
 			for (anode pr = _pending_func_params; pr; pr = ANODE_CHAIN(pr)) {
@@ -1571,6 +1595,7 @@ compound_statement
 		g_symbol_table->pop_scope();
 		/* calculate the outer decl_space that in real need */
 		COMPOUND_DS_OUTER(t) = g_symbol_table->current_context();
+		block_item_tail_stack.pop_back();
 		$$ = t;
 	}
 	;
@@ -1579,9 +1604,11 @@ block_item_list
 	: block_item  { 
 
 		$$ = $1;
+		if (!block_item_tail_stack.empty())
+			block_item_tail_stack.back() = chain_last_or_null($$);
 	}
 	| block_item_list block_item{
-		$$ = chain_cat($1, $2);
+		$$ = append_block_item($1, $2);
 	}
 	;
 

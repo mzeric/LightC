@@ -370,53 +370,45 @@ void compute_dominance(basic_block_t *start){
   Compute dominance frontiers from IDOM.
   Fills ssa_DF (declared in ssa_cons.cc).
 
-  DF[n] = { y in succ(n) | idom(y) != n }
-        U { w in DF(c) | c in children(n), n does not strictly dominate w }
+  Use a join-node walk: for every block with multiple predecessors, walk each
+  predecessor up the IDOM chain until idom(block), adding the join to each
+  runner's frontier. Keep the legacy LightC convention that a block is not in
+  its own frontier.
 */
 extern map<basic_block_t*, set<basic_block_t*> > ssa_DF;
 
 void compute_dominance_frontier(basic_block_t *start){
     ssa_DF.clear();
 
-    /* Collect all blocks */
+    /* Collect linked blocks; dominance itself already restricted IDOM to reachable blocks. */
     vector<basic_block_t*> blocks;
     for (basic_block_t *b = start; b; b = b->next)
         blocks.push_back(b);
 
-    /* DF[n] = { y in succ(n) | idom(y) != n } */
     for (auto b : blocks){
-        for (edge e = b->succ; e; e = e->succ_next){
-            basic_block_t *y = e->dst;
-            auto it = ssa_IDOM.find(y);
-            if (it == ssa_IDOM.end() || it->second != b)
-                ssa_DF[b].insert(y);
-        }
-    }
-
-    /* Then walk dominator tree bottom-up and add DF(c) entries */
-    /* Use a reverse postorder of the dominator tree (process children first) */
-    for (int i = (int)blocks.size() - 1; i >= 0; i--){
-        basic_block_t *b = blocks[i];
-        auto child_it = ssa_D_Tree.find(b);
-        if (child_it == ssa_D_Tree.end())
+        int pred_count = 0;
+        for (edge e = b->pred; e; e = e->pred_next)
+            pred_count++;
+        if (pred_count < 2)
             continue;
-        for (auto c : child_it->second){
-            auto df_c_it = ssa_DF.find(c);
-            if (df_c_it == ssa_DF.end())
+
+        basic_block_t *stop = NULL;
+        if (b != start){
+            auto idom_it = ssa_IDOM.find(b);
+            if (idom_it == ssa_IDOM.end())
                 continue;
-            for (auto w : df_c_it->second){
-                /* add w to DF(b) if b does not strictly dominate w */
-                bool b_dom_w = false;
-                basic_block_t *runner = w;
-                while (ssa_IDOM.count(runner) && ssa_IDOM[runner] != NULL){
-                    if (runner == b){
-                        b_dom_w = true;
-                        break;
-                    }
-                    runner = ssa_IDOM[runner];
-                }
-                if (!b_dom_w)
-                    ssa_DF[b].insert(w);
+            stop = idom_it->second;
+        }
+
+        for (edge e = b->pred; e; e = e->pred_next){
+            basic_block_t *runner = e->src;
+            while (runner && runner != stop){
+                if (runner != b)
+                    ssa_DF[runner].insert(b);
+                auto runner_idom = ssa_IDOM.find(runner);
+                if (runner_idom == ssa_IDOM.end())
+                    break;
+                runner = runner_idom->second;
             }
         }
     }
