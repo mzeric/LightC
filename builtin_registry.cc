@@ -35,6 +35,43 @@ const FunctionType *make_function(TypeContext *ctx, const Type *ret,
     return ctx->get_function_type(ret, std::move(params), false);
 }
 
+const FunctionType *fixed_builtin_type(TypeContext *ctx, const char *name) {
+    if (std::strcmp(name, "__builtin_bswap16") == 0)
+        return make_function(ctx, ctx->ushort_ty, {ctx->ushort_ty});
+    if (std::strcmp(name, "__builtin_bswap32") == 0)
+        return make_function(ctx, ctx->uint_ty, {ctx->uint_ty});
+    if (std::strcmp(name, "__builtin_bswap64") == 0)
+        return make_function(ctx, ctx->ulong_ty, {ctx->ulong_ty});
+
+    if (std::strcmp(name, "__builtin_ffs") == 0)
+        return make_function(ctx, ctx->int_ty, {ctx->int_ty});
+    if (std::strcmp(name, "__builtin_ffsl") == 0 ||
+        std::strcmp(name, "__builtin_ffsll") == 0)
+        return make_function(ctx, ctx->int_ty, {ctx->long_ty});
+
+    if (std::strcmp(name, "__builtin_popcount") == 0 ||
+        std::strcmp(name, "__builtin_parity") == 0 ||
+        std::strcmp(name, "__builtin_clz") == 0 ||
+        std::strcmp(name, "__builtin_ctz") == 0)
+        return make_function(ctx, ctx->int_ty, {ctx->uint_ty});
+    if (std::strcmp(name, "__builtin_popcountl") == 0 ||
+        std::strcmp(name, "__builtin_popcountll") == 0 ||
+        std::strcmp(name, "__builtin_parityl") == 0 ||
+        std::strcmp(name, "__builtin_parityll") == 0 ||
+        std::strcmp(name, "__builtin_clzl") == 0 ||
+        std::strcmp(name, "__builtin_clzll") == 0 ||
+        std::strcmp(name, "__builtin_ctzl") == 0 ||
+        std::strcmp(name, "__builtin_ctzll") == 0)
+        return make_function(ctx, ctx->int_ty, {ctx->ulong_ty});
+
+    if (std::strcmp(name, "__builtin_ia32_crc32qi") == 0)
+        return make_function(ctx, ctx->uint_ty, {ctx->uint_ty, ctx->uchar_ty});
+    if (std::strcmp(name, "__builtin_abs") == 0)
+        return make_function(ctx, ctx->int_ty, {ctx->int_ty});
+
+    return nullptr;
+}
+
 const FunctionType *match_unary(TypeContext *ctx, const char *name,
                                 const char *prefix, const char *suffix,
                                 bool is_unsigned) {
@@ -87,6 +124,9 @@ const FunctionType *BuiltinRegistry::function_type_for_name(TypeContext *ctx,
                                                             const char *name) {
     if (!ctx || !name)
         return nullptr;
+
+    if (const FunctionType *fty = fixed_builtin_type(ctx, name))
+        return fty;
 
     if (const FunctionType *fty = match_unary(ctx, name,
             "safe_unary_minus_func_uint", "_t_u", true))
