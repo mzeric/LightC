@@ -20,8 +20,8 @@ token.cpp : token.l parse.cc
 test/test_types: test/test_types.cc types.o type_rules.o types.h type_rules.h
 	${CXX} ${CXXFLAGS} -I. test/test_types.cc types.o type_rules.o -o test/test_types
 
-test/test_semantic: test/test_semantic.cc semantic.o types.o anode.o decl.o symbol_table.o type_builder.o
-	${CXX} ${CXXFLAGS} -I. test/test_semantic.cc semantic.o types.o anode.o decl.o symbol_table.o type_builder.o -o test/test_semantic
+test/test_semantic: test/test_semantic.cc semantic.o types.o type_rules.o anode.o decl.o symbol_table.o type_builder.o
+	${CXX} ${CXXFLAGS} -I. test/test_semantic.cc semantic.o types.o type_rules.o anode.o decl.o symbol_table.o type_builder.o -o test/test_semantic
 
 test: test/test_types test/test_semantic
 	./test/test_types

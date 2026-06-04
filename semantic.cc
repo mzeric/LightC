@@ -5,7 +5,7 @@
 extern "C" const char *progname;
 
 SemanticAnalyzer::SemanticAnalyzer(lightc::TypeContext *ctx)
-    : ctx_(ctx), current_return_type_(nullptr), error_count_(0) {}
+    : ctx_(ctx), type_rules_(ctx), current_return_type_(nullptr), error_count_(0) {}
 
 void SemanticAnalyzer::analyze(anode ast) {
     for (anode stmt = ast; stmt; stmt = ANODE_CHAIN(stmt)) {
@@ -109,8 +109,11 @@ void SemanticAnalyzer::analyze_return(anode stmt) {
         const lightc::Type *t = analyze_expr(val);
         if (current_return_type_ && t &&
             !lightc::TypeContext::types_equal(t, current_return_type_)) {
-            if (lightc::TypeContext::is_convertible(t, current_return_type_)) {
-                insert_conversion(&ANODE_OPERAND(stmt, 0), current_return_type_);
+            lightc::ConversionPlan plan =
+                type_rules_.return_conversion(current_return_type_, t);
+            if (plan.is_valid) {
+                if (plan.needs_conversion)
+                    insert_conversion(&ANODE_OPERAND(stmt, 0), plan.target);
             } else {
                 error("incompatible return type: cannot convert %s to %s",
                       t->to_string().c_str(),
@@ -139,8 +142,11 @@ void SemanticAnalyzer::analyze_decl(anode stmt) {
                 const lightc::Type *init_type = analyze_expr(d->initial);
                 if (decl_type && init_type &&
                     !lightc::TypeContext::types_equal(decl_type, init_type)) {
-                    if (lightc::TypeContext::is_convertible(init_type, decl_type)) {
-                        insert_conversion(&d->initial, decl_type);
+                    lightc::ConversionPlan plan =
+                        type_rules_.assignment_conversion(decl_type, init_type);
+                    if (plan.is_valid) {
+                        if (plan.needs_conversion)
+                            insert_conversion(&d->initial, plan.target);
                     } else {
                         error("incompatible types in initialization of '%s': "
                               "cannot convert %s to %s",
@@ -432,8 +438,11 @@ const lightc::Type *SemanticAnalyzer::analyze_call(anode expr) {
             const lightc::Type *pt = fty->param_types()[i];
 
             if (at && pt && !lightc::TypeContext::types_equal(at, pt)) {
-                if (lightc::TypeContext::is_convertible(at, pt)) {
-                    insert_conversion(&ANODE_VALUE(a), pt);
+                lightc::ConversionPlan plan =
+                    type_rules_.argument_conversion(pt, at);
+                if (plan.is_valid) {
+                    if (plan.needs_conversion)
+                        insert_conversion(&ANODE_VALUE(a), plan.target);
                 } else {
                     error("incompatible type for argument %d of function call "
                           "(expected %s, have %s)",
@@ -473,10 +482,14 @@ const lightc::Type *SemanticAnalyzer::analyze_call(anode expr) {
                 const lightc::Type *pt2 = fty->param_types()[i];
 
                 if (at && pt2 && !lightc::TypeContext::types_equal(at, pt2)) {
-                    if (lightc::TypeContext::is_convertible(at, pt2))
-                        insert_conversion(&ANODE_VALUE(a), pt2);
-                    else
+                    lightc::ConversionPlan plan =
+                        type_rules_.argument_conversion(pt2, at);
+                    if (plan.is_valid) {
+                        if (plan.needs_conversion)
+                            insert_conversion(&ANODE_VALUE(a), plan.target);
+                    } else {
                         error("incompatible type for argument %d", i + 1);
+                    }
                 }
             }
 
@@ -500,8 +513,10 @@ const lightc::Type *SemanticAnalyzer::analyze_assign(anode expr) {
     if (!rt) return lt;
 
     if (!lightc::TypeContext::types_equal(lt, rt)) {
-        if (lightc::TypeContext::is_convertible(rt, lt)) {
-            insert_conversion(&ANODE_OPERAND(expr, 1), lt);
+        lightc::ConversionPlan plan = type_rules_.assignment_conversion(lt, rt);
+        if (plan.is_valid) {
+            if (plan.needs_conversion)
+                insert_conversion(&ANODE_OPERAND(expr, 1), plan.target);
         } else {
             error("incompatible types in assignment "
                   "(cannot convert %s to %s)",

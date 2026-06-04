@@ -2,6 +2,7 @@
 
 #include "anode.h"
 #include "types.h"
+#include "type_rules.h"
 
 // Semantic analysis pass: type inference + type checking
 //
@@ -24,6 +25,7 @@ public:
 
 private:
     lightc::TypeContext *ctx_;
+    lightc::TypeRules type_rules_;
     const lightc::Type *current_return_type_;
     int error_count_;
 
