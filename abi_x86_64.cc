@@ -5,6 +5,22 @@
 constexpr int X86_64ABI::GP_ARG_REGS[6];
 constexpr int X86_64ABI::SSE_ARG_REGS[8];
 
+static const lightc::FloatType *single_sse_field_aggregate(const lightc::Type *type) {
+    if (!type || !type->is_aggregate())
+        return nullptr;
+    auto *st = static_cast<const lightc::StructType*>(type);
+    if (st->is_union() || st->fields().size() != 1)
+        return nullptr;
+
+    const lightc::FieldDecl &field = st->fields()[0];
+    if (field.offset != 0 || field.bit_width >= 0 || !field.type ||
+        !field.type->is_float())
+        return nullptr;
+    if (field.type->size() != type->size())
+        return nullptr;
+    return static_cast<const lightc::FloatType*>(field.type);
+}
+
 // ── Factory ─────────────────────────────────────────────────────────
 
 TargetABI* TargetABI::create_x86_64() {
@@ -72,6 +88,21 @@ ArgLoc X86_64ABI::assign_arg(ABICumulative &cum, const lightc::Type *type) const
     // Struct/union → classify by size (x86-64 SysV: up to 2 eightbytes in GP regs)
     if (type->is_aggregate()) {
         int sz = type->size();
+        if (const lightc::FloatType *sse_field = single_sse_field_aggregate(type)) {
+            loc.is_fp = true;
+            loc.is_double = sse_field->is_double();
+            if (cum.sse_used < max_sse) {
+                loc.kind = ArgLoc::REG_SSE;
+                loc.index = SSE_ARG_REGS[cum.sse_used];
+                cum.sse_used++;
+            } else {
+                loc.kind = ArgLoc::STACK;
+                loc.index = cum.stack_words;
+                cum.stack_words += (sz + 7) / 8;
+            }
+            return loc;
+        }
+
         // Check for float fields (TODO: full eightbyte classification)
         bool has_float_field = false;
         // For now: all-integer structs ≤ 16 bytes → GP registers

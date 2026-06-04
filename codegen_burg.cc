@@ -1711,6 +1711,60 @@ private:
                     reg_args.push_back(ra);
                     off += chunk;
                 }
+            } else if (is_agg && loc.kind == ArgLoc::REG_SSE) {
+                int arg_sz = arg_type ? arg_type->size() : (loc.is_double ? 8 : 4);
+                AggregateAddr src;
+                if (anode_code(arg) == CALL_EXPR) {
+                    static int sse_agg_arg_call_tmp_counter = 0;
+                    char tmp_buf[40];
+                    snprintf(tmp_buf, sizeof(tmp_buf), "__sse_agg_arg_call_tmp_%d__",
+                             sse_agg_arg_call_tmp_counter++);
+                    anode sentinel = (anode)new anode_identifier(tmp_buf);
+                    sentinel->type = arg_type;
+                    int tmp_off = locs_.alloc(sentinel);
+                    int saved_dest = struct_ret_dest_;
+                    struct_ret_dest_ = tmp_off;
+                    emit_expr(arg);
+                    struct_ret_dest_ = saved_dest;
+                    src = stack_addr(tmp_off);
+                } else {
+                    src = aggregate_addr_for_arg(arg);
+                }
+
+                int src_stack_off = 0;
+                if (src.kind == AggregateAddr::STACK) {
+                    src_stack_off = src.fp_offset;
+                } else {
+                    static int sse_agg_arg_tmp_counter = 0;
+                    char tmp_buf[32];
+                    snprintf(tmp_buf, sizeof(tmp_buf), "__sse_agg_arg_tmp_%d__",
+                             sse_agg_arg_tmp_counter++);
+                    anode sentinel = (anode)new anode_identifier(tmp_buf);
+                    sentinel->type = arg_type;
+                    src_stack_off = locs_.alloc(sentinel);
+                    emit_aggregate_copy(stack_addr(src_stack_off), src, arg_sz);
+                }
+
+                int vr = mf_->new_vreg();
+                MInsn load;
+                load.op = MOP_FLOAD;
+                load.vd = vr;
+                load.fp_offset = src_stack_off;
+                load.is_fp = true;
+                load.is_double = loc.is_double;
+                mf_->emit(load);
+
+                RegArg ra;
+                ra.vreg = vr;
+                ra.reg_index = loc.index;
+                ra.op_size = 0;
+                ra.is_unsigned = false;
+                ra.ptr_sz = false;
+                ra.is_sse = true;
+                ra.is_double = loc.is_double;
+                ra.is_aggregate = false;
+                ra.fp_offset = 0;
+                reg_args.push_back(ra);
             } else {
                 int vr = emit_expr(arg);
                 RegArg ra;
