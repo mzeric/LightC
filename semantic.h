@@ -24,6 +24,7 @@ public:
 
 private:
     lightc::TypeContext *ctx_;
+    const lightc::Type *current_return_type_;
     int error_count_;
 
     // Top-level

@@ -611,6 +611,22 @@ TEST(return_stmt) {
     ASSERT_EQ(val->type, ctx.int_ty);
 }
 
+TEST(return_stmt_converts_to_function_return_type) {
+    anode val = make_int_var("x");
+    anode ret = build_stmt(RETURN_EXPR, val);
+    anode body = build_stmt(COMPOUND_STMT, ret);
+    ((anode_expr *)body)->func_ret_type_ = ctx.long_ty;
+
+    SemanticAnalyzer sema(&ctx);
+    sema.analyze(body);
+
+    anode converted = ANODE_OPERAND(ret, 0);
+    ASSERT_EQ(ANODE_CODE(converted), CONVERT_EXPR);
+    ASSERT_EQ(converted->type, ctx.long_ty);
+    ASSERT_EQ(ANODE_OPERAND(converted, 0), val);
+    ASSERT_EQ(sema.error_count(), 0);
+}
+
 TEST(return_null) {
     anode ret = build_stmt(RETURN_EXPR, NULL);
 

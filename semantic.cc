@@ -5,7 +5,7 @@
 extern "C" const char *progname;
 
 SemanticAnalyzer::SemanticAnalyzer(lightc::TypeContext *ctx)
-    : ctx_(ctx), error_count_(0) {}
+    : ctx_(ctx), current_return_type_(nullptr), error_count_(0) {}
 
 void SemanticAnalyzer::analyze(anode ast) {
     for (anode stmt = ast; stmt; stmt = ANODE_CHAIN(stmt)) {
@@ -60,10 +60,17 @@ void SemanticAnalyzer::analyze_stmt(anode stmt) {
 }
 
 void SemanticAnalyzer::analyze_compound(anode stmt) {
+    const lightc::Type *saved_return_type = current_return_type_;
+    auto *compound = static_cast<anode_expr *>(stmt);
+    if (compound->func_ret_type_)
+        current_return_type_ = compound->func_ret_type_;
+
     anode body = ANODE_OPERAND(stmt, 0);
     for (anode s = body; s; s = ANODE_CHAIN(s)) {
         analyze_stmt(s);
     }
+
+    current_return_type_ = saved_return_type;
 }
 
 void SemanticAnalyzer::analyze_if(anode stmt) {
@@ -100,8 +107,16 @@ void SemanticAnalyzer::analyze_return(anode stmt) {
     anode val = ANODE_OPERAND(stmt, 0);
     if (val) {
         const lightc::Type *t = analyze_expr(val);
-        // TODO: check against function return type when available
-        (void)t;
+        if (current_return_type_ && t &&
+            !lightc::TypeContext::types_equal(t, current_return_type_)) {
+            if (lightc::TypeContext::is_convertible(t, current_return_type_)) {
+                insert_conversion(&ANODE_OPERAND(stmt, 0), current_return_type_);
+            } else {
+                error("incompatible return type: cannot convert %s to %s",
+                      t->to_string().c_str(),
+                      current_return_type_->to_string().c_str());
+            }
+        }
     }
 }
 
