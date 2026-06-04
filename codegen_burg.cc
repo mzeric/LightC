@@ -623,6 +623,48 @@ private:
         return stack_addr(locs_.get_offset(base_var));
     }
 
+    int emit_sse_aggregate_load(const AggregateAddr &src, bool is_double) {
+        int vr = mf_->new_vreg();
+        MInsn load;
+        load.vd = vr;
+        load.is_fp = true;
+        load.is_double = is_double;
+        if (src.kind == AggregateAddr::STACK) {
+            load.op = MOP_FLOAD;
+            load.fp_offset = src.fp_offset + src.byte_offset;
+        } else if (src.kind == AggregateAddr::GLOBAL) {
+            load.op = MOP_FLOAD_GLOBAL;
+            load.label = src.label ? src.label : "unknown";
+            load.fp_offset = src.byte_offset;
+        } else {
+            load.op = MOP_FLOAD_IND;
+            load.vs[0] = src.base_vreg;
+            load.imm = src.byte_offset;
+        }
+        mf_->emit(load);
+        return vr;
+    }
+
+    void capture_sse_aggregate_return(int dest_off, bool is_double) {
+        int vr = mf_->new_vreg();
+        MInsn mov_ret;
+        mov_ret.op = MOP_FMOV_REG;
+        mov_ret.vd = vr;
+        mov_ret.vs[0] = -1;
+        mov_ret.abi_reg = ABI_RETURN_SSE;
+        mov_ret.is_fp = true;
+        mov_ret.is_double = is_double;
+        mf_->emit(mov_ret);
+
+        MInsn store;
+        store.op = MOP_FSTORE;
+        store.vs[0] = vr;
+        store.fp_offset = dest_off;
+        store.is_fp = true;
+        store.is_double = is_double;
+        mf_->emit(store);
+    }
+
     int emit_csmith_safe_unsigned_call(const char *fn_name, anode args) {
         if (!fn_name || !args)
             return -1;
@@ -2534,6 +2576,18 @@ private:
                 ret2.fp_offset = src_off;
                 ret2.op_size = mf_->func_ret_type ? mf_->func_ret_type->size() : 16;
                 mf_->emit(ret2);
+            } else if (retval && ret_loc.kind == ArgLoc::REG_SSE &&
+                       mf_->func_ret_type && mf_->func_ret_type->is_aggregate()) {
+                AggregateAddr src = aggregate_addr_for_arg(retval);
+                int vr = emit_sse_aggregate_load(src, ret_loc.is_double);
+                MInsn mov_ret;
+                mov_ret.op = MOP_FMOV_REG;
+                mov_ret.vd = mf_->new_vreg();
+                mov_ret.vs[0] = vr;
+                mov_ret.abi_reg = ABI_RETURN_SSE;
+                mov_ret.is_fp = true;
+                mov_ret.is_double = ret_loc.is_double;
+                mf_->emit(mov_ret);
             } else if (retval) {
                 // Normal scalar return (integer, pointer, single-register, float)
                 int vr = emit_expr(retval);
@@ -3866,6 +3920,30 @@ private:
                 load.ptr_sz = true;
                 mf_->emit(load);
                 return vd;
+            } else if (ret_loc.kind == ArgLoc::REG_SSE &&
+                       call_type && call_type->is_aggregate()) {
+                int dest_off = struct_ret_dest_;
+
+                if (dest_off == -1) {
+                    static int cap_sse_tmp_counter = 0;
+                    char tmp_buf[32];
+                    snprintf(tmp_buf, sizeof(tmp_buf), "__cap_sse_buf_%d__",
+                             cap_sse_tmp_counter++);
+                    anode sentinel = (anode)new anode_identifier(tmp_buf);
+                    sentinel->type = call_type;
+                    dest_off = locs_.alloc(sentinel);
+                }
+
+                capture_sse_aggregate_return(dest_off, ret_loc.is_double);
+
+                int vd = mf_->new_vreg();
+                MInsn load;
+                load.op = MOP_LOAD;
+                load.vd = vd;
+                load.fp_offset = dest_off;
+                load.ptr_sz = true;
+                mf_->emit(load);
+                return vd;
             } else if (ret_loc.kind == ArgLoc::REG_GP &&
                        call_type && call_type->is_aggregate()) {
                 // Small aggregate return: capture %rax/%rdx bytes into a stack object.
@@ -4394,6 +4472,30 @@ private:
                 load.op = MOP_LOAD;
                 load.vd = vd;
                 load.fp_offset = sret_offset;
+                load.ptr_sz = true;
+                mf_->emit(load);
+                return vd;
+            } else if (ret_loc.kind == ArgLoc::REG_SSE &&
+                       ret_type && ret_type->is_aggregate()) {
+                int dest_off = struct_ret_dest_;
+
+                if (dest_off == -1) {
+                    static int cap_sse_tmp_counter2 = 0;
+                    char tmp_buf[32];
+                    snprintf(tmp_buf, sizeof(tmp_buf), "__cap_sse_buf2_%d__",
+                             cap_sse_tmp_counter2++);
+                    anode sentinel = (anode)new anode_identifier(tmp_buf);
+                    sentinel->type = ret_type;
+                    dest_off = locs_.alloc(sentinel);
+                }
+
+                capture_sse_aggregate_return(dest_off, ret_loc.is_double);
+
+                int vd = mf_->new_vreg();
+                MInsn load;
+                load.op = MOP_LOAD;
+                load.vd = vd;
+                load.fp_offset = dest_off;
                 load.ptr_sz = true;
                 mf_->emit(load);
                 return vd;

@@ -166,6 +166,14 @@ ArgLoc X86_64ABI::assign_return(const lightc::Type *type) const {
 
     // Struct/union return: ≤16 bytes in %rax (+ %rdx), >16 bytes via sret
     if (type->is_aggregate()) {
+        if (const lightc::FloatType *sse_field = single_sse_field_aggregate(type)) {
+            loc.kind = ArgLoc::REG_SSE;
+            loc.index = REG_XMM0;
+            loc.is_fp = true;
+            loc.is_double = sse_field->is_double();
+            return loc;
+        }
+
         int sz = type->size();
         int num_eb = (sz + 7) / 8;
         if (num_eb > 2) {
