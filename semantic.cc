@@ -259,7 +259,8 @@ const lightc::Type *SemanticAnalyzer::analyze_expr(anode expr) {
     case BIT_NOT_EXPR: {
         const lightc::Type *inner = analyze_expr(ANODE_OPERAND(expr, 0));
         if (inner && inner->is_integer()) {
-            const lightc::Type *promoted = ctx_->integer_promotion(inner);
+            const lightc::Type *promoted =
+                arithmetic_conversion_input_type(ANODE_OPERAND(expr, 0), inner);
             if (!lightc::TypeContext::types_equal(inner, promoted))
                 insert_conversion(&ANODE_OPERAND(expr, 0), promoted);
             set_type(expr, promoted);
@@ -338,8 +339,10 @@ const lightc::Type *SemanticAnalyzer::analyze_binary(anode expr) {
     if (!check_arithmetic(expr, anode_code_name(ANODE_CODE(expr))))
         return nullptr;
 
+    const lightc::Type *conv_lt = arithmetic_conversion_input_type(lhs, lt);
+    const lightc::Type *conv_rt = arithmetic_conversion_input_type(rhs, rt);
     const lightc::Type *result =
-        ctx_->usual_arithmetic_conversion(lt, rt);
+        ctx_->usual_arithmetic_conversion(conv_lt, conv_rt);
     if (!result) {
         error("invalid operands to %s (%s and %s)",
               anode_code_name(ANODE_CODE(expr)),
@@ -373,7 +376,7 @@ const lightc::Type *SemanticAnalyzer::analyze_unary(anode expr) {
     if (!check_arithmetic(expr, anode_code_name(ANODE_CODE(expr))))
         return nullptr;
 
-    const lightc::Type *promoted = ctx_->integer_promotion(t);
+    const lightc::Type *promoted = arithmetic_conversion_input_type(op, t);
     if (!lightc::TypeContext::types_equal(t, promoted))
         insert_conversion(&ANODE_OPERAND(expr, 0), promoted);
 
@@ -516,8 +519,10 @@ const lightc::Type *SemanticAnalyzer::analyze_comparison(anode expr) {
 
     // Arithmetic comparisons
     if (lt->is_arithmetic() && rt->is_arithmetic()) {
+        const lightc::Type *conv_lt = arithmetic_conversion_input_type(lhs, lt);
+        const lightc::Type *conv_rt = arithmetic_conversion_input_type(rhs, rt);
         const lightc::Type *common =
-            ctx_->usual_arithmetic_conversion(lt, rt);
+            ctx_->usual_arithmetic_conversion(conv_lt, conv_rt);
         if (!lightc::TypeContext::types_equal(lt, common))
             insert_conversion(&ANODE_OPERAND(expr, 0), common);
         if (!lightc::TypeContext::types_equal(rt, common))
@@ -556,8 +561,10 @@ const lightc::Type *SemanticAnalyzer::analyze_cond(anode expr) {
             return tt;
         }
         if (tt->is_arithmetic() && et->is_arithmetic()) {
+            const lightc::Type *conv_tt = arithmetic_conversion_input_type(then_e, tt);
+            const lightc::Type *conv_et = arithmetic_conversion_input_type(else_e, et);
             const lightc::Type *common =
-                ctx_->usual_arithmetic_conversion(tt, et);
+                ctx_->usual_arithmetic_conversion(conv_tt, conv_et);
             set_type(expr, common);
             return common;
         }
@@ -669,6 +676,44 @@ const lightc::Type *SemanticAnalyzer::get_type(anode node) const {
         break;
     }
     return nullptr;
+}
+
+const lightc::FieldDecl *SemanticAnalyzer::field_decl_for_member(anode expr) const {
+    if (!expr) return nullptr;
+    int code = ANODE_CODE(expr);
+    if (code != COMPONENT_REF && code != ARROW_EXPR) return nullptr;
+
+    anode base = ANODE_OPERAND(expr, 0);
+    anode field = ANODE_OPERAND(expr, 1);
+    if (!field || ANODE_CODE(field) != IDENTIFIER_NODE) return nullptr;
+
+    const lightc::Type *base_ty = get_type(base);
+    if (!base_ty) return nullptr;
+    if (code == ARROW_EXPR) {
+        if (!base_ty->is_pointer()) return nullptr;
+        auto *pt = static_cast<const lightc::PointerType*>(base_ty);
+        base_ty = pt->pointee();
+    }
+    if (!base_ty || !base_ty->is_aggregate()) return nullptr;
+
+    auto *st = static_cast<const lightc::StructType*>(base_ty);
+    return st->find_field(IDENTIFIER_POINTER(field));
+}
+
+bool SemanticAnalyzer::narrow_unsigned_bitfield_promotes_to_int(anode expr) const {
+    const lightc::FieldDecl *fd = field_decl_for_member(expr);
+    if (!fd || fd->bit_width <= 0 || fd->bit_width >= 32) return false;
+    if (!fd->type || !fd->type->is_integer()) return false;
+    auto *it = static_cast<const lightc::IntegerType*>(fd->type);
+    return it->is_unsigned();
+}
+
+const lightc::Type *SemanticAnalyzer::arithmetic_conversion_input_type(
+    anode expr, const lightc::Type *t) const {
+    if (!t) return nullptr;
+    if (narrow_unsigned_bitfield_promotes_to_int(expr))
+        return ctx_->int_ty;
+    return ctx_->integer_promotion(t);
 }
 
 void SemanticAnalyzer::set_type(anode node, const lightc::Type *t) {

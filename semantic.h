@@ -56,6 +56,10 @@ private:
 
     // Helpers
     const lightc::Type* get_type(anode node) const;
+    const lightc::FieldDecl* field_decl_for_member(anode expr) const;
+    bool narrow_unsigned_bitfield_promotes_to_int(anode expr) const;
+    const lightc::Type* arithmetic_conversion_input_type(anode expr,
+                                                         const lightc::Type *t) const;
     void set_type(anode node, const lightc::Type *t);
     void insert_conversion(anode *slot, const lightc::Type *target);
     bool check_arithmetic(anode expr, const char *op);

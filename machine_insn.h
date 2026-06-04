@@ -22,6 +22,18 @@ enum MOp {
     MOP_MUL,          // vd = vs[0] * vs[1]
     MOP_DIV,          // vd = vs[0] / vs[1]  (uses eax/edx implicitly)
     MOP_MOD,          // vd = vs[0] % vs[1]  (uses eax/edx implicitly, result from edx)
+    MOP_CSMITH_SAFE_DIV, // vd = vs[1] == 0 ? vs[0] : vs[0] / vs[1]
+    MOP_CSMITH_SAFE_MOD, // vd = vs[1] == 0 ? vs[0] : vs[0] % vs[1]
+    MOP_CSMITH_SAFE_LSHIFT, // csmith guarded unsigned left shift
+    MOP_CSMITH_SAFE_RSHIFT, // csmith guarded unsigned right shift
+    MOP_CSMITH_SAFE_SIGNED_ADD, // csmith guarded signed add
+    MOP_CSMITH_SAFE_SIGNED_SUB, // csmith guarded signed sub
+    MOP_CSMITH_SAFE_SIGNED_MUL, // csmith guarded signed multiply
+    MOP_CSMITH_SAFE_SIGNED_DIV, // csmith guarded signed divide
+    MOP_CSMITH_SAFE_SIGNED_MOD, // csmith guarded signed modulo
+    MOP_CSMITH_SAFE_SIGNED_NEG, // csmith guarded signed unary minus
+    MOP_CSMITH_SAFE_SIGNED_LSHIFT, // csmith guarded signed left shift
+    MOP_CSMITH_SAFE_SIGNED_RSHIFT, // csmith guarded signed right shift
     MOP_AND,          // vd = vs[0] & vs[1]
     MOP_OR,           // vd = vs[0] | vs[1]
     MOP_XOR,          // vd = vs[0] ^ vs[1]
@@ -290,6 +302,42 @@ public:
         case MOP_MOD:
             fprintf(out, "v%d = MOD v%d, v%d\n", insn.vd, insn.vs[0], insn.vs[1]);
             break;
+        case MOP_CSMITH_SAFE_DIV:
+            fprintf(out, "v%d = CSMITH_SAFE_DIV v%d, v%d\n", insn.vd, insn.vs[0], insn.vs[1]);
+            break;
+        case MOP_CSMITH_SAFE_MOD:
+            fprintf(out, "v%d = CSMITH_SAFE_MOD v%d, v%d\n", insn.vd, insn.vs[0], insn.vs[1]);
+            break;
+        case MOP_CSMITH_SAFE_LSHIFT:
+            fprintf(out, "v%d = CSMITH_SAFE_LSHIFT v%d, v%d\n", insn.vd, insn.vs[0], insn.vs[1]);
+            break;
+        case MOP_CSMITH_SAFE_RSHIFT:
+            fprintf(out, "v%d = CSMITH_SAFE_RSHIFT v%d, v%d\n", insn.vd, insn.vs[0], insn.vs[1]);
+            break;
+        case MOP_CSMITH_SAFE_SIGNED_ADD:
+            fprintf(out, "v%d = CSMITH_SAFE_SIGNED_ADD v%d, v%d\n", insn.vd, insn.vs[0], insn.vs[1]);
+            break;
+        case MOP_CSMITH_SAFE_SIGNED_SUB:
+            fprintf(out, "v%d = CSMITH_SAFE_SIGNED_SUB v%d, v%d\n", insn.vd, insn.vs[0], insn.vs[1]);
+            break;
+        case MOP_CSMITH_SAFE_SIGNED_MUL:
+            fprintf(out, "v%d = CSMITH_SAFE_SIGNED_MUL v%d, v%d\n", insn.vd, insn.vs[0], insn.vs[1]);
+            break;
+        case MOP_CSMITH_SAFE_SIGNED_DIV:
+            fprintf(out, "v%d = CSMITH_SAFE_SIGNED_DIV v%d, v%d\n", insn.vd, insn.vs[0], insn.vs[1]);
+            break;
+        case MOP_CSMITH_SAFE_SIGNED_MOD:
+            fprintf(out, "v%d = CSMITH_SAFE_SIGNED_MOD v%d, v%d\n", insn.vd, insn.vs[0], insn.vs[1]);
+            break;
+        case MOP_CSMITH_SAFE_SIGNED_NEG:
+            fprintf(out, "v%d = CSMITH_SAFE_SIGNED_NEG v%d\n", insn.vd, insn.vs[0]);
+            break;
+        case MOP_CSMITH_SAFE_SIGNED_LSHIFT:
+            fprintf(out, "v%d = CSMITH_SAFE_SIGNED_LSHIFT v%d, v%d\n", insn.vd, insn.vs[0], insn.vs[1]);
+            break;
+        case MOP_CSMITH_SAFE_SIGNED_RSHIFT:
+            fprintf(out, "v%d = CSMITH_SAFE_SIGNED_RSHIFT v%d, v%d\n", insn.vd, insn.vs[0], insn.vs[1]);
+            break;
         case MOP_AND:
             fprintf(out, "v%d = AND v%d, v%d\n", insn.vd, insn.vs[0], insn.vs[1]);
             break;
@@ -378,7 +426,8 @@ public:
             fprintf(out, "STORE_GLOBAL [%s], v%d\n", insn.label ? insn.label : "?", insn.vs[0]);
             break;
         case MOP_LEA_LABEL:
-            fprintf(out, "v%d = LEA_LABEL [%s]\n", insn.vd, insn.label ? insn.label : "?");
+            fprintf(out, "v%d = LEA_LABEL [%s%+d]\n", insn.vd,
+                    insn.label ? insn.label : "?", insn.fp_offset);
             break;
         case MOP_FMOV_IMM:
             fprintf(out, "v%d = FMOV_IMM %g%s\n", insn.vd, insn.imm_as_double(), insn.is_double ? "" : "f");

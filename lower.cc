@@ -444,6 +444,27 @@ enum lower_status lower_and_add(anode stmt, anode_seq *pre) {
 static anode build_scaled_addr(anode base, anode index, int elem_size, anode_seq *pre);
 static anode materialize_compound_literal(anode expr, anode_seq *pre);
 
+static anode build_addr_plus_const(anode addr, int byte_offset) {
+    if (byte_offset == 0)
+        return addr;
+    if (addr && ANODE_CODE(addr) == PLUS_EXPR) {
+        anode lhs = ANODE_OPERAND(addr, 0);
+        anode rhs = ANODE_OPERAND(addr, 1);
+        if (rhs && ANODE_CODE(rhs) == INTEGER_CST) {
+            int rhs_off = (int)((anode_int_cst*)rhs)->int_cst;
+            return build_addr_plus_const(lhs, rhs_off + byte_offset);
+        }
+        if (lhs && ANODE_CODE(lhs) == INTEGER_CST) {
+            int lhs_off = (int)((anode_int_cst*)lhs)->int_cst;
+            return build_addr_plus_const(rhs, lhs_off + byte_offset);
+        }
+    }
+    anode off = make_int_cst(byte_offset);
+    anode sum = build_stmt(PLUS_EXPR, addr, off);
+    sum->type = addr ? addr->type : pointer_offset_type();
+    return sum;
+}
+
 // ── lower_address: get the address of a base for MEM_REF ─────────────
 
 anode lower_address(anode base, anode_seq *pre) {
@@ -459,6 +480,11 @@ anode lower_address(anode base, anode_seq *pre) {
         anode arr_base = ANODE_OPERAND(base, 0);
         anode index = ANODE_OPERAND(base, 1);
         anode base_addr = lower_address(arr_base, pre);
+        if (index && ANODE_CODE(index) == INTEGER_CST) {
+            long long idx = (long long)((anode_int_cst*)index)->int_cst;
+            int elem_size = get_elem_size(arr_base);
+            return build_addr_plus_const(base_addr, (int)(idx * elem_size));
+        }
         anode idx_val = lower_rvalue(index, pre);
         int elem_size = get_elem_size(arr_base);
         return build_scaled_addr(base_addr, idx_val, elem_size, pre);
@@ -467,13 +493,7 @@ anode lower_address(anode base, anode_seq *pre) {
         anode struct_base = ANODE_OPERAND(base, 0);
         anode addr = lower_address(struct_base, pre);
         int offset = get_field_offset(struct_base, ANODE_OPERAND(base, 1));
-        if (offset != 0) {
-            anode off = make_int_cst(offset);
-            anode sum = build_stmt(PLUS_EXPR, addr, off);
-            sum->type = addr->type;
-            return emit_tmp(sum, pre);
-        }
-        return addr;
+        return build_addr_plus_const(addr, offset);
     }
     if (ANODE_CODE(base) == INDIRECT_REF) {
         // (*ptr) → address is the pointer value itself
@@ -501,7 +521,6 @@ static anode build_scaled_addr(anode base, anode index, int elem_size, anode_seq
     anode scale = make_int_cst(elem_size);
     anode scaled = build_stmt(MULT_EXPR, index, scale);
     scaled->type = pointer_offset_type();
-    scaled = emit_tmp(scaled, pre);
 
     anode addr = build_stmt(PLUS_EXPR, base, scaled);
     addr->type = base->type;
@@ -536,8 +555,14 @@ anode normalize_lhs(anode lhs, anode_seq *pre) {
         anode base_addr = lower_address(base, pre);
         anode idx_val = lower_rvalue(index, pre);
         int elem_size = get_elem_size(base);
-        anode addr = build_scaled_addr(base_addr, idx_val, elem_size, pre);
-        anode mem = build_stmt(MEM_REF, addr, make_zero());
+        anode mem = NULL;
+        if (index && ANODE_CODE(index) == INTEGER_CST) {
+            long long idx = (long long)((anode_int_cst*)index)->int_cst;
+            mem = build_stmt(MEM_REF, base_addr, make_int_cst((int)(idx * elem_size)));
+        } else {
+            anode addr = build_scaled_addr(base_addr, idx_val, elem_size, pre);
+            mem = build_stmt(MEM_REF, addr, make_zero());
+        }
         const lightc::Type *base_ty = base->type;
         if (!base_ty) base_ty = resolve_array_ref_type(base);
         if (base_ty && base_ty->is_array()) {
@@ -623,8 +648,14 @@ anode lower_rvalue(anode expr, anode_seq *pre) {
         anode base_addr = lower_address(base, pre);
         anode idx_val = lower_rvalue(index, pre);
         int elem_size = get_elem_size(base);
-        anode addr = build_scaled_addr(base_addr, idx_val, elem_size, pre);
-        anode mem = build_stmt(MEM_REF, addr, make_zero());
+        anode mem = NULL;
+        if (index && ANODE_CODE(index) == INTEGER_CST) {
+            long long idx = (long long)((anode_int_cst*)index)->int_cst;
+            mem = build_stmt(MEM_REF, base_addr, make_int_cst((int)(idx * elem_size)));
+        } else {
+            anode addr = build_scaled_addr(base_addr, idx_val, elem_size, pre);
+            mem = build_stmt(MEM_REF, addr, make_zero());
+        }
         const lightc::Type *base_ty = base->type;
         if (!base_ty) base_ty = resolve_array_ref_type(base);
         if (base_ty && base_ty->is_array()) {
@@ -792,8 +823,7 @@ anode lower_rvalue(anode expr, anode_seq *pre) {
                 if (off_val == 0) {
                     return addr; // just the address
                 }
-                // addr + offset
-                anode add = build_stmt(PLUS_EXPR, addr, off);
+                anode add = build_addr_plus_const(addr, (int)off_val);
                 add->type = expr->type;
                 return add;
             }
@@ -1177,50 +1207,41 @@ static void lower_constructor_init(anode var, anode ctor, anode_seq *pre) {
     anode init_list = ANODE_OPERAND(ctor, 0);
     const lightc::Type *var_type = var->type;
 
+    auto constructor_base_addr = [](anode v, int *base_offset) -> anode {
+        *base_offset = 0;
+        if (v && ANODE_CODE(v) == MEM_REF) {
+            anode off = ANODE_OPERAND(v, 1);
+            if (off && ANODE_CODE(off) == INTEGER_CST) {
+                *base_offset = (int)((anode_int_cst*)off)->int_cst;
+                return ANODE_OPERAND(v, 0);
+            }
+        }
+        return build_addr_expr(v);
+    };
+
     if (var_type && var_type->is_array()) {
         auto *arr_ty = static_cast<const lightc::ArrayType*>(var_type);
         const lightc::Type *elem_ty = arr_ty->element();
         int elem_size = elem_ty ? elem_ty->size() : 4;
         if (elem_size <= 0) elem_size = 4;
 
-        anode base_addr = build_addr_expr(var);
+        int base_offset = 0;
+        anode base_addr = constructor_base_addr(var, &base_offset);
         int idx = 0;
         for (anode el = init_list; el; el = ANODE_CHAIN(el), idx++) {
             anode val = ANODE_VALUE(el);
             if (!val) continue;
+            int byte_off = base_offset + idx * elem_size;
 
             if (ANODE_CODE(val) == CONSTRUCTOR && elem_ty &&
                 (elem_ty->is_array() || elem_ty->is_aggregate())) {
-                anode idx_cst = make_int_cst(idx);
-                anode offset = build_stmt(MULT_EXPR, idx_cst, make_int_cst(elem_size));
-                offset->type = g_type_ctx ? g_type_ctx->int_ty : nullptr;
-                anode off_tmp = emit_tmp(offset, pre);
-
-                anode sub_addr = build_stmt(PLUS_EXPR, base_addr, off_tmp);
-                sub_addr->type = base_addr->type;
-                anode sub_addr_tmp = emit_tmp(sub_addr, pre);
-
-                anode sub_var = build_stmt(MEM_REF, sub_addr_tmp, make_zero());
+                anode sub_var = build_stmt(MEM_REF, base_addr, make_int_cst(byte_off));
                 sub_var->type = elem_ty;
 
                 lower_constructor_init(sub_var, val, pre);
             } else {
                 anode rval = lower_rvalue(val, pre);
-
-                anode idx_cst = make_int_cst(idx);
-                anode addr;
-                if (idx == 0) {
-                    addr = base_addr;
-                } else {
-                    anode offset = build_stmt(MULT_EXPR, idx_cst, make_int_cst(elem_size));
-                    offset->type = g_type_ctx ? g_type_ctx->int_ty : nullptr;
-                    anode off_tmp = emit_tmp(offset, pre);
-
-                    anode sum = build_stmt(PLUS_EXPR, base_addr, off_tmp);
-                    sum->type = base_addr->type;
-                    addr = emit_tmp(sum, pre);
-                }
-                anode mem = build_stmt(MEM_REF, addr, make_zero());
+                anode mem = build_stmt(MEM_REF, base_addr, make_int_cst(byte_off));
                 mem->type = elem_ty;
 
                 anode store = build_stmt(INIT_EXPR, mem, rval);
@@ -1236,15 +1257,7 @@ static void lower_constructor_init(anode var, anode ctor, anode_seq *pre) {
                 if (elem_ty && elem_ty->size() == 8) {
                     zero_val->type = g_type_ctx ? g_type_ctx->long_ty : nullptr;
                 }
-                anode offset = build_stmt(MULT_EXPR, make_int_cst(i), make_int_cst(elem_size));
-                offset->type = g_type_ctx ? g_type_ctx->int_ty : nullptr;
-                anode off_tmp = emit_tmp(offset, pre);
-
-                anode sum = build_stmt(PLUS_EXPR, base_addr, off_tmp);
-                sum->type = base_addr->type;
-                anode addr = emit_tmp(sum, pre);
-
-                anode mem = build_stmt(MEM_REF, addr, make_zero());
+                anode mem = build_stmt(MEM_REF, base_addr, make_int_cst(base_offset + i * elem_size));
                 mem->type = elem_ty;
 
                 anode store = build_stmt(INIT_EXPR, mem, zero_val);
@@ -1254,11 +1267,8 @@ static void lower_constructor_init(anode var, anode ctor, anode_seq *pre) {
         }
     } else if (var_type && var_type->is_aggregate()) {
         auto *st = static_cast<const lightc::StructType*>(var_type);
-        anode base_addr;
-        if (ANODE_CODE(var) == MEM_REF)
-            base_addr = ANODE_OPERAND(var, 0);
-        else
-            base_addr = build_addr_expr(var);
+        int base_offset = 0;
+        anode base_addr = constructor_base_addr(var, &base_offset);
 
         // Check if struct has any bitfield fields — if so, zero-initialize
         // the struct storage first so RMW init doesn't read garbage
@@ -1272,7 +1282,7 @@ static void lower_constructor_init(anode var, anode ctor, anode_seq *pre) {
             for (int off = 0; off < sz; ) {
                 int chunk = aggregate_zero_chunk_size(sz - off);
                 const lightc::Type *chunk_ty = integer_type_for_size(chunk);
-                anode mem = build_stmt(MEM_REF, base_addr, make_int_cst(off));
+                anode mem = build_stmt(MEM_REF, base_addr, make_int_cst(base_offset + off));
                 mem->type = chunk_ty;
                 anode zero_val = make_zero();
                 zero_val->type = chunk_ty;
@@ -1299,37 +1309,18 @@ static void lower_constructor_init(anode var, anode ctor, anode_seq *pre) {
 
             if (ANODE_CODE(val) == CONSTRUCTOR && fld_ty &&
                 (fld_ty->is_array() || fld_ty->is_aggregate())) {
-                anode addr;
-                if (fld_offset == 0) {
-                    addr = base_addr;
-                } else {
-                    anode off = make_int_cst(fld_offset);
-                    anode sum = build_stmt(PLUS_EXPR, base_addr, off);
-                    sum->type = base_addr->type;
-                    addr = emit_tmp(sum, pre);
-                }
-                anode sub_var = build_stmt(MEM_REF, addr, make_zero());
+                anode sub_var = build_stmt(MEM_REF, base_addr, make_int_cst(base_offset + fld_offset));
                 sub_var->type = fld_ty;
                 lower_constructor_init(sub_var, val, pre);
             } else if (fld.bit_width > 0 && fld.bit_width < 64) {
                 // Bitfield initializer: use RMW
                 int bf_storage = (fld.type && fld.type->size() > 0) ? fld.type->size() : 4;
                 anode rval = lower_rvalue(val, pre);
-                emit_bitfield_write(base_addr, fld_offset, fld.bit_offset,
+                emit_bitfield_write(base_addr, base_offset + fld_offset, fld.bit_offset,
                                     fld.bit_width, rval, pre, bf_storage);
             } else {
                 anode rval = lower_rvalue(val, pre);
-
-                anode addr;
-                if (fld_offset == 0) {
-                    addr = base_addr;
-                } else {
-                    anode off = make_int_cst(fld_offset);
-                    anode sum = build_stmt(PLUS_EXPR, base_addr, off);
-                    sum->type = base_addr->type;
-                    addr = emit_tmp(sum, pre);
-                }
-                anode mem = build_stmt(MEM_REF, addr, make_zero());
+                anode mem = build_stmt(MEM_REF, base_addr, make_int_cst(base_offset + fld_offset));
                 mem->type = fld_ty;
 
                 anode store = build_stmt(INIT_EXPR, mem, rval);
@@ -1562,6 +1553,13 @@ static anode build_mem_ref_from_array(anode array_ref) {
     if (!ptr_ty || !ptr_ty->is_pointer())
         ptr_ty = build_pointer_type(array_ref->type);
 
+    if (index && ANODE_CODE(index) == INTEGER_CST) {
+        long long idx = (long long)((anode_int_cst*)index)->int_cst;
+        anode mem = build_stmt(MEM_REF, addr, make_int_cst((int)(idx * elem_size)));
+        mem->type = array_ref->type;
+        return mem;
+    }
+
     if (elem_size != 1) {
         anode scale = make_int_cst(elem_size);
         anode scaled = build_stmt(MULT_EXPR, index, scale);
@@ -1619,13 +1617,16 @@ static anode normalize_expr(anode expr) {
     }
     case ADDR_EXPR: {
         ANODE_OPERAND(expr, 0) = normalize_expr(ANODE_OPERAND(expr, 0));
-        // ADDR_EXPR(MEM_REF(addr, 0)) → addr
+        // ADDR_EXPR(MEM_REF(addr, offset)) -> addr + offset
         anode child = ANODE_OPERAND(expr, 0);
         if (child && ANODE_CODE(child) == MEM_REF) {
+            anode addr = ANODE_OPERAND(child, 0);
             anode off = ANODE_OPERAND(child, 1);
-            if (off && anode_code(off) == INTEGER_CST &&
-                (long long)((anode_int_cst*)off)->int_cst == 0) {
-                return ANODE_OPERAND(child, 0);
+            if (off && anode_code(off) == INTEGER_CST) {
+                int off_val = (int)((anode_int_cst*)off)->int_cst;
+                anode add = build_addr_plus_const(addr, off_val);
+                add->type = expr->type;
+                return add;
             }
         }
         return expr;

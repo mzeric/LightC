@@ -339,6 +339,66 @@ void emit_final_assembly(MachineFunction &mf, MFRegisterAllocator *ra, TargetABI
         return;
     }
 
+    auto load_signed_to_reg = [&](int vreg, int src_reg, bool spilled,
+                                  int dst_reg, int src_sz, int calc_sz) {
+        const char *dst = preg_name_by_size(dst_reg, calc_sz);
+        if (spilled) {
+            if (src_sz < 4) {
+                printf("    %s %d(%%rbp), %s\n", movsx_mnemonic(src_sz, 4),
+                       spill_offset(ra->get_spill_slot(vreg), var_stack), dst);
+            } else {
+                printf("    %s %d(%%rbp), %s\n", mov_mnemonic(calc_sz),
+                       spill_offset(ra->get_spill_slot(vreg), var_stack), dst);
+            }
+        } else if (src_reg >= 0) {
+            if (src_sz < 4) {
+                printf("    %s %s, %s\n", movsx_mnemonic(src_sz, 4),
+                       preg_name_by_size(src_reg, src_sz), dst);
+            } else if (src_reg != dst_reg) {
+                printf("    %s %s, %s\n", mov_mnemonic(calc_sz),
+                       preg_name_by_size(src_reg, calc_sz), dst);
+            }
+        }
+    };
+
+    auto load_signed_pair_to_rax_rbx = [&](const MInsn &insn, int src_sz,
+                                           int calc_sz) {
+        bool left_spilled = (insn.vs[0] >= 0 && ra->is_spilled(insn.vs[0]));
+        bool right_spilled = (insn.vs[1] >= 0 && ra->is_spilled(insn.vs[1]));
+        int left_reg = left_spilled ? -1 : insn.ps[0];
+        int right_reg = right_spilled ? -1 : insn.ps[1];
+
+        if (!left_spilled && !right_spilled && left_reg == 1 && right_reg == 0) {
+            if (src_sz < 4) {
+                printf("    %s %s, %s\n", src_sz == 1 ? "xchgb" : "xchgw",
+                       preg_name_by_size(1, src_sz), preg_name_by_size(0, src_sz));
+                printf("    %s %s, %%eax\n", movsx_mnemonic(src_sz, 4),
+                       preg_name_by_size(0, src_sz));
+                printf("    %s %s, %%ebx\n", movsx_mnemonic(src_sz, 4),
+                       preg_name_by_size(1, src_sz));
+            } else {
+                printf("    xchg%s %s, %s\n", calc_sz == 8 ? "q" : "l",
+                       preg_name_by_size(1, calc_sz), preg_name_by_size(0, calc_sz));
+            }
+            return;
+        }
+
+        bool right_loaded = false;
+        bool left_loaded = false;
+        if (!right_spilled && right_reg == 0) {
+            load_signed_to_reg(insn.vs[1], right_reg, right_spilled, 1, src_sz, calc_sz);
+            right_loaded = true;
+        }
+        if (!left_spilled && left_reg == 1) {
+            load_signed_to_reg(insn.vs[0], left_reg, left_spilled, 0, src_sz, calc_sz);
+            left_loaded = true;
+        }
+        if (!right_loaded)
+            load_signed_to_reg(insn.vs[1], right_reg, right_spilled, 1, src_sz, calc_sz);
+        if (!left_loaded)
+            load_signed_to_reg(insn.vs[0], left_reg, left_spilled, 0, src_sz, calc_sz);
+    };
+
         for (size_t i = 0; i < mf.insns.size(); i++) {
             MInsn &insn = mf.insns[i];
 
@@ -631,14 +691,153 @@ void emit_final_assembly(MachineFunction &mf, MFRegisterAllocator *ra, TargetABI
                 break;
             }
 
+            case MOP_CSMITH_SAFE_SIGNED_ADD:
+            case MOP_CSMITH_SAFE_SIGNED_SUB:
+            case MOP_CSMITH_SAFE_SIGNED_MUL: {
+                int sz = insn.op_size > 0 ? insn.op_size : 4;
+                int calc_sz = sz == 8 ? 8 : 4;
+                const char *eax = preg_name_by_size(0, calc_sz);
+                const char *ebx = preg_name_by_size(1, calc_sz);
+                const char *edx = preg_name_by_size(3, calc_sz);
+                const char *mov_calc = mov_mnemonic(calc_sz);
+                const char *op_mn = nullptr;
+                if (insn.op == MOP_CSMITH_SAFE_SIGNED_ADD)
+                    op_mn = calc_sz == 8 ? "addq" : "addl";
+                else if (insn.op == MOP_CSMITH_SAFE_SIGNED_SUB)
+                    op_mn = calc_sz == 8 ? "subq" : "subl";
+                else
+                    op_mn = calc_sz == 8 ? "imulq" : "imull";
+
+                load_signed_pair_to_rax_rbx(insn, sz, calc_sz);
+
+                static int safe_arith_guard_id = 0;
+                int guard_id = safe_arith_guard_id++;
+                printf("    %s %s, %s\n", mov_calc, eax, edx);
+                printf("    %s %s, %s\n", op_mn, ebx, eax);
+                printf("    jo _L_safe_arith_invalid_%d\n", guard_id);
+                printf("    jmp _L_safe_arith_done_%d\n", guard_id);
+                printf("_L_safe_arith_invalid_%d:\n", guard_id);
+                printf("    %s %s, %s\n", mov_calc, edx, eax);
+                printf("_L_safe_arith_done_%d:\n", guard_id);
+
+                if (insn.pd >= 0 && insn.pd != 0)
+                    printf("    %s %s, %s\n", mov_calc, eax, preg_name_by_size(insn.pd, calc_sz));
+                if (insn.vd >= 0 && ra->is_spilled(insn.vd))
+                    printf("    %s %s, %d(%%rbp)\n", mov_calc, eax,
+                           spill_offset(ra->get_spill_slot(insn.vd), var_stack));
+                break;
+            }
+
+            case MOP_CSMITH_SAFE_SIGNED_NEG: {
+                int sz = insn.op_size > 0 ? insn.op_size : 4;
+                int calc_sz = sz == 8 ? 8 : 4;
+                const char *eax = preg_name_by_size(0, calc_sz);
+                const char *edx = preg_name_by_size(3, calc_sz);
+                const char *mov_calc = mov_mnemonic(calc_sz);
+                const char *neg_mn = calc_sz == 8 ? "negq" : "negl";
+
+                bool spilled = (insn.vs[0] >= 0 && ra->is_spilled(insn.vs[0]));
+                int src_reg = spilled ? -1 : insn.ps[0];
+                if (spilled) {
+                    if (sz < 4) {
+                        printf("    %s %d(%%rbp), %s\n", movsx_mnemonic(sz, 4),
+                               spill_offset(ra->get_spill_slot(insn.vs[0]), var_stack), eax);
+                    } else {
+                        printf("    %s %d(%%rbp), %s\n", mov_calc,
+                               spill_offset(ra->get_spill_slot(insn.vs[0]), var_stack), eax);
+                    }
+                } else if (src_reg >= 0) {
+                    if (sz < 4) {
+                        printf("    %s %s, %s\n", movsx_mnemonic(sz, 4),
+                               preg_name_by_size(src_reg, sz), eax);
+                    } else if (src_reg != 0) {
+                        printf("    %s %s, %s\n", mov_calc,
+                               preg_name_by_size(src_reg, calc_sz), eax);
+                    }
+                }
+
+                static int safe_neg_guard_id = 0;
+                int guard_id = safe_neg_guard_id++;
+                printf("    %s %s, %s\n", mov_calc, eax, edx);
+                printf("    %s %s\n", neg_mn, eax);
+                printf("    jo _L_safe_neg_invalid_%d\n", guard_id);
+                printf("    jmp _L_safe_neg_done_%d\n", guard_id);
+                printf("_L_safe_neg_invalid_%d:\n", guard_id);
+                printf("    %s %s, %s\n", mov_calc, edx, eax);
+                printf("_L_safe_neg_done_%d:\n", guard_id);
+
+                if (insn.pd >= 0 && insn.pd != 0)
+                    printf("    %s %s, %s\n", mov_calc, eax, preg_name_by_size(insn.pd, calc_sz));
+                if (insn.vd >= 0 && ra->is_spilled(insn.vd))
+                    printf("    %s %s, %d(%%rbp)\n", mov_calc, eax,
+                           spill_offset(ra->get_spill_slot(insn.vd), var_stack));
+                break;
+            }
+
+            case MOP_CSMITH_SAFE_SIGNED_DIV:
+            case MOP_CSMITH_SAFE_SIGNED_MOD: {
+                int sz = insn.op_size > 0 ? insn.op_size : 4;
+                int div_sz = (sz < 4) ? 4 : sz;
+                bool sz64 = (div_sz == 8);
+                const char *eax = preg_name_by_size(0, div_sz);
+                const char *ebx = preg_name_by_size(1, div_sz);
+                const char *edx = preg_name_by_size(3, div_sz);
+                const char *mov_div = mov_mnemonic(div_sz);
+                const char *div_mn = sz64 ? "idivq" : "idivl";
+
+                load_signed_pair_to_rax_rbx(insn, sz, div_sz);
+
+                static int safe_sdiv_guard_id = 0;
+                int guard_id = safe_sdiv_guard_id++;
+                printf("    test%s %s, %s\n", sz64 ? "q" : "l", ebx, ebx);
+                printf("    je _L_safe_sdiv_invalid_%d\n", guard_id);
+                printf("    cmp%s $-1, %s\n", sz64 ? "q" : "l", ebx);
+                printf("    jne _L_safe_sdiv_ok_%d\n", guard_id);
+                if (sz64) {
+                    printf("    movabsq $-9223372036854775808, %%rdx\n");
+                    printf("    cmpq %%rdx, %%rax\n");
+                } else {
+                    long long min_val = (sz == 1) ? -128LL :
+                                        (sz == 2) ? -32768LL : -2147483648LL;
+                    printf("    cmpl $%lld, %%eax\n", min_val);
+                }
+                printf("    je _L_safe_sdiv_invalid_%d\n", guard_id);
+                printf("_L_safe_sdiv_ok_%d:\n", guard_id);
+                printf("    %s\n", sz64 ? "cqo" : "cdq");
+                printf("    %s %s\n", div_mn, ebx);
+                if (insn.op == MOP_CSMITH_SAFE_SIGNED_MOD)
+                    printf("    %s %s, %s\n", mov_div, edx, eax);
+                printf("    jmp _L_safe_sdiv_done_%d\n", guard_id);
+                printf("_L_safe_sdiv_invalid_%d:\n", guard_id);
+                printf("_L_safe_sdiv_done_%d:\n", guard_id);
+
+                if (insn.pd >= 0 && insn.pd != 0) {
+                    if (sz < 4)
+                        printf("    movl %%eax, %s\n", preg_name_by_size(insn.pd, 4));
+                    else
+                        printf("    %s %s, %s\n", mov_div, eax, preg_name_by_size(insn.pd, div_sz));
+                }
+                if (insn.vd >= 0 && ra->is_spilled(insn.vd)) {
+                    if (sz < 4)
+                        printf("    %s %s, %d(%%rbp)\n", mov_mnemonic(sz), preg_name_by_size(0, sz),
+                               spill_offset(ra->get_spill_slot(insn.vd), var_stack));
+                    else
+                        printf("    %s %s, %d(%%rbp)\n", mov_div, eax,
+                               spill_offset(ra->get_spill_slot(insn.vd), var_stack));
+                }
+                break;
+            }
+
             case MOP_DIV:
-            case MOP_MOD: {
+            case MOP_MOD:
+            case MOP_CSMITH_SAFE_DIV:
+            case MOP_CSMITH_SAFE_MOD: {
                 // idiv/div uses hardware %eax:%edx. Preg numbering: 0=%rax 1=%rbx 2=%rcx 3=%rdx
                 bool sz64 = insn.ptr_sz || (insn.op_size == 8);
                 int sz = insn.op_size > 0 ? insn.op_size : (insn.ptr_sz ? 8 : 4);
                 // For sub-32-bit types, promote to 32-bit for the division
-                int div_sz = (sz < 4) ? 4 : sz;
-                const char* mov_mn = mov_mnemonic(sz);
+                int div_sz = sz64 ? 8 : ((sz < 4) ? 4 : sz);
+                const char* mov_mn = mov_mnemonic(div_sz);
                 const char* eax = preg_name_by_size(0, div_sz);
                 const char* edx = preg_name_by_size(3, div_sz);
                 const char* ebx = preg_name_by_size(1, div_sz);
@@ -714,19 +913,24 @@ void emit_final_assembly(MachineFunction &mf, MFRegisterAllocator *ra, TargetABI
                         }
                     }
                 }
-                // Guard against division by zero: if divisor is 0, set result to 0 (div) or dividend (mod)
+                // Guard against division by zero. Normal C division/mod by zero is UB, so
+                // MOP_DIV keeps the historical zero fallback. Csmith safe div/mod helpers
+                // have defined behavior: return the dividend when the divisor is zero.
                 static int div_guard_id = 0;
                 int guard_id = div_guard_id++;
                 printf("    test%s %s, %s\n", sz64 ? "q" : "l", ebx, ebx);
                 printf("    jnz _L_div_ok_%d\n", guard_id);
-                if (insn.op == MOP_MOD) {
-                    // For modulo: result = dividend (eax already has it)
+                if (insn.op == MOP_MOD || insn.op == MOP_CSMITH_SAFE_MOD || insn.op == MOP_CSMITH_SAFE_DIV) {
+                    // For csmith safe div/mod, result = dividend (eax already has it).
+                    // For normal MOP_MOD this path is only a UB fallback.
                 } else {
                     printf("    %s %s, %s\n", sz64 ? "xorq" : "xorl", eax, eax);
                 }
                 printf("    jmp _L_div_end_%d\n", guard_id);
                 printf("_L_div_ok_%d:\n", guard_id);
                 printf("    %s %s\n", div_mn, ebx);
+                if (insn.op == MOP_CSMITH_SAFE_MOD)
+                    printf("    %s %s, %s\n", mov_mnemonic(div_sz), edx, eax);
                 printf("_L_div_end_%d:\n", guard_id);
                 // Quotient in %eax (preg 0), remainder in %edx (preg 3)
                 const char* result_reg = (insn.op == MOP_MOD) ? edx : eax;
@@ -771,6 +975,208 @@ void emit_final_assembly(MachineFunction &mf, MFRegisterAllocator *ra, TargetABI
                 if (insn.vd >= 0 && ra->is_spilled(insn.vd)) {
                     printf("    %s %s, %d(%%rbp)\n", mov_mn, dst,
                            spill_offset(ra->get_spill_slot(insn.vd), var_stack));
+                }
+                break;
+            }
+
+            case MOP_CSMITH_SAFE_SIGNED_LSHIFT:
+            case MOP_CSMITH_SAFE_SIGNED_RSHIFT: {
+                int sz = insn.op_size > 0 ? insn.op_size : 4;
+                bool sz64 = (sz == 8);
+                int calc_sz = sz64 ? 8 : 4;
+                const char *eax = preg_name_by_size(0, calc_sz);
+                const char *ebx = preg_name_by_size(1, calc_sz);
+                const char *mov_calc = mov_mnemonic(calc_sz);
+                const char *cmp_suffix = sz64 ? "q" : "l";
+                const char *shift_suffix = sz64 ? "q" : "l";
+
+                bool left_spilled = (insn.vs[0] >= 0 && ra->is_spilled(insn.vs[0]));
+                bool right_spilled = (insn.vs[1] >= 0 && ra->is_spilled(insn.vs[1]));
+                int left_reg = left_spilled ? -1 : insn.ps[0];
+                int right_reg = right_spilled ? -1 : insn.ps[1];
+                bool left_loaded = false;
+
+                auto load_left_to_eax = [&]() {
+                    if (left_spilled) {
+                        if (sz < 4) {
+                            printf("    %s %d(%%rbp), %%eax\n", movsx_mnemonic(sz, 4),
+                                   spill_offset(ra->get_spill_slot(insn.vs[0]), var_stack));
+                        } else {
+                            printf("    %s %d(%%rbp), %s\n", mov_calc,
+                                   spill_offset(ra->get_spill_slot(insn.vs[0]), var_stack), eax);
+                        }
+                    } else if (left_reg >= 0) {
+                        if (sz < 4) {
+                            printf("    %s %s, %%eax\n", movsx_mnemonic(sz, 4),
+                                   preg_name_by_size(left_reg, sz));
+                        } else if (left_reg != 0) {
+                            printf("    %s %s, %s\n", mov_calc,
+                                   preg_name_by_size(left_reg, calc_sz), eax);
+                        }
+                    }
+                };
+
+                if (!left_spilled && left_reg == 2) {
+                    load_left_to_eax();
+                    left_loaded = true;
+                }
+
+                if (right_spilled) {
+                    printf("    movl %d(%%rbp), %%ecx\n",
+                           spill_offset(ra->get_spill_slot(insn.vs[1]), var_stack));
+                } else if (right_reg >= 0 && right_reg != 2) {
+                    printf("    movl %s, %%ecx\n", preg_name(right_reg));
+                }
+
+                if (!left_loaded)
+                    load_left_to_eax();
+
+                static int safe_signed_shift_guard_id = 0;
+                int guard_id = safe_signed_shift_guard_id++;
+                printf("    test%s %s, %s\n", cmp_suffix, eax, eax);
+                printf("    js _L_safe_signed_shift_invalid_%d\n", guard_id);
+                if (!insn.is_unsigned) {
+                    printf("    testl %%ecx, %%ecx\n");
+                    printf("    js _L_safe_signed_shift_invalid_%d\n", guard_id);
+                }
+                printf("    cmpl $32, %%ecx\n");
+                printf("    jae _L_safe_signed_shift_invalid_%d\n", guard_id);
+
+                if (insn.op == MOP_CSMITH_SAFE_SIGNED_LSHIFT) {
+                    if (sz64) {
+                        printf("    movabsq $9223372036854775807, %%rbx\n");
+                    } else {
+                        unsigned long long max_val = (sz == 1) ? 127ULL :
+                                                     (sz == 2) ? 32767ULL : 2147483647ULL;
+                        printf("    movl $%llu, %%ebx\n", max_val);
+                    }
+                    printf("    shr%s %%cl, %s\n", shift_suffix, ebx);
+                    printf("    cmp%s %s, %s\n", cmp_suffix, ebx, eax);
+                    printf("    jg _L_safe_signed_shift_invalid_%d\n", guard_id);
+                    printf("    shl%s %%cl, %s\n", shift_suffix, eax);
+                } else {
+                    printf("    shr%s %%cl, %s\n", shift_suffix, eax);
+                }
+
+                printf("    jmp _L_safe_signed_shift_done_%d\n", guard_id);
+                printf("_L_safe_signed_shift_invalid_%d:\n", guard_id);
+                printf("_L_safe_signed_shift_done_%d:\n", guard_id);
+
+                if (insn.pd >= 0 && insn.pd != 0) {
+                    if (sz < 4)
+                        printf("    movl %%eax, %s\n", preg_name_by_size(insn.pd, 4));
+                    else
+                        printf("    %s %s, %s\n", mov_calc, eax, preg_name_by_size(insn.pd, calc_sz));
+                }
+                if (insn.vd >= 0 && ra->is_spilled(insn.vd)) {
+                    if (sz < 4)
+                        printf("    %s %s, %d(%%rbp)\n", mov_mnemonic(sz), preg_name_by_size(0, sz),
+                               spill_offset(ra->get_spill_slot(insn.vd), var_stack));
+                    else
+                        printf("    %s %s, %d(%%rbp)\n", mov_calc, eax,
+                               spill_offset(ra->get_spill_slot(insn.vd), var_stack));
+                }
+                break;
+            }
+
+            case MOP_CSMITH_SAFE_LSHIFT:
+            case MOP_CSMITH_SAFE_RSHIFT: {
+                int sz = insn.op_size > 0 ? insn.op_size : 4;
+                bool sz64 = (sz == 8);
+                int calc_sz = sz64 ? 8 : 4;
+                const char *eax = preg_name_by_size(0, calc_sz);
+                const char *ebx = preg_name_by_size(1, calc_sz);
+                const char *left_reg_name = preg_name_by_size(0, sz < 4 ? sz : calc_sz);
+                const char *mov_calc = mov_mnemonic(calc_sz);
+                const char *cmp_suffix = sz64 ? "q" : "l";
+                const char *shift_suffix = sz64 ? "q" : "l";
+
+                bool left_spilled = (insn.vs[0] >= 0 && ra->is_spilled(insn.vs[0]));
+                bool right_spilled = (insn.vs[1] >= 0 && ra->is_spilled(insn.vs[1]));
+                int left_reg = left_spilled ? -1 : insn.ps[0];
+                int right_reg = right_spilled ? -1 : insn.ps[1];
+                bool left_loaded = false;
+
+                auto load_left_to_eax = [&]() {
+                    if (left_spilled) {
+                        if (sz < 4) {
+                            printf("    %s %d(%%rbp), %%eax\n", movzx_mnemonic(sz, 4),
+                                   spill_offset(ra->get_spill_slot(insn.vs[0]), var_stack));
+                        } else {
+                            printf("    %s %d(%%rbp), %s\n", mov_calc,
+                                   spill_offset(ra->get_spill_slot(insn.vs[0]), var_stack), eax);
+                        }
+                    } else if (left_reg >= 0) {
+                        if (sz < 4) {
+                            printf("    %s %s, %%eax\n", movzx_mnemonic(sz, 4),
+                                   preg_name_by_size(left_reg, sz));
+                        } else if (left_reg != 0) {
+                            printf("    %s %s, %s\n", mov_calc,
+                                   preg_name_by_size(left_reg, calc_sz), eax);
+                        }
+                    }
+                };
+
+                if (!left_spilled && left_reg == 2) {
+                    load_left_to_eax();
+                    left_loaded = true;
+                }
+
+                if (right_spilled) {
+                    printf("    movl %d(%%rbp), %%ecx\n",
+                           spill_offset(ra->get_spill_slot(insn.vs[1]), var_stack));
+                } else if (right_reg >= 0 && right_reg != 2) {
+                    printf("    movl %s, %%ecx\n", preg_name(right_reg));
+                }
+
+                if (!left_loaded)
+                    load_left_to_eax();
+
+                static int safe_shift_guard_id = 0;
+                int guard_id = safe_shift_guard_id++;
+                if (!insn.is_unsigned) {
+                    printf("    testl %%ecx, %%ecx\n");
+                    printf("    js _L_safe_shift_invalid_%d\n", guard_id);
+                }
+                printf("    cmpl $32, %%ecx\n");
+                printf("    jae _L_safe_shift_invalid_%d\n", guard_id);
+
+                if (insn.op == MOP_CSMITH_SAFE_LSHIFT) {
+                    if (sz64) {
+                        printf("    movq $-1, %%rbx\n");
+                    } else {
+                        unsigned long long max_val = (sz == 1) ? 0xffULL :
+                                                     (sz == 2) ? 0xffffULL : 0xffffffffULL;
+                        printf("    movl $%llu, %%ebx\n", max_val);
+                    }
+                    printf("    shr%s %%cl, %s\n", shift_suffix, ebx);
+                    printf("    cmp%s %s, %s\n", cmp_suffix, ebx, eax);
+                    printf("    ja _L_safe_shift_invalid_%d\n", guard_id);
+                    printf("    shl%s %%cl, %s\n", shift_suffix, eax);
+                } else {
+                    printf("    shr%s %%cl, %s\n", shift_suffix, eax);
+                }
+
+                printf("    jmp _L_safe_shift_done_%d\n", guard_id);
+                printf("_L_safe_shift_invalid_%d:\n", guard_id);
+                printf("_L_safe_shift_done_%d:\n", guard_id);
+
+                if (insn.pd >= 0 && insn.pd != 0) {
+                    if (sz < 4) {
+                        printf("    movl %%eax, %s\n", preg_name_by_size(insn.pd, 4));
+                    } else {
+                        printf("    %s %s, %s\n", mov_calc, eax,
+                               preg_name_by_size(insn.pd, calc_sz));
+                    }
+                }
+                if (insn.vd >= 0 && ra->is_spilled(insn.vd)) {
+                    if (sz < 4) {
+                        printf("    %s %s, %d(%%rbp)\n", mov_mnemonic(sz), left_reg_name,
+                               spill_offset(ra->get_spill_slot(insn.vd), var_stack));
+                    } else {
+                        printf("    %s %s, %d(%%rbp)\n", mov_calc, eax,
+                               spill_offset(ra->get_spill_slot(insn.vd), var_stack));
+                    }
                 }
                 break;
             }
@@ -1237,7 +1643,14 @@ void emit_final_assembly(MachineFunction &mf, MFRegisterAllocator *ra, TargetABI
             }
 
             case MOP_LEAVE: {
+                int frame = var_stack + ra->stack_slots() * 8;
                 const auto &cs_regs = abi ? abi->callee_saved_regs() : std::vector<int>();
+                int callee_save = (int)cs_regs.size() * 8;
+                int total_below_rbp = frame + callee_save;
+                total_below_rbp = (total_below_rbp + 15) & ~15;
+                int subq_amount = total_below_rbp - callee_save;
+                if (subq_amount > 0)
+                    printf("    addq $%d, %%rsp\n", subq_amount);
                 for (int i = (int)cs_regs.size() - 1; i >= 0; i--)
                     printf("    popq %s\n", preg_name_64_by_id(cs_regs[i]));
                 printf("    leave\n");
@@ -1459,7 +1872,15 @@ void emit_final_assembly(MachineFunction &mf, MFRegisterAllocator *ra, TargetABI
 
             case MOP_LEA_LABEL: {
                 const char *dst = preg_name_64(insn.pd >= 0 ? insn.pd : 0);
-                printf("    leaq %s(%%rip), %s\n", insn.label ? insn.label : "?", dst);
+                const char *name = insn.label ? insn.label : "?";
+                int goff = (int)insn.fp_offset;
+                const char *off_str = "";
+                char off_buf[32];
+                if (goff != 0) {
+                    snprintf(off_buf, sizeof(off_buf), "%+d", goff);
+                    off_str = off_buf;
+                }
+                printf("    leaq %s%s(%%rip), %s\n", name, off_str, dst);
                 if (insn.vd >= 0 && ra->is_spilled(insn.vd)) {
                     printf("    movq %s, %d(%%rbp)\n",
                            dst, spill_offset(ra->get_spill_slot(insn.vd), var_stack));
