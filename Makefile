@@ -1,6 +1,6 @@
 OBJS=token.o anode.o main.o decl.o ssa_cons2.o parse.o dfa.o ra.o lower.o \
      ssa_cons.o ssa_destruct.o emit.o isel.o burg.o codegen_burg.o \
-     emit_final.o backend_pipeline.o types.o type_rules.o semantic.o \
+     emit_final.o backend_pipeline.o types.o type_rules.o builtin_registry.o semantic.o \
      symbol_table.o type_builder.o abi_x86_64.o
 Headers= anode.h
 
@@ -20,8 +20,8 @@ token.cpp : token.l parse.cc
 test/test_types: test/test_types.cc types.o type_rules.o types.h type_rules.h
 	${CXX} ${CXXFLAGS} -I. test/test_types.cc types.o type_rules.o -o test/test_types
 
-test/test_semantic: test/test_semantic.cc semantic.o types.o type_rules.o anode.o decl.o symbol_table.o type_builder.o
-	${CXX} ${CXXFLAGS} -I. test/test_semantic.cc semantic.o types.o type_rules.o anode.o decl.o symbol_table.o type_builder.o -o test/test_semantic
+test/test_semantic: test/test_semantic.cc semantic.o types.o type_rules.o builtin_registry.o anode.o decl.o symbol_table.o type_builder.o
+	${CXX} ${CXXFLAGS} -I. test/test_semantic.cc semantic.o types.o type_rules.o builtin_registry.o anode.o decl.o symbol_table.o type_builder.o -o test/test_semantic
 
 test: test/test_types test/test_semantic
 	./test/test_types

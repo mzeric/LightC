@@ -595,6 +595,34 @@ TEST(no_prototype_call_promotes_arguments) {
     ASSERT_EQ(sema.error_count(), 0);
 }
 
+TEST(csmith_safe_helper_uses_typed_builtin_signature) {
+    std::vector<const Type *> params;
+    anode_decl *fn = new anode_decl();
+    fn->name = new anode_identifier("safe_add_func_uint16_t_u_u");
+    fn->code = FUNCTION_DECL;
+    fn->type = ctx.get_function_type(ctx.int_ty, params, true);
+
+    anode lhs = make_int_var("lhs");
+    anode rhs = make_char_var("rhs");
+    anode args = build_list(NULL, lhs);
+    args = chain_cat(args, build_list(NULL, rhs));
+    anode call = build_stmt(CALL_EXPR, fn, args);
+
+    SemanticAnalyzer sema(&ctx);
+    sema.analyze(call);
+
+    anode first = ANODE_VALUE(args);
+    anode second = ANODE_VALUE(ANODE_CHAIN(args));
+    ASSERT_EQ(call->type, ctx.ushort_ty);
+    ASSERT_EQ(ANODE_CODE(first), CONVERT_EXPR);
+    ASSERT_EQ(first->type, ctx.ushort_ty);
+    ASSERT_EQ(ANODE_OPERAND(first, 0), lhs);
+    ASSERT_EQ(ANODE_CODE(second), CONVERT_EXPR);
+    ASSERT_EQ(second->type, ctx.ushort_ty);
+    ASSERT_EQ(ANODE_OPERAND(second, 0), rhs);
+    ASSERT_EQ(sema.error_count(), 0);
+}
+
 // ── CONVERT_EXPR passthrough ───────────────────────────────────────
 
 TEST(convert_passthrough) {

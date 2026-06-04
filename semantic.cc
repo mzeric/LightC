@@ -1,4 +1,5 @@
 #include "semantic.h"
+#include "builtin_registry.h"
 #include <cstdarg>
 #include <cstdio>
 
@@ -411,6 +412,19 @@ const lightc::Type *SemanticAnalyzer::analyze_call(anode expr) {
 
     const lightc::Type *fn_type = analyze_expr(fn);
     if (!fn_type) return nullptr;
+
+    if (fn && ANODE_CODE(fn) == FUNCTION_DECL) {
+        anode name_node = decl_name(fn);
+        if (name_node && anode_code(name_node) == IDENTIFIER_NODE) {
+            const char *name = IDENTIFIER_POINTER(name_node);
+            const lightc::FunctionType *builtin_type =
+                lightc::BuiltinRegistry::function_type_for_name(ctx_, name);
+            if (builtin_type) {
+                fn->type = builtin_type;
+                fn_type = builtin_type;
+            }
+        }
+    }
 
     // If fn is a variable, its type might be a function type
     if (fn_type->is_function()) {
