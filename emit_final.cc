@@ -279,10 +279,43 @@ static bool is_xmm_reg(int r) {
     return r >= 14 && r < 30;
 }
 
+static int machine_value_size(const MInsn &insn, int default_size) {
+    if (insn.value_type.valid())
+        return insn.value_type.size_bytes();
+    if (insn.op_size > 0)
+        return insn.op_size;
+    if (insn.ptr_sz)
+        return 8;
+    return default_size;
+}
+
+static int machine_source_size(const MInsn &insn) {
+    if (insn.source_type.valid())
+        return insn.source_type.size_bytes();
+    return insn.src_size;
+}
+
+static bool machine_value_is_pointer(const MInsn &insn) {
+    return (insn.value_type.valid() && insn.value_type.is_pointer()) || insn.ptr_sz;
+}
+
+static bool machine_value_is_double(const MInsn &insn) {
+    if (insn.value_type.valid() && insn.value_type.is_float())
+        return insn.value_type.bits == 64;
+    return insn.is_double;
+}
+
+static bool machine_value_is_unsigned(const MInsn &insn) {
+    if (insn.value_type.valid())
+        return insn.value_type.is_unsigned;
+    return insn.is_unsigned;
+}
+
 static const char* sse_move_mnemonic(const MInsn &insn) {
-    if (insn.op_size == 8 && !insn.is_double)
+    if (machine_value_size(insn, machine_value_is_double(insn) ? 8 : 4) == 8 &&
+        !machine_value_is_double(insn))
         return "movq";
-    return insn.is_double ? "movsd" : "movss";
+    return machine_value_is_double(insn) ? "movsd" : "movss";
 }
 
 // Spill slot offset: 8 bytes per slot to accommodate 64-bit pointers
@@ -306,7 +339,7 @@ void emit_final_assembly(MachineFunction &mf, MFRegisterAllocator *ra, TargetABI
     std::set<int> ptr_vregs;
     for (size_t i = 0; i < mf.insns.size(); i++) {
         MInsn &insn = mf.insns[i];
-        if (insn.op == MOP_LEA || insn.op == MOP_ADD_SCALED || insn.ptr_sz) {
+        if (insn.op == MOP_LEA || insn.op == MOP_ADD_SCALED || machine_value_is_pointer(insn)) {
             if (insn.vd >= 0) ptr_vregs.insert(insn.vd);
         }
     }
@@ -327,7 +360,8 @@ void emit_final_assembly(MachineFunction &mf, MFRegisterAllocator *ra, TargetABI
                         changed = true;
                     }
                     // LOAD_IND result is only pointer-sized if explicitly marked
-                    if (insn.op == MOP_LOAD_IND && (insn.ptr_sz || insn.op_size == 8))
+                    if (insn.op == MOP_LOAD_IND &&
+                        (machine_value_is_pointer(insn) || machine_value_size(insn, 4) == 8))
                         src_is_ptr = true;
                 }
                 // Any op with pointer-sized source produces pointer-sized result
@@ -496,7 +530,7 @@ void emit_final_assembly(MachineFunction &mf, MFRegisterAllocator *ra, TargetABI
             }
 
             case MOP_MOV_IMM: {
-                int sz = insn.op_size > 0 ? insn.op_size : 4;
+                int sz = machine_value_size(insn, 4);
                 if (sz < 8 && (insn.imm > INT32_MAX || insn.imm < INT32_MIN))
                     sz = 8;
                 int dreg = insn.pd >= 0 ? insn.pd : 0;
@@ -522,7 +556,7 @@ void emit_final_assembly(MachineFunction &mf, MFRegisterAllocator *ra, TargetABI
             }
 
             case MOP_MOV_REG: {
-                int sz = insn.op_size > 0 ? insn.op_size : (insn.ptr_sz ? 8 : 4);
+                int sz = machine_value_size(insn, 4);
                 const char* mn = mov_mnemonic(sz);
                 auto pn = [&](int r) -> const char* { return preg_name_by_size(r, sz); };
                 if (insn.abi_reg == ABI_GP_ARG || insn.abi_reg == ABI_SRET_PTR) {
@@ -558,10 +592,11 @@ void emit_final_assembly(MachineFunction &mf, MFRegisterAllocator *ra, TargetABI
                     }
                 } else {
                     // Regular move
-                    if (insn.src_size > 0 && insn.src_size < sz) {
+                    int src_size = machine_source_size(insn);
+                    if (src_size > 0 && src_size < sz) {
                         // Widening conversion (e.g., char→short, int→long)
                         int dreg = insn.pd >= 0 ? insn.pd : 0;
-                        if (insn.is_unsigned && insn.src_size == 4 && sz == 8) {
+                        if (insn.is_unsigned && src_size == 4 && sz == 8) {
                             // unsigned int→long: movl %eax, %eax auto-zero-extends to %rax
                             if (insn.vs[0] >= 0 && ra->is_spilled(insn.vs[0])) {
                                 printf("    movl %d(%%rbp), %s\n",
@@ -578,18 +613,18 @@ void emit_final_assembly(MachineFunction &mf, MFRegisterAllocator *ra, TargetABI
                             const char* dst_ext = preg_name_by_size(dreg, ext_sz);
                             if (insn.vs[0] >= 0 && ra->is_spilled(insn.vs[0])) {
                                 const char *ext = insn.is_unsigned
-                                    ? movzx_mnemonic(insn.src_size, ext_sz)
-                                    : movsx_mnemonic(insn.src_size, ext_sz);
+                                    ? movzx_mnemonic(src_size, ext_sz)
+                                    : movsx_mnemonic(src_size, ext_sz);
                                 printf("    %s %d(%%rbp), %s\n", ext,
                                        spill_offset(ra->get_spill_slot(insn.vs[0]), var_stack),
                                        dst_ext);
                             } else {
                                 int sreg = insn.ps[0] >= 0 ? insn.ps[0] : 0;
                                 const char *ext = insn.is_unsigned
-                                    ? movzx_mnemonic(insn.src_size, ext_sz)
-                                    : movsx_mnemonic(insn.src_size, ext_sz);
+                                    ? movzx_mnemonic(src_size, ext_sz)
+                                    : movsx_mnemonic(src_size, ext_sz);
                                 printf("    %s %s, %s\n", ext,
-                                       preg_name_by_size(sreg, insn.src_size), dst_ext);
+                                       preg_name_by_size(sreg, src_size), dst_ext);
                             }
                         }
                         if (insn.vd >= 0 && ra->is_spilled(insn.vd)) {
@@ -630,14 +665,15 @@ void emit_final_assembly(MachineFunction &mf, MFRegisterAllocator *ra, TargetABI
             }
 
             case MOP_LOAD: {
-                int sz = insn.op_size > 0 ? insn.op_size : (insn.ptr_sz ? 8 : 4);
+                int sz = machine_value_size(insn, 4);
                 if (sz <= 2) {
                     // Always sign/zero-extend to 64-bit to preserve the value
                     // when used in wider operations (e.g., int8 in uint64 XOR).
                     // 32-bit ops zero the upper 32 bits of the register, so we
                     // must extend to 64 bits for signed values.
-                    int ext_sz = insn.is_unsigned ? 4 : 8;
-                    const char* mn = insn.is_unsigned ? movzx_mnemonic(sz, ext_sz) : movsx_mnemonic(sz, ext_sz);
+                    bool uns = machine_value_is_unsigned(insn);
+                    int ext_sz = uns ? 4 : 8;
+                    const char* mn = uns ? movzx_mnemonic(sz, ext_sz) : movsx_mnemonic(sz, ext_sz);
                     int preg_d = insn.pd >= 0 ? insn.pd : 0;
                     const char* dst = preg_name_by_size(preg_d, ext_sz);
                     printf("    %s %d(%%rbp), %s\n", mn, insn.fp_offset, dst);
@@ -660,7 +696,7 @@ void emit_final_assembly(MachineFunction &mf, MFRegisterAllocator *ra, TargetABI
             }
 
             case MOP_STORE: {
-                int sz = insn.op_size > 0 ? insn.op_size : (insn.ptr_sz ? 8 : 4);
+                int sz = machine_value_size(insn, 4);
                 const char* mn = mov_mnemonic(sz);
                 const char* eax = preg_name_by_size(0, sz);
                 if (insn.vs[0] >= 0 && ra->is_spilled(insn.vs[0])) {
@@ -1892,16 +1928,16 @@ void emit_final_assembly(MachineFunction &mf, MFRegisterAllocator *ra, TargetABI
                 // Indirect load: vd = [vs[0]]
                 // Base pointer is always 64-bit; loaded value may be 32 or 64 bit
                 const char *src = preg_name_64(insn.ps[0] >= 0 ? insn.ps[0] : 0);
-                bool dst64 = insn.ptr_sz || insn.op_size == 8 ||
+                bool dst64 = machine_value_is_pointer(insn) || machine_value_size(insn, 4) == 8 ||
                              (insn.vd >= 0 && ptr_vregs.count(insn.vd));
-                int sz = insn.op_size > 0 ? insn.op_size : (dst64 ? 8 : 4);
+                int sz = machine_value_size(insn, dst64 ? 8 : 4);
                 int preg_d = insn.pd >= 0 ? insn.pd : 0;
                 // movzbl/movzwl zero-extends to 32-bit, so dest must be 32-bit register
                 int dst_sz = (sz <= 2) ? 4 : sz;
                 const char *dst = preg_name_by_size(preg_d, dst_sz);
                 const char *ld;
                 if (sz == 8) ld = "movq";
-                else if (sz <= 2) ld = insn.is_unsigned ? movzx_mnemonic(sz, 4) : movsx_mnemonic(sz, 4);
+                else if (sz <= 2) ld = machine_value_is_unsigned(insn) ? movzx_mnemonic(sz, 4) : movsx_mnemonic(sz, 4);
                 else ld = "movl";
                 const char *st = (sz == 8) ? "movq" : "movl";
                 // Load base pointer (always 64-bit) if spilled
@@ -1925,9 +1961,9 @@ void emit_final_assembly(MachineFunction &mf, MFRegisterAllocator *ra, TargetABI
                 // Indirect store: [vs[0] + imm] = vs[1]
                 // Base pointer is always 64-bit; stored value may be 32 or 64 bit
                 const char *base = preg_name_64(insn.ps[0] >= 0 ? insn.ps[0] : 0);
-                bool val64 = insn.ptr_sz || insn.op_size == 8 ||
+                bool val64 = machine_value_is_pointer(insn) || machine_value_size(insn, 4) == 8 ||
                              (insn.vs[1] >= 0 && ptr_vregs.count(insn.vs[1]));
-                int sz = insn.op_size > 0 ? insn.op_size : (val64 ? 8 : 4);
+                int sz = machine_value_size(insn, val64 ? 8 : 4);
                 const char *val = (sz == 8) ? preg_name_64(insn.ps[1] >= 0 ? insn.ps[1] : 0)
                                             : preg_name_by_size(insn.ps[1] >= 0 ? insn.ps[1] : 0, sz);
                 const char *st_mn = (sz == 8) ? "movq" : (sz == 2) ? "movw" : (sz == 1) ? "movb" : "movl";
@@ -2008,7 +2044,7 @@ void emit_final_assembly(MachineFunction &mf, MFRegisterAllocator *ra, TargetABI
             }
 
             case MOP_LOAD_GLOBAL: {
-                int sz = insn.op_size > 0 ? insn.op_size : (insn.ptr_sz ? 8 : 4);
+                int sz = machine_value_size(insn, 4);
                 int preg_d = insn.pd >= 0 ? insn.pd : 0;
                 const char *name = insn.label ? insn.label : "unknown";
                 int goff = (int)insn.fp_offset;  // offset from global label (for struct eightbytes)
@@ -2019,7 +2055,7 @@ void emit_final_assembly(MachineFunction &mf, MFRegisterAllocator *ra, TargetABI
                     off_str = off_buf;
                 }
                 if (sz <= 2) {
-                    const char *mn = insn.is_unsigned ? movzx_mnemonic(sz, 4) : movsx_mnemonic(sz, 4);
+                    const char *mn = machine_value_is_unsigned(insn) ? movzx_mnemonic(sz, 4) : movsx_mnemonic(sz, 4);
                     const char *dst = preg_name_by_size(preg_d, 4);
                     printf("    %s %s%s(%%rip), %s\n", mn, name, off_str, dst);
                     if (insn.vd >= 0 && ra->is_spilled(insn.vd)) {
@@ -2039,7 +2075,7 @@ void emit_final_assembly(MachineFunction &mf, MFRegisterAllocator *ra, TargetABI
             }
 
             case MOP_STORE_GLOBAL: {
-                int sz = insn.op_size > 0 ? insn.op_size : (insn.ptr_sz ? 8 : 4);
+                int sz = machine_value_size(insn, 4);
                 const char *mn = mov_mnemonic(sz);
                 int src_preg = insn.ps[0] >= 0 ? insn.ps[0] : 0;
                 const char *name = insn.label ? insn.label : "unknown";
