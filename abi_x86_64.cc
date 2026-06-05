@@ -30,6 +30,88 @@ static void merge_eightbyte_class(ArgLoc::RegClass &dst,
     }
 }
 
+static bool classify_scalar_aggregate_leaf(const lightc::Type *type, int byte_offset,
+                                           ArgLoc::RegClass classes[8],
+                                           bool reg_is_double[8],
+                                           int reg_size[8],
+                                           int sse_field_count[8],
+                                           int num_eightbytes) {
+    if (!type)
+        return false;
+
+    int field_size = type->size();
+    if (field_size <= 0)
+        return false;
+    int start = byte_offset / 8;
+    int end = (byte_offset + field_size - 1) / 8;
+    if (start != end || start < 0 || start >= num_eightbytes)
+        return false;
+
+    if (type->is_float()) {
+        merge_eightbyte_class(classes[start], ArgLoc::CLASS_SSE);
+        if (classes[start] == ArgLoc::CLASS_SSE) {
+            sse_field_count[start]++;
+            int field_end_in_eightbyte = (byte_offset % 8) + field_size;
+            if (field_end_in_eightbyte > reg_size[start])
+                reg_size[start] = field_end_in_eightbyte;
+            reg_is_double[start] = (sse_field_count[start] == 1 &&
+                                    byte_offset % 8 == 0 &&
+                                    type->size() == 8);
+        }
+    } else if (type->is_integer() || type->is_pointer()) {
+        merge_eightbyte_class(classes[start], ArgLoc::CLASS_INTEGER);
+        reg_is_double[start] = false;
+    } else {
+        return false;
+    }
+    return true;
+}
+
+static bool classify_aggregate_member(const lightc::Type *type, int byte_offset,
+                                      ArgLoc::RegClass classes[8],
+                                      bool reg_is_double[8],
+                                      int reg_size[8],
+                                      int sse_field_count[8],
+                                      int num_eightbytes) {
+    if (!type)
+        return false;
+
+    if (type->is_array()) {
+        auto *arr = static_cast<const lightc::ArrayType*>(type);
+        if (!arr->is_complete() || !arr->element() || arr->length() < 0)
+            return false;
+        int elem_size = arr->element()->size();
+        if (elem_size <= 0)
+            return false;
+        for (int i = 0; i < arr->length(); i++) {
+            if (!classify_aggregate_member(arr->element(), byte_offset + i * elem_size,
+                                           classes, reg_is_double, reg_size,
+                                           sse_field_count, num_eightbytes))
+                return false;
+        }
+        return true;
+    }
+
+    if (type->is_aggregate()) {
+        auto *st = static_cast<const lightc::StructType*>(type);
+        if (st->is_union())
+            return false;
+        for (const lightc::FieldDecl &field : st->fields()) {
+            if (!field.type || field.bit_width >= 0)
+                return false;
+            if (!classify_aggregate_member(field.type, byte_offset + field.offset,
+                                           classes, reg_is_double, reg_size,
+                                           sse_field_count, num_eightbytes))
+                return false;
+        }
+        return true;
+    }
+
+    return classify_scalar_aggregate_leaf(type, byte_offset, classes,
+                                          reg_is_double, reg_size,
+                                          sse_field_count, num_eightbytes);
+}
+
 static bool classify_simple_aggregate(const lightc::Type *type,
                                       ArgLoc::RegClass classes[8],
                                       bool reg_is_double[8],
@@ -53,38 +135,9 @@ static bool classify_simple_aggregate(const lightc::Type *type,
     }
     int sse_field_count[8] = {0, 0, 0, 0, 0, 0, 0, 0};
 
-    for (const lightc::FieldDecl &field : st->fields()) {
-        if (!field.type || field.bit_width >= 0)
-            return false;
-        if (field.type->is_aggregate() || field.type->is_array())
-            return false;
-
-        int field_size = field.type->size();
-        if (field_size <= 0)
-            return false;
-        int start = field.offset / 8;
-        int end = (field.offset + field_size - 1) / 8;
-        if (start != end || start < 0 || start >= num_eightbytes)
-            return false;
-
-        if (field.type->is_float()) {
-            merge_eightbyte_class(classes[start], ArgLoc::CLASS_SSE);
-            if (classes[start] == ArgLoc::CLASS_SSE) {
-                sse_field_count[start]++;
-                int field_end_in_eightbyte = (field.offset % 8) + field_size;
-                if (field_end_in_eightbyte > reg_size[start])
-                    reg_size[start] = field_end_in_eightbyte;
-                reg_is_double[start] = (sse_field_count[start] == 1 &&
-                                        field.offset % 8 == 0 &&
-                                        field.type->size() == 8);
-            }
-        } else if (field.type->is_integer() || field.type->is_pointer()) {
-            merge_eightbyte_class(classes[start], ArgLoc::CLASS_INTEGER);
-            reg_is_double[start] = false;
-        } else {
-            return false;
-        }
-    }
+    if (!classify_aggregate_member(type, 0, classes, reg_is_double, reg_size,
+                                   sse_field_count, num_eightbytes))
+        return false;
 
     for (int i = 0; i < num_eightbytes; i++) {
         if (classes[i] == ArgLoc::CLASS_NONE)
