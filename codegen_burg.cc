@@ -30,6 +30,7 @@ class BurgCodegen : public Codegen {
     int sret_vreg_;  // vreg holding sret pointer (-1 if not sret function)
     int sret_spill_off_;  // stack offset where sret pointer is spilled (-1 if not sret)
     int struct_ret_dest_;  // target stack offset for struct call results (-1 = use temp)
+    ABIFunctionPlan function_plan_;
 
     struct CallArgInfo {
         int stack_bytes = 0;
@@ -52,6 +53,7 @@ public:
         prologue.op = MOP_PROLOGUE;
         mf_->emit(prologue);
         int prologue_idx = mf_->insns.size() - 1;
+        function_plan_ = build_current_function_plan();
 
         // Variadic function prologue: save all 6 GP arg regs + 8 XMM regs
         // MUST happen before parameter loading, which clobbers registers
@@ -97,14 +99,8 @@ public:
         }
 
         // Emit parameter loading from ABI registers
-        if (mf_->func_params && abi_) {
-            // Check if this function uses sret return
-            ArgLoc ret_loc = abi_->assign_return(mf_->func_ret_type);
-            bool is_sret = (ret_loc.kind == ArgLoc::HIDDEN_PTR);
-
-            ABICumulative cum;
-            abi_->init_cumulative(cum, false, false);
-
+        if (abi_ && (mf_->func_params || function_plan_.uses_sret)) {
+            bool is_sret = function_plan_.uses_sret;
             // If sret, the hidden pointer is the first parameter
             if (is_sret) {
                 sret_vreg_ = mf_->new_vreg();
@@ -113,7 +109,8 @@ public:
                 mov.vd = sret_vreg_;
                 mov.vs[0] = -1;
                 mov.abi_reg = ABI_SRET_PTR;
-                mov.abi_index = abi_->gp_arg_reg(0);  // first GP arg register (%rdi)
+                mov.abi_index = (function_plan_.sret_gp_reg >= 0)
+                    ? function_plan_.sret_gp_reg : abi_->gp_arg_reg(0);
                 mov.ptr_sz = true;
                 mf_->emit(mov);
 
@@ -131,20 +128,19 @@ public:
                 spill.fp_offset = sret_spill_off_;
                 spill.ptr_sz = true;
                 mf_->emit(spill);
-
-                // Consume one GP arg register for the hidden pointer
-                ArgLoc dummy;
-                dummy.kind = ArgLoc::REG_GP;
-                abi_->assign_arg(cum, nullptr);  // consume one GP reg
             }
 
+            int param_index = 0;
             for (anode pr = mf_->func_params; pr; pr = ANODE_CHAIN(pr)) {
                 anode val = ANODE_VALUE(pr);
                 if (!val) break;
                 if (ANODE_CODE(val) != PARM_DECL) continue;
 
                 locs_.alloc(val);
-                ArgLoc loc = abi_->assign_arg(cum, val->type);
+                ArgLoc loc;
+                if (param_index < (int)function_plan_.params.size())
+                    loc = function_plan_.params[param_index].location;
+                param_index++;
 
                 if (loc.kind == ArgLoc::REG_SSE) {
                     // Float param: load from XMM register to stack
@@ -1297,19 +1293,11 @@ private:
                 ap_vr = emit_expr(ap_expr);
             }
 
-            // Count fixed GP and FP args from func_params
+            // Count fixed GP and FP args from the function ABI plan.
             int fixed_gp = 0, fixed_fp = 0;
-            if (mf_->func_params && abi_) {
-                ABICumulative cum;
-                abi_->init_cumulative(cum, false, false);
-                for (anode pr = mf_->func_params; pr; pr = ANODE_CHAIN(pr)) {
-                    anode val = ANODE_VALUE(pr);
-                    if (!val) break;  // variadic sentinel
-                    if (ANODE_CODE(val) != PARM_DECL) continue;
-                    ArgLoc loc = abi_->assign_arg(cum, val->type);
-                    if (loc.kind == ArgLoc::REG_SSE) fixed_fp++;
-                    else if (loc.kind == ArgLoc::REG_GP) fixed_gp++;
-                }
+            if (abi_) {
+                fixed_gp = function_plan_.fixed_gp_reg_count;
+                fixed_fp = function_plan_.fixed_sse_reg_count;
             }
 
             // va_list struct layout:
@@ -1707,6 +1695,27 @@ private:
             return ABICallPlan();
         ABICallPlanManager planner(*abi_);
         return planner.build(collect_call_arg_types(args), return_type);
+    }
+
+    std::vector<const lightc::Type*> collect_function_param_types(anode params) const {
+        std::vector<const lightc::Type*> types;
+        for (anode pr = params; pr; pr = ANODE_CHAIN(pr)) {
+            anode param = ANODE_VALUE(pr);
+            if (!param)
+                break;
+            if (ANODE_CODE(param) != PARM_DECL)
+                continue;
+            types.push_back(param->type);
+        }
+        return types;
+    }
+
+    ABIFunctionPlan build_current_function_plan() const {
+        if (!abi_ || !mf_)
+            return ABIFunctionPlan();
+        ABIFunctionPlanManager planner(*abi_);
+        return planner.build(collect_function_param_types(mf_->func_params),
+                             mf_->func_ret_type);
     }
 
     // Emit call arguments using ABI to assign registers/stack.

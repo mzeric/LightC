@@ -21,6 +21,15 @@ struct ABICallPlan {
     int vararg_xmm_count = 0;
 };
 
+struct ABIFunctionPlan {
+    std::vector<ABIArgPlan> params;
+    ArgLoc return_location;
+    bool uses_sret = false;
+    int sret_gp_reg = -1;
+    int fixed_gp_reg_count = 0;
+    int fixed_sse_reg_count = 0;
+};
+
 class ABICallPlanManager {
 public:
     explicit ABICallPlanManager(const TargetABI &abi) : abi_(abi) {}
@@ -71,6 +80,45 @@ private:
         if (align <= 0)
             return value;
         return (value + align - 1) / align * align;
+    }
+
+    const TargetABI &abi_;
+};
+
+class ABIFunctionPlanManager {
+public:
+    explicit ABIFunctionPlanManager(const TargetABI &abi) : abi_(abi) {}
+
+    ABIFunctionPlan build(const std::vector<const lightc::Type*> &param_types,
+                          const lightc::Type *return_type) const {
+        ABIFunctionPlan plan;
+        ABICumulative cum;
+        abi_.init_cumulative(cum, false, false);
+
+        plan.return_location = abi_.assign_return(return_type);
+        plan.uses_sret = (plan.return_location.kind == ArgLoc::HIDDEN_PTR);
+        if (plan.uses_sret) {
+            plan.sret_gp_reg = abi_.gp_arg_reg(0);
+            abi_.assign_arg(cum, nullptr);
+        }
+
+        for (const lightc::Type *param_type : param_types) {
+            ABIArgPlan param_plan;
+            param_plan.source_type = param_type;
+            param_plan.passed_type = param_type;
+            param_plan.size_bytes = type_size(param_type);
+            param_plan.location = abi_.assign_arg(cum, param_type);
+            plan.params.push_back(param_plan);
+        }
+
+        plan.fixed_gp_reg_count = cum.gp_used;
+        plan.fixed_sse_reg_count = cum.sse_used;
+        return plan;
+    }
+
+private:
+    static int type_size(const lightc::Type *type) {
+        return type ? type->size() : 8;
     }
 
     const TargetABI &abi_;
