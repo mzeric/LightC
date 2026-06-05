@@ -252,6 +252,7 @@ typedef struct anode_node *anode;
 class MachineFunction {
 public:
     std::vector<MInsn> insns;
+    std::map<int, MachineValueType> vreg_value_types;
     int next_vreg;
     int stack_slots;
     std::string func_name;  // function name for assembly label
@@ -266,7 +267,22 @@ public:
 
     int new_vreg() { return next_vreg++; }
 
-    void emit(MInsn insn) { insns.push_back(insn); }
+    void set_vreg_type(int vreg, MachineValueType type) {
+        if (vreg >= 0 && type.valid())
+            vreg_value_types[vreg] = type;
+    }
+
+    MachineValueType vreg_type(int vreg) const {
+        auto it = vreg_value_types.find(vreg);
+        if (it == vreg_value_types.end())
+            return MachineValueType::unknown();
+        return it->second;
+    }
+
+    void emit(MInsn insn) {
+        set_vreg_type(insn.vd, insn.value_type);
+        insns.push_back(insn);
+    }
 
     void pre_ra_schedule() {
         // TODO: list scheduling within basic blocks

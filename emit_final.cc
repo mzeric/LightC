@@ -337,6 +337,10 @@ void emit_final_assembly(MachineFunction &mf, MFRegisterAllocator *ra, TargetABI
     // LEA and ADD_SCALED produce 64-bit pointer values.
     // Propagate through MOV_REG chains.
     std::set<int> ptr_vregs;
+    for (const auto &entry : mf.vreg_value_types) {
+        if (entry.second.is_pointer())
+            ptr_vregs.insert(entry.first);
+    }
     for (size_t i = 0; i < mf.insns.size(); i++) {
         MInsn &insn = mf.insns[i];
         if (insn.op == MOP_LEA || insn.op == MOP_ADD_SCALED || machine_value_is_pointer(insn)) {
