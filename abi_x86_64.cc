@@ -33,6 +33,7 @@ static void merge_eightbyte_class(ArgLoc::RegClass &dst,
 static bool classify_simple_aggregate(const lightc::Type *type,
                                       ArgLoc::RegClass classes[8],
                                       bool reg_is_double[8],
+                                      int reg_size[8],
                                       int &num_eightbytes) {
     if (!type || !type->is_aggregate())
         return false;
@@ -48,6 +49,7 @@ static bool classify_simple_aggregate(const lightc::Type *type,
     for (int i = 0; i < 8; i++) {
         classes[i] = ArgLoc::CLASS_NONE;
         reg_is_double[i] = false;
+        reg_size[i] = 0;
     }
     int sse_field_count[8] = {0, 0, 0, 0, 0, 0, 0, 0};
 
@@ -66,12 +68,15 @@ static bool classify_simple_aggregate(const lightc::Type *type,
             return false;
 
         if (field.type->is_float()) {
-            if (classes[start] == ArgLoc::CLASS_SSE && sse_field_count[start] > 0)
-                return false;
             merge_eightbyte_class(classes[start], ArgLoc::CLASS_SSE);
             if (classes[start] == ArgLoc::CLASS_SSE) {
                 sse_field_count[start]++;
-                reg_is_double[start] = field.type->size() == 8;
+                int field_end_in_eightbyte = (field.offset % 8) + field_size;
+                if (field_end_in_eightbyte > reg_size[start])
+                    reg_size[start] = field_end_in_eightbyte;
+                reg_is_double[start] = (sse_field_count[start] == 1 &&
+                                        field.offset % 8 == 0 &&
+                                        field.type->size() == 8);
             }
         } else if (field.type->is_integer() || field.type->is_pointer()) {
             merge_eightbyte_class(classes[start], ArgLoc::CLASS_INTEGER);
@@ -84,6 +89,8 @@ static bool classify_simple_aggregate(const lightc::Type *type,
     for (int i = 0; i < num_eightbytes; i++) {
         if (classes[i] == ArgLoc::CLASS_NONE)
             classes[i] = ArgLoc::CLASS_INTEGER;
+        if (classes[i] == ArgLoc::CLASS_SSE && reg_size[i] == 0)
+            reg_size[i] = reg_is_double[i] ? 8 : 4;
     }
     return true;
 }
@@ -184,10 +191,12 @@ ArgLoc X86_64ABI::assign_arg(ABICumulative &cum, const lightc::Type *type) const
 
         ArgLoc::RegClass classes[8];
         bool reg_is_double[8];
+        int reg_size[8];
         int num_eb_classified = 0;
         int gp_needed = 0;
         int sse_needed = 0;
-        if (classify_simple_aggregate(type, classes, reg_is_double, num_eb_classified)) {
+        if (classify_simple_aggregate(type, classes, reg_is_double, reg_size,
+                                      num_eb_classified)) {
             count_register_classes(classes, num_eb_classified, gp_needed, sse_needed);
         }
         if (sse_needed > 0) {
@@ -199,6 +208,7 @@ ArgLoc X86_64ABI::assign_arg(ABICumulative &cum, const lightc::Type *type) const
                 for (int i = 0; i < num_eb_classified; i++) {
                     loc.classes[i] = classes[i];
                     loc.reg_is_double[i] = reg_is_double[i];
+                    loc.reg_size[i] = reg_size[i];
                     if (classes[i] == ArgLoc::CLASS_SSE)
                         loc.regs[i] = SSE_ARG_REGS[sse_cursor++];
                     else
@@ -288,10 +298,12 @@ ArgLoc X86_64ABI::assign_return(const lightc::Type *type) const {
 
         ArgLoc::RegClass classes[8];
         bool reg_is_double[8];
+        int reg_size[8];
         int num_eb_classified = 0;
         int gp_needed = 0;
         int sse_needed = 0;
-        if (classify_simple_aggregate(type, classes, reg_is_double, num_eb_classified)) {
+        if (classify_simple_aggregate(type, classes, reg_is_double, reg_size,
+                                      num_eb_classified)) {
             count_register_classes(classes, num_eb_classified, gp_needed, sse_needed);
         }
         if (sse_needed > 0) {
@@ -302,6 +314,7 @@ ArgLoc X86_64ABI::assign_return(const lightc::Type *type) const {
             for (int i = 0; i < num_eb_classified; i++) {
                 loc.classes[i] = classes[i];
                 loc.reg_is_double[i] = reg_is_double[i];
+                loc.reg_size[i] = reg_size[i];
                 if (classes[i] == ArgLoc::CLASS_SSE)
                     loc.regs[i] = REG_XMM0 + sse_cursor++;
                 else

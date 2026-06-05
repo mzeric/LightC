@@ -279,6 +279,12 @@ static bool is_xmm_reg(int r) {
     return r >= 14 && r < 30;
 }
 
+static const char* sse_move_mnemonic(const MInsn &insn) {
+    if (insn.op_size == 8 && !insn.is_double)
+        return "movq";
+    return insn.is_double ? "movsd" : "movss";
+}
+
 // Spill slot offset: 8 bytes per slot to accommodate 64-bit pointers
 static int spill_offset(int slot, int var_stack) {
     return -(var_stack + (slot + 1) * 8);
@@ -1704,7 +1710,7 @@ void emit_final_assembly(MachineFunction &mf, MFRegisterAllocator *ra, TargetABI
                 // Move vreg to ABI float argument register
                 // insn.imm = physical register ID (from TargetABI::assign_arg)
                 const char *dst = preg_name_64_by_id((int)insn.imm);
-                const char *mn = insn.is_double ? "movsd" : "movss";
+                const char *mn = sse_move_mnemonic(insn);
                 if (insn.vs[0] >= 0 && ra->is_spilled(insn.vs[0])) {
                     printf("    %s %d(%%rbp), %s\n", mn,
                            spill_offset(ra->get_spill_slot(insn.vs[0]), var_stack), dst);
@@ -2092,7 +2098,7 @@ void emit_final_assembly(MachineFunction &mf, MFRegisterAllocator *ra, TargetABI
             }
 
             case MOP_FMOV_REG: {
-                const char *mn = insn.is_double ? "movsd" : "movss";
+                const char *mn = sse_move_mnemonic(insn);
                 if (insn.abi_reg == ABI_SSE_ARG) {
                     // Callee loads param from ABI XMM register
                     const char* src = xmm_name(insn.abi_index);
@@ -2298,7 +2304,7 @@ void emit_final_assembly(MachineFunction &mf, MFRegisterAllocator *ra, TargetABI
                 const char *dst = insn.abi_reg == ABI_RETURN_SSE
                     ? xmm_name(is_xmm_reg(insn.abi_index) ? insn.abi_index : 14)
                     : xmm_name(insn.pd >= 0 ? insn.pd : 14);
-                const char *mn = insn.is_double ? "movsd" : "movss";
+                const char *mn = sse_move_mnemonic(insn);
                 printf("    %s %d(%%rbp), %s\n", mn, insn.fp_offset, dst);
                 if (insn.vd >= 0 && ra->is_spilled(insn.vd)) {
                     printf("    %s %s, %d(%%rbp)\n", mn, dst,
@@ -2309,7 +2315,7 @@ void emit_final_assembly(MachineFunction &mf, MFRegisterAllocator *ra, TargetABI
 
             case MOP_FSTORE: {
                 const char *src = xmm_name(insn.ps[0] >= 0 ? insn.ps[0] : 14);
-                const char *mn = insn.is_double ? "movsd" : "movss";
+                const char *mn = sse_move_mnemonic(insn);
                 if (insn.vs[0] >= 0 && ra->is_spilled(insn.vs[0])) {
                     printf("    %s %d(%%rbp), %s\n", mn,
                            spill_offset(ra->get_spill_slot(insn.vs[0]), var_stack), src);
@@ -2322,7 +2328,7 @@ void emit_final_assembly(MachineFunction &mf, MFRegisterAllocator *ra, TargetABI
                 const char *dst = insn.abi_reg == ABI_RETURN_SSE
                     ? xmm_name(is_xmm_reg(insn.abi_index) ? insn.abi_index : 14)
                     : xmm_name(insn.pd >= 0 ? insn.pd : 14);
-                const char *mn = insn.is_double ? "movsd" : "movss";
+                const char *mn = sse_move_mnemonic(insn);
                 const char *name = insn.label ? insn.label : "unknown";
                 int goff = (int)insn.fp_offset;
                 const char *off_str = "";
@@ -2341,7 +2347,7 @@ void emit_final_assembly(MachineFunction &mf, MFRegisterAllocator *ra, TargetABI
 
             case MOP_FSTORE_GLOBAL: {
                 const char *src = xmm_name(insn.ps[0] >= 0 ? insn.ps[0] : 14);
-                const char *mn = insn.is_double ? "movsd" : "movss";
+                const char *mn = sse_move_mnemonic(insn);
                 const char *name = insn.label ? insn.label : "unknown";
                 int goff = (int)insn.fp_offset;
                 const char *off_str = "";
@@ -2455,7 +2461,7 @@ void emit_final_assembly(MachineFunction &mf, MFRegisterAllocator *ra, TargetABI
                 const char *dst = insn.abi_reg == ABI_RETURN_SSE
                     ? xmm_name(is_xmm_reg(insn.abi_index) ? insn.abi_index : 14)
                     : xmm_name(insn.pd >= 0 ? insn.pd : 14);
-                const char *mn = insn.is_double ? "movsd" : "movss";
+                const char *mn = sse_move_mnemonic(insn);
                 if (insn.vs[0] >= 0 && ra->is_spilled(insn.vs[0])) {
                     printf("    movq %d(%%rbp), %s\n",
                            spill_offset(ra->get_spill_slot(insn.vs[0]), var_stack), base);
@@ -2474,7 +2480,7 @@ void emit_final_assembly(MachineFunction &mf, MFRegisterAllocator *ra, TargetABI
             case MOP_FSTORE_IND: {
                 const char *base = preg_name_64(insn.ps[0] >= 0 ? insn.ps[0] : 0);
                 const char *val = xmm_name(insn.ps[1] >= 0 ? insn.ps[1] : 14);
-                const char *mn = insn.is_double ? "movsd" : "movss";
+                const char *mn = sse_move_mnemonic(insn);
                 if (insn.vs[0] >= 0 && ra->is_spilled(insn.vs[0])) {
                     printf("    movq %d(%%rbp), %s\n",
                            spill_offset(ra->get_spill_slot(insn.vs[0]), var_stack), base);

@@ -174,6 +174,7 @@ public:
                         if (chunk > 8) chunk = 8;
 
                         if (loc.classes[i] == ArgLoc::CLASS_SSE) {
+                            int move_size = sse_aggregate_move_size(loc, i);
                             int vreg = mf_->new_vreg();
                             MInsn mov;
                             mov.op = MOP_FMOV_REG;
@@ -181,6 +182,7 @@ public:
                             mov.vs[0] = -1;
                             mov.is_fp = true;
                             mov.is_double = loc.reg_is_double[i];
+                            mov.op_size = move_size;
                             mov.abi_reg = ABI_SSE_ARG;
                             mov.abi_index = loc.regs[i];
                             mf_->emit(mov);
@@ -191,6 +193,7 @@ public:
                             store.fp_offset = base_off + off;
                             store.is_fp = true;
                             store.is_double = loc.reg_is_double[i];
+                            store.op_size = move_size;
                             mf_->emit(store);
                         } else {
                             MInsn store;
@@ -718,14 +721,24 @@ private:
         return vr;
     }
 
+    int sse_aggregate_move_size(const ArgLoc &loc, int index) const {
+        if (index >= 0 && index < 8 && loc.reg_size[index] > 0)
+            return loc.reg_size[index];
+        if (index >= 0 && index < 8 && loc.reg_is_double[index])
+            return 8;
+        return 4;
+    }
+
     void emit_sse_aggregate_return_load(const AggregateAddr &src, int offset,
-                                        bool is_double, int physical_reg) {
+                                        bool is_double, int physical_reg,
+                                        int move_size = 0) {
         MInsn load;
         load.vd = -1;
         load.abi_reg = ABI_RETURN_SSE;
         load.abi_index = physical_reg;
         load.is_fp = true;
         load.is_double = is_double;
+        load.op_size = move_size;
         if (src.kind == AggregateAddr::STACK) {
             load.op = MOP_FLOAD;
             load.fp_offset = src.fp_offset + src.byte_offset + offset;
@@ -741,7 +754,8 @@ private:
         mf_->emit(load);
     }
 
-    void capture_sse_aggregate_return(int dest_off, bool is_double, int physical_reg = -1) {
+    void capture_sse_aggregate_return(int dest_off, bool is_double,
+                                      int physical_reg = -1, int move_size = 0) {
         int vr = mf_->new_vreg();
         MInsn mov_ret;
         mov_ret.op = MOP_FMOV_REG;
@@ -753,6 +767,7 @@ private:
             : (abi_ ? abi_->return_sse_reg() : 14);
         mov_ret.is_fp = true;
         mov_ret.is_double = is_double;
+        mov_ret.op_size = move_size;
         mf_->emit(mov_ret);
 
         MInsn store;
@@ -761,6 +776,7 @@ private:
         store.fp_offset = dest_off;
         store.is_fp = true;
         store.is_double = is_double;
+        store.op_size = move_size;
         mf_->emit(store);
     }
 
@@ -774,7 +790,8 @@ private:
             if (chunk > 8) chunk = 8;
 
             if (loc.classes[i] == ArgLoc::CLASS_SSE) {
-                capture_sse_aggregate_return(dest_off + off, loc.reg_is_double[i], loc.regs[i]);
+                capture_sse_aggregate_return(dest_off + off, loc.reg_is_double[i],
+                                             loc.regs[i], sse_aggregate_move_size(loc, i));
             } else {
                 int vr = mf_->new_vreg();
                 MInsn mov_ret;
@@ -1898,6 +1915,7 @@ private:
                     if (chunk > 8) chunk = 8;
 
                     if (loc.classes[i] == ArgLoc::CLASS_SSE) {
+                        int move_size = sse_aggregate_move_size(loc, i);
                         int vr = mf_->new_vreg();
                         MInsn load;
                         load.op = MOP_FLOAD;
@@ -1905,12 +1923,13 @@ private:
                         load.fp_offset = src_stack_off + off;
                         load.is_fp = true;
                         load.is_double = loc.reg_is_double[i];
+                        load.op_size = move_size;
                         mf_->emit(load);
 
                         RegArg ra;
                         ra.vreg = vr;
                         ra.reg_index = loc.regs[i];
-                        ra.op_size = 0;
+                        ra.op_size = move_size;
                         ra.is_unsigned = false;
                         ra.ptr_sz = false;
                         ra.is_sse = true;
@@ -2098,6 +2117,7 @@ private:
                 set_arg.imm = ra.reg_index;
                 set_arg.is_fp = true;
                 set_arg.is_double = ra.is_double;
+                set_arg.op_size = ra.op_size;
                 mf_->emit(set_arg);
             } else {
                 MInsn set_arg;
@@ -2700,7 +2720,8 @@ private:
                     if (ret_loc.classes[i] == ArgLoc::CLASS_SSE) {
                         emit_sse_aggregate_return_load(src, off,
                                                        ret_loc.reg_is_double[i],
-                                                       ret_loc.regs[i]);
+                                                       ret_loc.regs[i],
+                                                       sse_aggregate_move_size(ret_loc, i));
                     } else {
                         int vr = mf_->new_vreg();
                         emit_aggregate_load(src, off, chunk, vr);

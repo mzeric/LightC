@@ -32,6 +32,7 @@ struct ArgLoc {
     RegClass classes[8] = {CLASS_NONE, CLASS_NONE, CLASS_NONE, CLASS_NONE,
                            CLASS_NONE, CLASS_NONE, CLASS_NONE, CLASS_NONE};
     bool reg_is_double[8] = {false, false, false, false, false, false, false, false};
+    int  reg_size[8] = {0, 0, 0, 0, 0, 0, 0, 0}; // SSE move bytes for aggregate chunks
     bool is_fp = false;
     bool is_double = false;
 };

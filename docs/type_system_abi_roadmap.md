@@ -141,7 +141,8 @@ Work:
 - Implement eightbyte classification for INTEGER, SSE, SSEUP, and MEMORY classes.
 - Handle mixed aggregate returns and parameters.
 - Handle single-SSE, mixed GP/SSE, and multi-SSE two-eightbyte aggregate parameters and returns.
-- Keep unsupported packed SSEUP-style cases out of the simplified classifier until MIR can move packed SSE eightbytes explicitly.
+- Handle packed SSEUP-style float pairs/quads by moving whole SSE eightbytes with `movq` when needed.
+- Keep more complex unsupported cases out of the simplified classifier until MIR can model full SysV classes explicitly.
 - Add cross-link ABI tests: LC caller to GCC callee, and GCC caller to LC callee.
 
 Commit point:
@@ -189,3 +190,4 @@ Commit point:
 - 2026-06-05: P1/P2/P3 completed for the known csmith failures: `_Bool` storage, return/conditional conversions, `TypeRules`, default promotions, and builtin signatures.
 - 2026-06-05: P4 partially completed: typed call arguments and SysV `%al` XMM-count emission are in place; a full `ABICallPlan` object is still future work.
 - 2026-06-05: P5 progressed: single-SSE aggregates, mixed GP/SSE aggregates, and two-eightbyte SSE aggregates now pass focused LC/GCC cross-link tests. Multi-SSE aggregate returns load directly into ABI `%xmmN` registers to avoid virtual-register allocation clobbering earlier return chunks.
+- 2026-06-05: P5 progressed again: packed float-pair/float-quad aggregates now track SSE chunk move width and use `movq` for whole-eightbyte XMM moves, covering SSEUP-style same-eightbyte float fields in focused LC/GCC tests.
