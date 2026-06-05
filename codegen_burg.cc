@@ -1577,12 +1577,25 @@ private:
         return sz;
     }
 
-    bool is_unsigned_after_integer_promotion(anode expr) {
-        if (!is_type_unsigned(expr)) return false;
-        if (unsigned_bitfield_promotes_to_int(expr)) return false;
-        int sz = get_op_size(expr);
-        if (sz > 0 && sz < 4) return false;
-        return true;
+    const lightc::Type *integer_promoted_value_type(anode expr) {
+        const lightc::Type *ty = value_type(expr);
+        if (!ty || !ty->is_integer() || !g_type_ctx)
+            return ty;
+        if (const lightc::FieldDecl *fd = component_field_decl(expr)) {
+            if (fd->bit_width > 0 && fd->bit_width < 32)
+                return g_type_ctx->int_ty;
+        }
+        return g_type_ctx->integer_promotion(ty);
+    }
+
+    const lightc::Type *arithmetic_common_type(anode lhs, anode rhs) {
+        if (!g_type_ctx)
+            return nullptr;
+        const lightc::Type *lt = integer_promoted_value_type(lhs);
+        const lightc::Type *rt = integer_promoted_value_type(rhs);
+        if (!lt || !rt || !lt->is_arithmetic() || !rt->is_arithmetic())
+            return nullptr;
+        return g_type_ctx->usual_arithmetic_conversion(lt, rt);
     }
 
     int get_cmp_op_size(anode cmp_expr) {
@@ -1615,25 +1628,10 @@ private:
         if (!cmp_expr) return false;
         anode op0 = ANODE_OPERAND(cmp_expr, 0);
         anode op1 = ANODE_OPERAND(cmp_expr, 1);
-        bool u0 = is_unsigned_after_integer_promotion(op0);
-        bool u1 = is_unsigned_after_integer_promotion(op1);
-        if (u0 == u1) return u0;
-        int s0 = get_promoted_op_size(op0);
-        int s1 = get_promoted_op_size(op1);
-        if (s0 == 0) s0 = 4;
-        if (s1 == 0) s1 = 4;
-        // C usual arithmetic conversions: both sub-int types promote to signed int
-        if (s0 < 4 && s1 < 4) return false;
-        // If one is wider, use its signedness
-        if (s0 > s1) return u0;
-        if (s1 > s0) return u1;
-        // Same size (>= 4), different signedness: unsigned wins
-        return true;
+        const lightc::Type *common = arithmetic_common_type(op0, op1);
+        return common && common->is_integer() && common->is_unsigned_integer();
     }
 
-    // Same C usual-arithmetic-conversion rules as get_cmp_unsigned, but for
-    // binary operators (/, %, etc.) that need to pick signed vs unsigned
-    // semantics based on the COMMON type, not just op0.
     bool get_binop_unsigned(anode bin_expr) {
         return get_cmp_unsigned(bin_expr);
     }
@@ -1690,6 +1688,141 @@ private:
             }
         }
         return false;
+    }
+
+    MachineValueType legacy_value_type_from_insn(const MInsn &insn) const {
+        if (insn.value_type.valid())
+            return insn.value_type;
+        if (insn.is_fp)
+            return MachineValueType::floating(insn.is_double ? 64 : 32);
+        if (insn.ptr_sz)
+            return MachineValueType::pointer();
+        if (insn.op_size > 0)
+            return MachineValueType::integer(insn.op_size * 8, insn.is_unsigned);
+        return MachineValueType::unknown();
+    }
+
+    MachineValueType emitted_vreg_type(int vreg) const {
+        if (!mf_ || vreg < 0)
+            return MachineValueType::unknown();
+        MachineValueType ty = mf_->vreg_type(vreg);
+        if (ty.valid())
+            return ty;
+        for (int j = (int)mf_->insns.size() - 1; j >= 0; j--) {
+            if (mf_->insns[j].vd == vreg)
+                return legacy_value_type_from_insn(mf_->insns[j]);
+        }
+        return MachineValueType::unknown();
+    }
+
+    void apply_conversion_types(MInsn &insn,
+                                const lightc::Type *dst_ty,
+                                const lightc::Type *src_ty,
+                                MachineValueType src_vt) const {
+        MachineValueTypeManager::apply_value(insn, dst_ty);
+        if (src_ty) {
+            MachineValueTypeManager::apply_source(insn, src_ty);
+        } else if (src_vt.valid()) {
+            insn.set_source_type(src_vt);
+        }
+    }
+
+    int emit_conversion(anode dst_expr, anode src_expr, int src_vreg) {
+        if (src_vreg < 0)
+            return src_vreg;
+
+        const lightc::Type *src_ty = value_type(src_expr);
+        const lightc::Type *dst_ty = value_type(dst_expr);
+        MachineValueType src_vt = emitted_vreg_type(src_vreg);
+
+        bool src_fp = (src_ty && src_ty->is_float()) || is_float_expr(src_expr) || src_vt.is_float();
+        bool dst_fp = (dst_ty && dst_ty->is_float()) || is_float_expr(dst_expr);
+
+        if (src_fp == dst_fp) {
+            if (src_fp && dst_fp) {
+                bool src_d = (src_ty && src_ty->is_float()) ? (src_ty->size() == 8) : is_double_expr(src_expr);
+                if (!src_d && src_vt.is_float())
+                    src_d = (src_vt.bits == 64);
+                bool dst_d = (dst_ty && dst_ty->is_float()) ? (dst_ty->size() == 8) : is_double_expr(dst_expr);
+                if (src_d != dst_d) {
+                    int vd = mf_->new_vreg();
+                    MInsn insn;
+                    insn.op = MOP_F2F;
+                    insn.vd = vd;
+                    insn.vs[0] = src_vreg;
+                    insn.is_fp = true;
+                    insn.is_double = dst_d;
+                    apply_conversion_types(insn, dst_ty, src_ty, src_vt);
+                    if (!insn.value_type.valid())
+                        MachineValueTypeManager::apply_float(insn, dst_d ? 8 : 4);
+                    mf_->emit(insn);
+                    return vd;
+                }
+            }
+
+            if (!src_fp && !dst_fp && dst_ty) {
+                int dst_sz = dst_ty->size();
+                int src_sz = src_ty ? src_ty->size() : src_vt.size_bytes();
+                if (src_sz <= 0)
+                    src_sz = 4;
+                if (dst_sz != src_sz && (dst_sz == 1 || dst_sz == 2 || dst_sz == 4 || dst_sz == 8)) {
+                    int vd = mf_->new_vreg();
+                    MInsn insn;
+                    insn.op = MOP_MOV_REG;
+                    insn.vd = vd;
+                    insn.vs[0] = src_vreg;
+                    insn.op_size = dst_sz;
+                    insn.src_size = src_sz;
+                    bool extend_unsigned = false;
+                    if (dst_sz < src_sz)
+                        extend_unsigned = is_type_unsigned(dst_expr);
+                    else if (src_ty)
+                        extend_unsigned = is_type_unsigned(src_expr);
+                    else if (src_vt.valid())
+                        extend_unsigned = src_vt.is_unsigned;
+                    else
+                        extend_unsigned = is_type_unsigned(dst_expr);
+                    apply_conversion_types(insn, dst_ty, src_ty, src_vt);
+                    insn.is_unsigned = extend_unsigned;
+                    mf_->emit(insn);
+                    return vd;
+                }
+            }
+
+            return src_vreg;
+        }
+
+        if (!src_fp && dst_fp) {
+            int vd = mf_->new_vreg();
+            MInsn insn;
+            insn.op = MOP_I2F;
+            insn.vd = vd;
+            insn.vs[0] = src_vreg;
+            insn.is_fp = true;
+            insn.is_double = dst_ty ? (dst_ty->size() == 8) : is_double_expr(dst_expr);
+            apply_conversion_types(insn, dst_ty, src_ty, src_vt);
+            if (!insn.value_type.valid())
+                MachineValueTypeManager::apply_float(insn, insn.is_double ? 8 : 4);
+            mf_->emit(insn);
+            return vd;
+        }
+
+        if (src_fp && !dst_fp) {
+            int vd = mf_->new_vreg();
+            MInsn insn;
+            insn.op = MOP_F2I;
+            insn.vd = vd;
+            insn.vs[0] = src_vreg;
+            bool src_d = (src_ty && src_ty->is_float()) ? (src_ty->size() == 8) : is_double_expr(src_expr);
+            if (!src_d && src_vt.is_float())
+                src_d = (src_vt.bits == 64);
+            insn.is_double = src_d;
+            apply_conversion_types(insn, dst_ty, src_ty, src_vt);
+            mf_->emit(insn);
+            return vd;
+        }
+
+        return src_vreg;
     }
 
     std::vector<const lightc::Type*> collect_call_arg_types(anode args) const {
@@ -4080,109 +4213,8 @@ private:
         case CONVERT_EXPR:
         case NOP_EXPR:
         case NON_LVALUE_EXPR: {
-            // vleft already set from children emission above
-            // Check if this is an int→float or float→int conversion
             anode src_node = node->kids[0] ? node->kids[0]->ir_node : nullptr;
-            bool src_fp = src_node && is_float_expr(src_node);
-            bool dst_fp = is_float_expr(node->ir_node);
-            // Fallback: if src has no type info, check the emitted instruction
-            // to determine if vleft came from a float operation
-            if (!src_fp && vleft >= 0) {
-                for (int j = (int)mf_->insns.size() - 1; j >= 0; j--) {
-                    if (mf_->insns[j].vd == vleft) {
-                        if (mf_->insns[j].is_fp) {
-                            src_fp = true;
-                        }
-                        break;
-                    }
-                }
-            }
-            if (src_fp == dst_fp) {
-                // Same kind, just pass through (or float width conversion)
-                if (src_fp && dst_fp) {
-                    bool src_d = false;
-                    if (src_node) src_d = is_double_expr(src_node);
-                    bool dst_d = is_double_expr(node->ir_node);
-                    // Fallback: check if the source instruction is double
-                    if (!src_d && vleft >= 0) {
-                        for (int j = (int)mf_->insns.size() - 1; j >= 0; j--) {
-                            if (mf_->insns[j].vd == vleft) {
-                                if (mf_->insns[j].is_double) src_d = true;
-                                break;
-                            }
-                        }
-                    }
-                    if (src_d != dst_d) {
-                        int vd = mf_->new_vreg();
-                        MInsn insn;
-                        insn.op = MOP_F2F;
-                        insn.vd = vd;
-                        insn.vs[0] = vleft;
-                        insn.is_fp = true;
-                        insn.is_double = dst_d;
-                        mf_->emit(insn);
-                        return vd;
-                    }
-                }
-                if (!src_fp && !dst_fp && node->ir_node && node->ir_node->type) {
-                    int dst_sz = node->ir_node->type->size();
-                    int src_sz = 4;
-                    anode src_n = node->kids[0] ? node->kids[0]->ir_node : nullptr;
-                    if (src_n && src_n->type)
-                        src_sz = src_n->type->size();
-                    if (dst_sz != src_sz && (dst_sz == 1 || dst_sz == 2 || dst_sz == 4 || dst_sz == 8)) {
-                        int vd = mf_->new_vreg();
-                        MInsn insn;
-                        insn.op = MOP_MOV_REG;
-                        insn.vd = vd;
-                        insn.vs[0] = vleft;
-                        insn.op_size = dst_sz;
-                        insn.src_size = src_sz;
-                        if (dst_sz < src_sz)
-                            insn.is_unsigned = is_type_unsigned(node->ir_node);
-                        else
-                            insn.is_unsigned = (src_n && src_n->type) ? is_type_unsigned(src_n) : is_type_unsigned(node->ir_node);
-                        mf_->emit(insn);
-                        return vd;
-                    }
-                }
-                return vleft;
-            }
-            if (!src_fp && dst_fp) {
-                // int → float
-                int vd = mf_->new_vreg();
-                MInsn insn;
-                insn.op = MOP_I2F;
-                insn.vd = vd;
-                insn.vs[0] = vleft;
-                insn.is_fp = true;
-                insn.is_double = is_double_expr(node->ir_node);
-                mf_->emit(insn);
-                return vd;
-            }
-            if (src_fp && !dst_fp) {
-                // float → int
-                int vd = mf_->new_vreg();
-                MInsn insn;
-                insn.op = MOP_F2I;
-                insn.vd = vd;
-                insn.vs[0] = vleft;
-                // Check if source is double via fallback on emitted instructions
-                bool src_d = false;
-                if (src_node) src_d = is_double_expr(src_node);
-                if (!src_d && vleft >= 0) {
-                    for (int j = (int)mf_->insns.size() - 1; j >= 0; j--) {
-                        if (mf_->insns[j].vd == vleft) {
-                            if (mf_->insns[j].is_double) src_d = true;
-                            break;
-                        }
-                    }
-                }
-                insn.is_double = src_d;
-                mf_->emit(insn);
-                return vd;
-            }
-            return vleft;
+            return emit_conversion(node->ir_node, src_node, vleft);
         }
         case ADDR_EXPR: {
             int fixed = emit_fixed_address(node->ir_node);
@@ -4519,78 +4551,7 @@ private:
         case NON_LVALUE_EXPR: {
             anode src = ANODE_OPERAND(expr, 0);
             int va = emit_direct(src);
-            bool src_fp = is_float_expr(src);
-            bool dst_fp = is_float_expr(expr);
-            // Fallback: if src has no type info, check the emitted instruction
-            if (!src_fp && va >= 0) {
-                for (int j = (int)mf_->insns.size() - 1; j >= 0; j--) {
-                    if (mf_->insns[j].vd == va) {
-                        if (mf_->insns[j].is_fp) src_fp = true;
-                        break;
-                    }
-                }
-            }
-            if (src_fp == dst_fp) {
-                if (src_fp && dst_fp) {
-                    bool src_d = is_double_expr(src);
-                    bool dst_d = is_double_expr(expr);
-                    if (src_d != dst_d) {
-                        int vd = mf_->new_vreg();
-                        MInsn insn;
-                        insn.op = MOP_F2F;
-                        insn.vd = vd;
-                        insn.vs[0] = va;
-                        insn.is_fp = true;
-                        insn.is_double = dst_d;
-                        mf_->emit(insn);
-                        return vd;
-                    }
-                }
-                if (!src_fp && !dst_fp && expr->type) {
-                    int dst_sz = expr->type->size();
-                    int src_sz = 4;
-                    if (src && src->type)
-                        src_sz = src->type->size();
-                    if (dst_sz != src_sz && (dst_sz == 1 || dst_sz == 2 || dst_sz == 4 || dst_sz == 8)) {
-                        int vd = mf_->new_vreg();
-                        MInsn insn;
-                        insn.op = MOP_MOV_REG;
-                        insn.vd = vd;
-                        insn.vs[0] = va;
-                        insn.op_size = dst_sz;
-                        insn.src_size = src_sz;
-                        if (dst_sz < src_sz)
-                            insn.is_unsigned = is_type_unsigned(expr);
-                        else
-                            insn.is_unsigned = (src && src->type) ? is_type_unsigned(src) : is_type_unsigned(expr);
-                        mf_->emit(insn);
-                        return vd;
-                    }
-                }
-                return va;
-            }
-            if (!src_fp && dst_fp) {
-                int vd = mf_->new_vreg();
-                MInsn insn;
-                insn.op = MOP_I2F;
-                insn.vd = vd;
-                insn.vs[0] = va;
-                insn.is_fp = true;
-                insn.is_double = is_double_expr(expr);
-                mf_->emit(insn);
-                return vd;
-            }
-            if (src_fp && !dst_fp) {
-                int vd = mf_->new_vreg();
-                MInsn insn;
-                insn.op = MOP_F2I;
-                insn.vd = vd;
-                insn.vs[0] = va;
-                insn.is_double = is_double_expr(src);
-                mf_->emit(insn);
-                return vd;
-            }
-            return va;
+            return emit_conversion(expr, src, va);
         }
         case ADDR_EXPR: {
             // &x — compute address of variable (lea)

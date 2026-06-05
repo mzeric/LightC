@@ -311,6 +311,12 @@ static bool machine_value_is_unsigned(const MInsn &insn) {
     return insn.is_unsigned;
 }
 
+static bool machine_source_is_unsigned(const MInsn &insn) {
+    if (insn.source_type.valid())
+        return insn.source_type.is_unsigned;
+    return insn.is_unsigned;
+}
+
 static const char* sse_move_mnemonic(const MInsn &insn) {
     if (machine_value_size(insn, machine_value_is_double(insn) ? 8 : 4) == 8 &&
         !machine_value_is_double(insn))
@@ -597,10 +603,11 @@ void emit_final_assembly(MachineFunction &mf, MFRegisterAllocator *ra, TargetABI
                 } else {
                     // Regular move
                     int src_size = machine_source_size(insn);
+                    bool source_unsigned = machine_source_is_unsigned(insn);
                     if (src_size > 0 && src_size < sz) {
                         // Widening conversion (e.g., char→short, int→long)
                         int dreg = insn.pd >= 0 ? insn.pd : 0;
-                        if (insn.is_unsigned && src_size == 4 && sz == 8) {
+                        if (source_unsigned && src_size == 4 && sz == 8) {
                             // unsigned int→long: movl %eax, %eax auto-zero-extends to %rax
                             if (insn.vs[0] >= 0 && ra->is_spilled(insn.vs[0])) {
                                 printf("    movl %d(%%rbp), %s\n",
@@ -616,7 +623,7 @@ void emit_final_assembly(MachineFunction &mf, MFRegisterAllocator *ra, TargetABI
                             int ext_sz = (sz < 4) ? 4 : sz;
                             const char* dst_ext = preg_name_by_size(dreg, ext_sz);
                             if (insn.vs[0] >= 0 && ra->is_spilled(insn.vs[0])) {
-                                const char *ext = insn.is_unsigned
+                                const char *ext = source_unsigned
                                     ? movzx_mnemonic(src_size, ext_sz)
                                     : movsx_mnemonic(src_size, ext_sz);
                                 printf("    %s %d(%%rbp), %s\n", ext,
@@ -624,7 +631,7 @@ void emit_final_assembly(MachineFunction &mf, MFRegisterAllocator *ra, TargetABI
                                        dst_ext);
                             } else {
                                 int sreg = insn.ps[0] >= 0 ? insn.ps[0] : 0;
-                                const char *ext = insn.is_unsigned
+                                const char *ext = source_unsigned
                                     ? movzx_mnemonic(src_size, ext_sz)
                                     : movsx_mnemonic(src_size, ext_sz);
                                 printf("    %s %s, %s\n", ext,
@@ -637,7 +644,7 @@ void emit_final_assembly(MachineFunction &mf, MFRegisterAllocator *ra, TargetABI
                                    spill_offset(ra->get_spill_slot(insn.vd), var_stack));
                         }
                     } else if (sz <= 2) {
-                        const char* ext_mn = insn.is_unsigned ? movzx_mnemonic(sz, 4) : movsx_mnemonic(sz, 4);
+                        const char* ext_mn = source_unsigned ? movzx_mnemonic(sz, 4) : movsx_mnemonic(sz, 4);
                         const char* src_narrow = preg_name_by_size(insn.ps[0] >= 0 ? insn.ps[0] : 0, sz);
                         const char* dst32 = preg_name_by_size(insn.pd >= 0 ? insn.pd : 0, 4);
                         if (insn.vs[0] >= 0 && ra->is_spilled(insn.vs[0])) {

@@ -298,6 +298,10 @@ public:
     // Type queries
     static bool types_equal(const Type *a, const Type *b);
     static bool is_convertible(const Type *from, const Type *to);
+    static bool is_scalar_convertible(const Type *from, const Type *to);
+    static bool is_assignment_convertible(const Type *from, const Type *to);
+    static bool is_return_convertible(const Type *from, const Type *to);
+    static bool is_argument_convertible(const Type *from, const Type *to);
     const Type* usual_arithmetic_conversion(const Type *a, const Type *b) const;
     const Type* integer_promotion(const Type *t) const;
 

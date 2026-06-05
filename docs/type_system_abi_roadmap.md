@@ -8,7 +8,7 @@ Baseline: `8dd52a51`
 
 Make C type semantics explicit in the frontend, preserve those semantics through lowering, and make the backend execute typed ABI plans instead of re-inferring C conversions from AST fragments.
 
-## Current Problems
+## Baseline Problems
 
 1. `_Bool` is represented as `IntegerType(1, false)`, so `Type::size()` reports zero bytes. This can break layout, arrays, loads, stores, and ABI classification.
 2. Implicit conversion rules are duplicated across `semantic.cc`, `lower.cc`, `codegen_burg.cc`, and `emit_final.cc`.
@@ -183,6 +183,13 @@ Work:
 - Split broad `TypeContext::is_convertible` into context-specific APIs.
 - Run focused tests, existing regression scripts, and a bounded csmith sample before any long full run.
 
+Status:
+- Shared conversion emission now covers both DAG and direct fallback paths in the backend.
+- Backend arithmetic signedness selection now asks the canonical type system for the common arithmetic type, preserving only expression-specific bitfield promotion handling locally.
+- `TypeContext` now exposes context-specific conversion predicates for scalar, assignment, return, and argument contexts; `TypeRules` consumes those APIs instead of the broad compatibility predicate.
+- csmith safe helper lowering remains in the backend because it implements helper operation semantics; it is no longer treated as parameter-repair fallback.
+- The old direct emitter remains only as a matcher coverage fallback, not as a separate call/conversion implementation strategy.
+
 Commit point:
 - Commit cleanup only after focused verification passes.
 
@@ -201,3 +208,7 @@ Commit point:
 - 2026-06-05: P6 started: `MachineValueType` metadata and `MachineValueTypeManager` now provide structured MIR value types while synchronizing existing legacy fields. Direct MEM_REF load/store and shared call-result capture now use the manager. The Makefile also now gives C++ objects explicit public-header dependencies; without this, changing `machine_insn.h` left stale objects with mismatched `MInsn` layout and caused heap corruption during incremental builds.
 - 2026-06-05: P6 progressed: final assembly emission now consults `MachineValueType` for core MOV, LOAD/STORE, indirect LOAD/STORE, global LOAD/STORE, pointer propagation, and SSE move selection, with legacy fields kept as fallback. This makes the backend able to consume structured MIR types incrementally instead of requiring an all-at-once migration.
 - 2026-06-05: P6 progressed again: `MachineFunction` now tracks value types per vreg when typed instructions are emitted, and final pointer propagation seeds from that vreg type table. New typed MIR producers can therefore feed both instruction-local emission and cross-instruction pointer/value tracking.
+- 2026-06-05: P7 progressed: DAG and direct `CONVERT_EXPR` emission now share one typed conversion helper, which records both destination `MachineValueType` and source type metadata. A regression during this refactor exposed why source and destination signedness must remain distinct: `uint8_t -> int` must choose zero-extension from the source type even though the destination type is signed. Final emission now uses `source_type` for widening conversion signedness.
+- 2026-06-05: P7 progressed again: backend comparison/division signedness now derives from `TypeContext::usual_arithmetic_conversion()` through a small expression-aware wrapper that handles bitfield promotion before calling the canonical type rule. This removes the previous hand-coded same-size/mixed-signedness decision tree from `codegen_burg.cc`.
+- 2026-06-05: P7 progressed again: broad `TypeContext::is_convertible()` has been split into scalar, assignment, return, and argument conversion predicates. The old API remains as an assignment-compatible wrapper for existing callers/tests, while `TypeRules` now consumes the context-specific predicates.
+- 2026-06-05: P7 verification passed: `make`, `make test`, `bash test/run_tests.sh`, focused csmith/helper/float/ABI scripts, a visible 20-seed level-3 csmith batch (`19/19` LightC-testable seeds passed, `1` GCC/csmith oracle reject), and a final 3-seed mini csmith smoke all completed without LightC failures.

@@ -417,18 +417,12 @@ bool TypeContext::types_equal(const Type *a, const Type *b) {
     return false;
 }
 
-bool TypeContext::is_convertible(const Type *from, const Type *to) {
+bool TypeContext::is_scalar_convertible(const Type *from, const Type *to) {
+    if (!from || !to) return false;
     if (types_equal(from, to)) return true;
 
-    // Integer promotions
-    if (from->is_integer() && to->is_integer()) return true;
-
-    // Float <-> int conversion
-    if ((from->is_integer() && to->is_float()) ||
-        (from->is_float() && to->is_integer())) return true;
-
-    // Float <-> float (float ↔ double)
-    if (from->is_float() && to->is_float()) return true;
+    // Arithmetic conversions: integer promotions, integer <-> float, float <-> float.
+    if (from->is_arithmetic() && to->is_arithmetic()) return true;
 
     // Pointer <-> integer (implicit in C, warning in modern C++)
     if (from->is_pointer() && to->is_integer()) return true;
@@ -444,6 +438,13 @@ bool TypeContext::is_convertible(const Type *from, const Type *to) {
         return types_equal(arr->element(), ptr->pointee());
     }
 
+    return false;
+}
+
+bool TypeContext::is_assignment_convertible(const Type *from, const Type *to) {
+    if (!from || !to) return false;
+    if (is_scalar_convertible(from, to)) return true;
+
     // GCC extension: union ↔ scalar (csmith treats single-field unions as scalars)
     // Also allow same-sized struct/union ↔ struct/union
     if (from->is_aggregate() && to->is_scalar() && from->is_union()) return true;
@@ -455,6 +456,18 @@ bool TypeContext::is_convertible(const Type *from, const Type *to) {
     }
 
     return false;
+}
+
+bool TypeContext::is_return_convertible(const Type *from, const Type *to) {
+    return is_assignment_convertible(from, to);
+}
+
+bool TypeContext::is_argument_convertible(const Type *from, const Type *to) {
+    return is_assignment_convertible(from, to);
+}
+
+bool TypeContext::is_convertible(const Type *from, const Type *to) {
+    return is_assignment_convertible(from, to);
 }
 
 const Type* TypeContext::integer_promotion(const Type *t) const {

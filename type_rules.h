@@ -27,7 +27,8 @@ private:
     TypeContext *ctx_;
 
     ConversionPlan conversion_to(const Type *source,
-                                 const Type *target) const;
+                                 const Type *target,
+                                 bool is_valid) const;
 };
 
 } // namespace lightc

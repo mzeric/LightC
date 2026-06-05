@@ -450,6 +450,19 @@ TEST(convertible_same) {
     ASSERT_TRUE(TypeContext::is_convertible(ctx.int_ty, ctx.int_ty));
 }
 
+TEST(context_specific_convertible) {
+    auto *pv = ctx.get_pointer_type(ctx.void_ty);
+    auto *pi = ctx.get_pointer_type(ctx.int_ty);
+    auto *arr = ctx.get_array_type(ctx.int_ty, 4);
+
+    ASSERT_TRUE(TypeContext::is_scalar_convertible(ctx.char_ty, ctx.int_ty));
+    ASSERT_TRUE(TypeContext::is_scalar_convertible(pi, pv));
+    ASSERT_TRUE(TypeContext::is_assignment_convertible(arr, pi));
+    ASSERT_TRUE(TypeContext::is_return_convertible(ctx.int_ty, ctx.long_ty));
+    ASSERT_TRUE(TypeContext::is_argument_convertible(ctx.float_ty, ctx.double_ty));
+    ASSERT_FALSE(TypeContext::is_scalar_convertible(ctx.void_ty, ctx.int_ty));
+}
+
 // ── Integer promotion ──────────────────────────────────────────────
 
 TEST(integer_promotion) {
