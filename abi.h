@@ -16,7 +16,7 @@ struct ArgLoc {
         NONE,       // not assigned (void return)
         REG_GP,     // general-purpose register (index = physical reg id)
         REG_SSE,    // SSE/XMM register (index = physical reg id)
-        REG_MIXED,  // aggregate split across GP/SSE registers by eightbyte
+        REG_MIXED,  // aggregate split across register classes by eightbyte
         STACK,      // stack slot (index = 8-byte word offset from sp)
         HIDDEN_PTR  // hidden pointer arg for large return values
     };

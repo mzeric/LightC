@@ -718,13 +718,39 @@ private:
         return vr;
     }
 
-    void capture_sse_aggregate_return(int dest_off, bool is_double) {
+    void emit_sse_aggregate_return_load(const AggregateAddr &src, int offset,
+                                        bool is_double, int physical_reg) {
+        MInsn load;
+        load.vd = -1;
+        load.abi_reg = ABI_RETURN_SSE;
+        load.abi_index = physical_reg;
+        load.is_fp = true;
+        load.is_double = is_double;
+        if (src.kind == AggregateAddr::STACK) {
+            load.op = MOP_FLOAD;
+            load.fp_offset = src.fp_offset + src.byte_offset + offset;
+        } else if (src.kind == AggregateAddr::GLOBAL) {
+            load.op = MOP_FLOAD_GLOBAL;
+            load.label = src.label ? src.label : "unknown";
+            load.fp_offset = src.byte_offset + offset;
+        } else {
+            load.op = MOP_FLOAD_IND;
+            load.vs[0] = src.base_vreg;
+            load.imm = src.byte_offset + offset;
+        }
+        mf_->emit(load);
+    }
+
+    void capture_sse_aggregate_return(int dest_off, bool is_double, int physical_reg = -1) {
         int vr = mf_->new_vreg();
         MInsn mov_ret;
         mov_ret.op = MOP_FMOV_REG;
         mov_ret.vd = vr;
         mov_ret.vs[0] = -1;
         mov_ret.abi_reg = ABI_RETURN_SSE;
+        mov_ret.abi_index = physical_reg >= 0
+            ? physical_reg
+            : (abi_ ? abi_->return_sse_reg() : 14);
         mov_ret.is_fp = true;
         mov_ret.is_double = is_double;
         mf_->emit(mov_ret);
@@ -748,7 +774,7 @@ private:
             if (chunk > 8) chunk = 8;
 
             if (loc.classes[i] == ArgLoc::CLASS_SSE) {
-                capture_sse_aggregate_return(dest_off + off, loc.reg_is_double[i]);
+                capture_sse_aggregate_return(dest_off + off, loc.reg_is_double[i], loc.regs[i]);
             } else {
                 int vr = mf_->new_vreg();
                 MInsn mov_ret;
@@ -2672,16 +2698,9 @@ private:
                     if (chunk > 8) chunk = 8;
 
                     if (ret_loc.classes[i] == ArgLoc::CLASS_SSE) {
-                        int vr = emit_sse_aggregate_load(src, off, ret_loc.reg_is_double[i]);
-                        MInsn mov_ret;
-                        mov_ret.op = MOP_FMOV_REG;
-                        mov_ret.vd = mf_->new_vreg();
-                        mov_ret.vs[0] = vr;
-                        mov_ret.abi_reg = ABI_RETURN_SSE;
-                        mov_ret.abi_index = ret_loc.regs[i];
-                        mov_ret.is_fp = true;
-                        mov_ret.is_double = ret_loc.reg_is_double[i];
-                        mf_->emit(mov_ret);
+                        emit_sse_aggregate_return_load(src, off,
+                                                       ret_loc.reg_is_double[i],
+                                                       ret_loc.regs[i]);
                     } else {
                         int vr = mf_->new_vreg();
                         emit_aggregate_load(src, off, chunk, vr);
@@ -2769,15 +2788,7 @@ private:
             } else if (retval && ret_loc.kind == ArgLoc::REG_SSE &&
                        mf_->func_ret_type && mf_->func_ret_type->is_aggregate()) {
                 AggregateAddr src = aggregate_addr_for_arg(retval);
-                int vr = emit_sse_aggregate_load(src, 0, ret_loc.is_double);
-                MInsn mov_ret;
-                mov_ret.op = MOP_FMOV_REG;
-                mov_ret.vd = mf_->new_vreg();
-                mov_ret.vs[0] = vr;
-                mov_ret.abi_reg = ABI_RETURN_SSE;
-                mov_ret.is_fp = true;
-                mov_ret.is_double = ret_loc.is_double;
-                mf_->emit(mov_ret);
+                emit_sse_aggregate_return_load(src, 0, ret_loc.is_double, ret_loc.index);
             } else if (retval) {
                 // Normal scalar return (integer, pointer, single-register, float)
                 int vr = emit_expr(retval);
@@ -4149,7 +4160,7 @@ private:
                     dest_off = locs_.alloc(sentinel);
                 }
 
-                capture_sse_aggregate_return(dest_off, ret_loc.is_double);
+                capture_sse_aggregate_return(dest_off, ret_loc.is_double, ret_loc.index);
 
                 int vd = mf_->new_vreg();
                 MInsn load;
@@ -4729,7 +4740,7 @@ private:
                     dest_off = locs_.alloc(sentinel);
                 }
 
-                capture_sse_aggregate_return(dest_off, ret_loc.is_double);
+                capture_sse_aggregate_return(dest_off, ret_loc.is_double, ret_loc.index);
 
                 int vd = mf_->new_vreg();
                 MInsn load;

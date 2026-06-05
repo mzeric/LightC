@@ -2103,21 +2103,28 @@ void emit_final_assembly(MachineFunction &mf, MFRegisterAllocator *ra, TargetABI
                                spill_offset(ra->get_spill_slot(insn.vd), var_stack));
                     }
                 } else if (insn.abi_reg == ABI_RETURN_SSE) {
+                    int abi_xmm_index = is_xmm_reg(insn.abi_index) ? insn.abi_index : 14;
+                    const char* abi_xmm = xmm_name(abi_xmm_index);
                     if (insn.vs[0] >= 0) {
-                        // Return: move source into %xmm0
+                        // Return: move source into the ABI SSE return register.
                         if (ra->is_spilled(insn.vs[0])) {
-                            printf("    %s %d(%%rbp), %%xmm0\n", mn,
-                                   spill_offset(ra->get_spill_slot(insn.vs[0]), var_stack));
-                        } else if (insn.ps[0] >= 0 && insn.ps[0] != 14) {
-                            printf("    %s %s, %%xmm0\n", mn, xmm_name(insn.ps[0]));
+                            printf("    %s %d(%%rbp), %s\n", mn,
+                                   spill_offset(ra->get_spill_slot(insn.vs[0]), var_stack),
+                                   abi_xmm);
+                        } else if (insn.ps[0] >= 0 && insn.ps[0] != abi_xmm_index) {
+                            printf("    %s %s, %s\n", mn, xmm_name(insn.ps[0]), abi_xmm);
                         }
                     } else {
-                        // Capture return: move %xmm0 to assigned register
-                        const char* dst = xmm_name(insn.pd >= 0 ? insn.pd : 14);
-                        if (insn.pd >= 0 && insn.pd != 14)
-                            printf("    %s %%xmm0, %s\n", mn, dst);
+                        // Capture return: move the ABI SSE return register to assigned register.
+                        const char* store_src = abi_xmm;
+                        if (insn.pd >= 0) {
+                            const char* dst = xmm_name(insn.pd);
+                            if (insn.pd != abi_xmm_index)
+                                printf("    %s %s, %s\n", mn, abi_xmm, dst);
+                            store_src = dst;
+                        }
                         if (insn.vd >= 0 && ra->is_spilled(insn.vd)) {
-                            printf("    %s %s, %d(%%rbp)\n", mn, dst,
+                            printf("    %s %s, %d(%%rbp)\n", mn, store_src,
                                    spill_offset(ra->get_spill_slot(insn.vd), var_stack));
                         }
                     }
@@ -2288,7 +2295,9 @@ void emit_final_assembly(MachineFunction &mf, MFRegisterAllocator *ra, TargetABI
             }
 
             case MOP_FLOAD: {
-                const char *dst = xmm_name(insn.pd >= 0 ? insn.pd : 14);
+                const char *dst = insn.abi_reg == ABI_RETURN_SSE
+                    ? xmm_name(is_xmm_reg(insn.abi_index) ? insn.abi_index : 14)
+                    : xmm_name(insn.pd >= 0 ? insn.pd : 14);
                 const char *mn = insn.is_double ? "movsd" : "movss";
                 printf("    %s %d(%%rbp), %s\n", mn, insn.fp_offset, dst);
                 if (insn.vd >= 0 && ra->is_spilled(insn.vd)) {
@@ -2310,7 +2319,9 @@ void emit_final_assembly(MachineFunction &mf, MFRegisterAllocator *ra, TargetABI
             }
 
             case MOP_FLOAD_GLOBAL: {
-                const char *dst = xmm_name(insn.pd >= 0 ? insn.pd : 14);
+                const char *dst = insn.abi_reg == ABI_RETURN_SSE
+                    ? xmm_name(is_xmm_reg(insn.abi_index) ? insn.abi_index : 14)
+                    : xmm_name(insn.pd >= 0 ? insn.pd : 14);
                 const char *mn = insn.is_double ? "movsd" : "movss";
                 const char *name = insn.label ? insn.label : "unknown";
                 int goff = (int)insn.fp_offset;
@@ -2441,13 +2452,18 @@ void emit_final_assembly(MachineFunction &mf, MFRegisterAllocator *ra, TargetABI
 
             case MOP_FLOAD_IND: {
                 const char *base = preg_name_64(insn.ps[0] >= 0 ? insn.ps[0] : 0);
-                const char *dst = xmm_name(insn.pd >= 0 ? insn.pd : 14);
+                const char *dst = insn.abi_reg == ABI_RETURN_SSE
+                    ? xmm_name(is_xmm_reg(insn.abi_index) ? insn.abi_index : 14)
+                    : xmm_name(insn.pd >= 0 ? insn.pd : 14);
                 const char *mn = insn.is_double ? "movsd" : "movss";
                 if (insn.vs[0] >= 0 && ra->is_spilled(insn.vs[0])) {
                     printf("    movq %d(%%rbp), %s\n",
                            spill_offset(ra->get_spill_slot(insn.vs[0]), var_stack), base);
                 }
-                printf("    %s (%s), %s\n", mn, base, dst);
+                if (insn.imm != 0)
+                    printf("    %s %ld(%s), %s\n", mn, (long)insn.imm, base, dst);
+                else
+                    printf("    %s (%s), %s\n", mn, base, dst);
                 if (insn.vd >= 0 && ra->is_spilled(insn.vd)) {
                     printf("    %s %s, %d(%%rbp)\n", mn, dst,
                            spill_offset(ra->get_spill_slot(insn.vd), var_stack));
@@ -2468,7 +2484,10 @@ void emit_final_assembly(MachineFunction &mf, MFRegisterAllocator *ra, TargetABI
                            spill_offset(ra->get_spill_slot(insn.vs[1]), var_stack));
                     val = "%xmm15";
                 }
-                printf("    %s %s, (%s)\n", mn, val, base);
+                if (insn.imm != 0)
+                    printf("    %s %s, %ld(%s)\n", mn, val, (long)insn.imm, base);
+                else
+                    printf("    %s %s, (%s)\n", mn, val, base);
                 break;
             }
 

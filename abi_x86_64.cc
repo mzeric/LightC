@@ -49,6 +49,7 @@ static bool classify_simple_aggregate(const lightc::Type *type,
         classes[i] = ArgLoc::CLASS_NONE;
         reg_is_double[i] = false;
     }
+    int sse_field_count[8] = {0, 0, 0, 0, 0, 0, 0, 0};
 
     for (const lightc::FieldDecl &field : st->fields()) {
         if (!field.type || field.bit_width >= 0)
@@ -65,9 +66,13 @@ static bool classify_simple_aggregate(const lightc::Type *type,
             return false;
 
         if (field.type->is_float()) {
+            if (classes[start] == ArgLoc::CLASS_SSE && sse_field_count[start] > 0)
+                return false;
             merge_eightbyte_class(classes[start], ArgLoc::CLASS_SSE);
-            if (classes[start] == ArgLoc::CLASS_SSE)
+            if (classes[start] == ArgLoc::CLASS_SSE) {
+                sse_field_count[start]++;
                 reg_is_double[start] = field.type->size() == 8;
+            }
         } else if (field.type->is_integer() || field.type->is_pointer()) {
             merge_eightbyte_class(classes[start], ArgLoc::CLASS_INTEGER);
             reg_is_double[start] = false;
@@ -83,8 +88,8 @@ static bool classify_simple_aggregate(const lightc::Type *type,
     return true;
 }
 
-static bool has_mixed_classes(const ArgLoc::RegClass classes[8], int num_eightbytes,
-                              int &gp_needed, int &sse_needed) {
+static void count_register_classes(const ArgLoc::RegClass classes[8], int num_eightbytes,
+                                   int &gp_needed, int &sse_needed) {
     gp_needed = 0;
     sse_needed = 0;
     for (int i = 0; i < num_eightbytes; i++) {
@@ -93,7 +98,6 @@ static bool has_mixed_classes(const ArgLoc::RegClass classes[8], int num_eightby
         else
             gp_needed++;
     }
-    return gp_needed > 0 && sse_needed > 0;
 }
 
 // ── Factory ─────────────────────────────────────────────────────────
@@ -183,8 +187,10 @@ ArgLoc X86_64ABI::assign_arg(ABICumulative &cum, const lightc::Type *type) const
         int num_eb_classified = 0;
         int gp_needed = 0;
         int sse_needed = 0;
-        if (classify_simple_aggregate(type, classes, reg_is_double, num_eb_classified) &&
-            has_mixed_classes(classes, num_eb_classified, gp_needed, sse_needed)) {
+        if (classify_simple_aggregate(type, classes, reg_is_double, num_eb_classified)) {
+            count_register_classes(classes, num_eb_classified, gp_needed, sse_needed);
+        }
+        if (sse_needed > 0) {
             if (cum.gp_used + gp_needed <= max_gp && cum.sse_used + sse_needed <= max_sse) {
                 loc.kind = ArgLoc::REG_MIXED;
                 loc.num_regs = num_eb_classified;
@@ -285,8 +291,10 @@ ArgLoc X86_64ABI::assign_return(const lightc::Type *type) const {
         int num_eb_classified = 0;
         int gp_needed = 0;
         int sse_needed = 0;
-        if (classify_simple_aggregate(type, classes, reg_is_double, num_eb_classified) &&
-            has_mixed_classes(classes, num_eb_classified, gp_needed, sse_needed)) {
+        if (classify_simple_aggregate(type, classes, reg_is_double, num_eb_classified)) {
+            count_register_classes(classes, num_eb_classified, gp_needed, sse_needed);
+        }
+        if (sse_needed > 0) {
             loc.kind = ArgLoc::REG_MIXED;
             loc.num_regs = num_eb_classified;
             int gp_cursor = 0;
