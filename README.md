@@ -1,3 +1,10 @@
+
+时隔十多年，我又想起这个 compiler。本着怀旧的心态，用 AI 重新试了一遍：花了 2 天打通汇编代码生成，又花了 2 周把 csmith 测试集一路补到可跑可验。回头看，代码和人都已隔着一段岁月，时光荏苒。
+
+LightC 是一个面向 C99 规范的教学/实验编译器，前端采用手写 lexer/parser 与 GCC 风格 AST 节点，语义阶段维护符号、类型、声明和常量信息；中端将 AST 降为 IR/CFG，构建 SSA、liveness 与寄存器分配；后端通过 BURG/DAG 选择指令，生成 x86-64 汇编。当前重点覆盖整数、指针、数组、结构体/联合、bitfield、函数调用 ABI、聚合传参返回、浮点基础运算、csmith safe helper 与部分 GCC builtin，并通过小测试和 csmith 随机用例验证正确性。
+
+# 以下是旧的Readme
+
 # 一个简易的C语言编译器
 
 ightC is a ANSI C compiler. implement with modern retargetable design
