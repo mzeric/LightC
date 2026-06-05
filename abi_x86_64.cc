@@ -21,6 +21,81 @@ static const lightc::FloatType *single_sse_field_aggregate(const lightc::Type *t
     return static_cast<const lightc::FloatType*>(field.type);
 }
 
+static void merge_eightbyte_class(ArgLoc::RegClass &dst,
+                                  ArgLoc::RegClass src) {
+    if (dst == ArgLoc::CLASS_NONE) {
+        dst = src;
+    } else if (dst != src) {
+        dst = ArgLoc::CLASS_INTEGER;
+    }
+}
+
+static bool classify_simple_aggregate(const lightc::Type *type,
+                                      ArgLoc::RegClass classes[8],
+                                      bool reg_is_double[8],
+                                      int &num_eightbytes) {
+    if (!type || !type->is_aggregate())
+        return false;
+    int sz = type->size();
+    if (sz <= 0 || sz > 16)
+        return false;
+    num_eightbytes = (sz + 7) / 8;
+
+    auto *st = static_cast<const lightc::StructType*>(type);
+    if (st->is_union())
+        return false;
+
+    for (int i = 0; i < 8; i++) {
+        classes[i] = ArgLoc::CLASS_NONE;
+        reg_is_double[i] = false;
+    }
+
+    for (const lightc::FieldDecl &field : st->fields()) {
+        if (!field.type || field.bit_width >= 0)
+            return false;
+        if (field.type->is_aggregate() || field.type->is_array())
+            return false;
+
+        int field_size = field.type->size();
+        if (field_size <= 0)
+            return false;
+        int start = field.offset / 8;
+        int end = (field.offset + field_size - 1) / 8;
+        if (start != end || start < 0 || start >= num_eightbytes)
+            return false;
+
+        if (field.type->is_float()) {
+            merge_eightbyte_class(classes[start], ArgLoc::CLASS_SSE);
+            if (classes[start] == ArgLoc::CLASS_SSE)
+                reg_is_double[start] = field.type->size() == 8;
+        } else if (field.type->is_integer() || field.type->is_pointer()) {
+            merge_eightbyte_class(classes[start], ArgLoc::CLASS_INTEGER);
+            reg_is_double[start] = false;
+        } else {
+            return false;
+        }
+    }
+
+    for (int i = 0; i < num_eightbytes; i++) {
+        if (classes[i] == ArgLoc::CLASS_NONE)
+            classes[i] = ArgLoc::CLASS_INTEGER;
+    }
+    return true;
+}
+
+static bool has_mixed_classes(const ArgLoc::RegClass classes[8], int num_eightbytes,
+                              int &gp_needed, int &sse_needed) {
+    gp_needed = 0;
+    sse_needed = 0;
+    for (int i = 0; i < num_eightbytes; i++) {
+        if (classes[i] == ArgLoc::CLASS_SSE)
+            sse_needed++;
+        else
+            gp_needed++;
+    }
+    return gp_needed > 0 && sse_needed > 0;
+}
+
 // ── Factory ─────────────────────────────────────────────────────────
 
 TargetABI* TargetABI::create_x86_64() {
@@ -103,6 +178,37 @@ ArgLoc X86_64ABI::assign_arg(ABICumulative &cum, const lightc::Type *type) const
             return loc;
         }
 
+        ArgLoc::RegClass classes[8];
+        bool reg_is_double[8];
+        int num_eb_classified = 0;
+        int gp_needed = 0;
+        int sse_needed = 0;
+        if (classify_simple_aggregate(type, classes, reg_is_double, num_eb_classified) &&
+            has_mixed_classes(classes, num_eb_classified, gp_needed, sse_needed)) {
+            if (cum.gp_used + gp_needed <= max_gp && cum.sse_used + sse_needed <= max_sse) {
+                loc.kind = ArgLoc::REG_MIXED;
+                loc.num_regs = num_eb_classified;
+                int gp_cursor = cum.gp_used;
+                int sse_cursor = cum.sse_used;
+                for (int i = 0; i < num_eb_classified; i++) {
+                    loc.classes[i] = classes[i];
+                    loc.reg_is_double[i] = reg_is_double[i];
+                    if (classes[i] == ArgLoc::CLASS_SSE)
+                        loc.regs[i] = SSE_ARG_REGS[sse_cursor++];
+                    else
+                        loc.regs[i] = GP_ARG_REGS[gp_cursor++];
+                }
+                loc.index = loc.regs[0];
+                cum.gp_used += gp_needed;
+                cum.sse_used += sse_needed;
+            } else {
+                loc.kind = ArgLoc::STACK;
+                loc.index = cum.stack_words;
+                cum.stack_words += num_eb_classified;
+            }
+            return loc;
+        }
+
         // Check for float fields (TODO: full eightbyte classification)
         bool has_float_field = false;
         // For now: all-integer structs ≤ 16 bytes → GP registers
@@ -171,6 +277,29 @@ ArgLoc X86_64ABI::assign_return(const lightc::Type *type) const {
             loc.index = REG_XMM0;
             loc.is_fp = true;
             loc.is_double = sse_field->is_double();
+            return loc;
+        }
+
+        ArgLoc::RegClass classes[8];
+        bool reg_is_double[8];
+        int num_eb_classified = 0;
+        int gp_needed = 0;
+        int sse_needed = 0;
+        if (classify_simple_aggregate(type, classes, reg_is_double, num_eb_classified) &&
+            has_mixed_classes(classes, num_eb_classified, gp_needed, sse_needed)) {
+            loc.kind = ArgLoc::REG_MIXED;
+            loc.num_regs = num_eb_classified;
+            int gp_cursor = 0;
+            int sse_cursor = 0;
+            for (int i = 0; i < num_eb_classified; i++) {
+                loc.classes[i] = classes[i];
+                loc.reg_is_double[i] = reg_is_double[i];
+                if (classes[i] == ArgLoc::CLASS_SSE)
+                    loc.regs[i] = REG_XMM0 + sse_cursor++;
+                else
+                    loc.regs[i] = (gp_cursor++ == 0) ? REG_RAX : REG_RDX;
+            }
+            loc.index = loc.regs[0];
             return loc;
         }
 

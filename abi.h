@@ -16,13 +16,22 @@ struct ArgLoc {
         NONE,       // not assigned (void return)
         REG_GP,     // general-purpose register (index = physical reg id)
         REG_SSE,    // SSE/XMM register (index = physical reg id)
+        REG_MIXED,  // aggregate split across GP/SSE registers by eightbyte
         STACK,      // stack slot (index = 8-byte word offset from sp)
         HIDDEN_PTR  // hidden pointer arg for large return values
+    };
+    enum RegClass {
+        CLASS_NONE,
+        CLASS_INTEGER,
+        CLASS_SSE
     };
     Kind kind = NONE;
     int  index = -1;       // register id or stack word offset (first reg for multi-reg)
     int  num_regs = 1;     // number of GP registers consumed (1..8 for struct eightbytes)
     int  regs[8] = {-1, -1, -1, -1, -1, -1, -1, -1}; // physical reg ids for up to 8 eightbytes
+    RegClass classes[8] = {CLASS_NONE, CLASS_NONE, CLASS_NONE, CLASS_NONE,
+                           CLASS_NONE, CLASS_NONE, CLASS_NONE, CLASS_NONE};
+    bool reg_is_double[8] = {false, false, false, false, false, false, false, false};
     bool is_fp = false;
     bool is_double = false;
 };

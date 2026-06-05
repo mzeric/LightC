@@ -165,6 +165,44 @@ public:
                     store.is_fp = true;
                     store.is_double = loc.is_double;
                     mf_->emit(store);
+                } else if (loc.kind == ArgLoc::REG_MIXED &&
+                           val->type && val->type->is_aggregate()) {
+                    int base_off = locs_.get_offset(val);
+                    int total_sz = val->type ? val->type->size() : loc.num_regs * 8;
+                    for (int i = 0, off = 0; i < loc.num_regs && off < total_sz; i++) {
+                        int chunk = total_sz - off;
+                        if (chunk > 8) chunk = 8;
+
+                        if (loc.classes[i] == ArgLoc::CLASS_SSE) {
+                            int vreg = mf_->new_vreg();
+                            MInsn mov;
+                            mov.op = MOP_FMOV_REG;
+                            mov.vd = vreg;
+                            mov.vs[0] = -1;
+                            mov.is_fp = true;
+                            mov.is_double = loc.reg_is_double[i];
+                            mov.abi_reg = ABI_SSE_ARG;
+                            mov.abi_index = loc.regs[i];
+                            mf_->emit(mov);
+
+                            MInsn store;
+                            store.op = MOP_FSTORE;
+                            store.vs[0] = vreg;
+                            store.fp_offset = base_off + off;
+                            store.is_fp = true;
+                            store.is_double = loc.reg_is_double[i];
+                            mf_->emit(store);
+                        } else {
+                            MInsn store;
+                            store.op = MOP_STORE_AGGREGATE_ARG;
+                            store.fp_offset = base_off + off;
+                            store.abi_index = loc.regs[i];
+                            store.op_size = chunk;
+                            mf_->emit(store);
+                        }
+
+                        off += chunk;
+                    }
                 } else if (loc.kind == ArgLoc::REG_GP) {
                     bool is_agg = val->type && val->type->is_aggregate();
                     if (is_agg && loc.num_regs > 0) {
@@ -623,7 +661,42 @@ private:
         return stack_addr(locs_.get_offset(base_var));
     }
 
-    int emit_sse_aggregate_load(const AggregateAddr &src, bool is_double) {
+    int materialize_aggregate_arg_stack(anode arg, const lightc::Type *arg_type,
+                                        const char *prefix) {
+        int arg_sz = arg_type ? arg_type->size() : 16;
+        AggregateAddr src;
+        if (anode_code(arg) == CALL_EXPR) {
+            static int call_tmp_counter = 0;
+            char tmp_buf[64];
+            snprintf(tmp_buf, sizeof(tmp_buf), "%s_call_%d__",
+                     prefix ? prefix : "__agg_arg", call_tmp_counter++);
+            anode sentinel = (anode)new anode_identifier(tmp_buf);
+            sentinel->type = arg_type;
+            int tmp_off = locs_.alloc(sentinel);
+            int saved_dest = struct_ret_dest_;
+            struct_ret_dest_ = tmp_off;
+            emit_expr(arg);
+            struct_ret_dest_ = saved_dest;
+            src = stack_addr(tmp_off);
+        } else {
+            src = aggregate_addr_for_arg(arg);
+        }
+
+        if (src.kind == AggregateAddr::STACK)
+            return src.fp_offset;
+
+        static int tmp_counter = 0;
+        char tmp_buf[64];
+        snprintf(tmp_buf, sizeof(tmp_buf), "%s_tmp_%d__",
+                 prefix ? prefix : "__agg_arg", tmp_counter++);
+        anode sentinel = (anode)new anode_identifier(tmp_buf);
+        sentinel->type = arg_type;
+        int tmp_off = locs_.alloc(sentinel);
+        emit_aggregate_copy(stack_addr(tmp_off), src, arg_sz);
+        return tmp_off;
+    }
+
+    int emit_sse_aggregate_load(const AggregateAddr &src, int offset, bool is_double) {
         int vr = mf_->new_vreg();
         MInsn load;
         load.vd = vr;
@@ -631,15 +704,15 @@ private:
         load.is_double = is_double;
         if (src.kind == AggregateAddr::STACK) {
             load.op = MOP_FLOAD;
-            load.fp_offset = src.fp_offset + src.byte_offset;
+            load.fp_offset = src.fp_offset + src.byte_offset + offset;
         } else if (src.kind == AggregateAddr::GLOBAL) {
             load.op = MOP_FLOAD_GLOBAL;
             load.label = src.label ? src.label : "unknown";
-            load.fp_offset = src.byte_offset;
+            load.fp_offset = src.byte_offset + offset;
         } else {
             load.op = MOP_FLOAD_IND;
             load.vs[0] = src.base_vreg;
-            load.imm = src.byte_offset;
+            load.imm = src.byte_offset + offset;
         }
         mf_->emit(load);
         return vr;
@@ -663,6 +736,42 @@ private:
         store.is_fp = true;
         store.is_double = is_double;
         mf_->emit(store);
+    }
+
+    int return_gp_abi_index(int physical_reg) const {
+        return physical_reg == 3 ? 1 : 0;  // 3 = %rdx, otherwise %rax
+    }
+
+    void capture_mixed_aggregate_return(int dest_off, const ArgLoc &loc, int total_size) {
+        for (int i = 0, off = 0; i < loc.num_regs && off < total_size; i++) {
+            int chunk = total_size - off;
+            if (chunk > 8) chunk = 8;
+
+            if (loc.classes[i] == ArgLoc::CLASS_SSE) {
+                capture_sse_aggregate_return(dest_off + off, loc.reg_is_double[i]);
+            } else {
+                int vr = mf_->new_vreg();
+                MInsn mov_ret;
+                mov_ret.op = MOP_MOV_REG;
+                mov_ret.vd = vr;
+                mov_ret.vs[0] = -1;
+                mov_ret.abi_reg = ABI_RETURN_GP;
+                mov_ret.abi_index = return_gp_abi_index(loc.regs[i]);
+                mov_ret.op_size = chunk;
+                mov_ret.ptr_sz = (chunk == 8);
+                mf_->emit(mov_ret);
+
+                MInsn store;
+                store.op = MOP_STORE;
+                store.vs[0] = vr;
+                store.fp_offset = dest_off + off;
+                store.op_size = chunk;
+                store.ptr_sz = (chunk == 8);
+                mf_->emit(store);
+            }
+
+            off += chunk;
+        }
     }
 
     int emit_csmith_safe_unsigned_call(const char *fn_name, anode args) {
@@ -1753,6 +1862,52 @@ private:
                     reg_args.push_back(ra);
                     off += chunk;
                 }
+            } else if (is_agg && loc.kind == ArgLoc::REG_MIXED) {
+                int arg_sz = arg_type ? arg_type->size() : loc.num_regs * 8;
+                int src_stack_off = materialize_aggregate_arg_stack(
+                    arg, arg_type, "__mixed_agg_arg");
+
+                for (int i = 0, off = 0; i < loc.num_regs && off < arg_sz; i++) {
+                    int chunk = arg_sz - off;
+                    if (chunk > 8) chunk = 8;
+
+                    if (loc.classes[i] == ArgLoc::CLASS_SSE) {
+                        int vr = mf_->new_vreg();
+                        MInsn load;
+                        load.op = MOP_FLOAD;
+                        load.vd = vr;
+                        load.fp_offset = src_stack_off + off;
+                        load.is_fp = true;
+                        load.is_double = loc.reg_is_double[i];
+                        mf_->emit(load);
+
+                        RegArg ra;
+                        ra.vreg = vr;
+                        ra.reg_index = loc.regs[i];
+                        ra.op_size = 0;
+                        ra.is_unsigned = false;
+                        ra.ptr_sz = false;
+                        ra.is_sse = true;
+                        ra.is_double = loc.reg_is_double[i];
+                        ra.is_aggregate = false;
+                        ra.fp_offset = 0;
+                        reg_args.push_back(ra);
+                    } else {
+                        RegArg ra;
+                        ra.vreg = -1;
+                        ra.reg_index = loc.regs[i];
+                        ra.op_size = chunk;
+                        ra.is_unsigned = true;
+                        ra.ptr_sz = (chunk == 8);
+                        ra.is_sse = false;
+                        ra.is_double = false;
+                        ra.is_aggregate = true;
+                        ra.fp_offset = src_stack_off + off;
+                        reg_args.push_back(ra);
+                    }
+
+                    off += chunk;
+                }
             } else if (is_agg && loc.kind == ArgLoc::REG_SSE) {
                 int arg_sz = arg_type ? arg_type->size() : (loc.is_double ? 8 : 4);
                 AggregateAddr src;
@@ -2508,6 +2663,41 @@ private:
                 mov_ret.abi_reg = ABI_RETURN_GP;
                 mov_ret.ptr_sz = true;
                 mf_->emit(mov_ret);
+            } else if (retval && ret_loc.kind == ArgLoc::REG_MIXED &&
+                       mf_->func_ret_type && mf_->func_ret_type->is_aggregate()) {
+                AggregateAddr src = aggregate_addr_for_arg(retval);
+                int total_sz = mf_->func_ret_type ? mf_->func_ret_type->size() : ret_loc.num_regs * 8;
+                for (int i = 0, off = 0; i < ret_loc.num_regs && off < total_sz; i++) {
+                    int chunk = total_sz - off;
+                    if (chunk > 8) chunk = 8;
+
+                    if (ret_loc.classes[i] == ArgLoc::CLASS_SSE) {
+                        int vr = emit_sse_aggregate_load(src, off, ret_loc.reg_is_double[i]);
+                        MInsn mov_ret;
+                        mov_ret.op = MOP_FMOV_REG;
+                        mov_ret.vd = mf_->new_vreg();
+                        mov_ret.vs[0] = vr;
+                        mov_ret.abi_reg = ABI_RETURN_SSE;
+                        mov_ret.abi_index = ret_loc.regs[i];
+                        mov_ret.is_fp = true;
+                        mov_ret.is_double = ret_loc.reg_is_double[i];
+                        mf_->emit(mov_ret);
+                    } else {
+                        int vr = mf_->new_vreg();
+                        emit_aggregate_load(src, off, chunk, vr);
+                        MInsn mov_ret;
+                        mov_ret.op = MOP_MOV_REG;
+                        mov_ret.vd = mf_->new_vreg();
+                        mov_ret.vs[0] = vr;
+                        mov_ret.abi_reg = ABI_RETURN_GP;
+                        mov_ret.abi_index = return_gp_abi_index(ret_loc.regs[i]);
+                        mov_ret.op_size = chunk;
+                        mov_ret.ptr_sz = (chunk == 8);
+                        mf_->emit(mov_ret);
+                    }
+
+                    off += chunk;
+                }
             } else if (retval && ret_loc.kind == ArgLoc::REG_GP &&
                        mf_->func_ret_type && mf_->func_ret_type->is_aggregate()) {
                 // Small aggregate return: materialize bytes, then move them into %rax/%rdx.
@@ -2579,7 +2769,7 @@ private:
             } else if (retval && ret_loc.kind == ArgLoc::REG_SSE &&
                        mf_->func_ret_type && mf_->func_ret_type->is_aggregate()) {
                 AggregateAddr src = aggregate_addr_for_arg(retval);
-                int vr = emit_sse_aggregate_load(src, ret_loc.is_double);
+                int vr = emit_sse_aggregate_load(src, 0, ret_loc.is_double);
                 MInsn mov_ret;
                 mov_ret.op = MOP_FMOV_REG;
                 mov_ret.vd = mf_->new_vreg();
@@ -3920,6 +4110,31 @@ private:
                 load.ptr_sz = true;
                 mf_->emit(load);
                 return vd;
+            } else if (ret_loc.kind == ArgLoc::REG_MIXED &&
+                       call_type && call_type->is_aggregate()) {
+                int dest_off = struct_ret_dest_;
+
+                if (dest_off == -1) {
+                    static int cap_mixed_tmp_counter = 0;
+                    char tmp_buf[32];
+                    snprintf(tmp_buf, sizeof(tmp_buf), "__cap_mixed_buf_%d__",
+                             cap_mixed_tmp_counter++);
+                    anode sentinel = (anode)new anode_identifier(tmp_buf);
+                    sentinel->type = call_type;
+                    dest_off = locs_.alloc(sentinel);
+                }
+
+                capture_mixed_aggregate_return(dest_off, ret_loc,
+                                               call_type ? call_type->size() : ret_loc.num_regs * 8);
+
+                int vd = mf_->new_vreg();
+                MInsn load;
+                load.op = MOP_LOAD;
+                load.vd = vd;
+                load.fp_offset = dest_off;
+                load.ptr_sz = true;
+                mf_->emit(load);
+                return vd;
             } else if (ret_loc.kind == ArgLoc::REG_SSE &&
                        call_type && call_type->is_aggregate()) {
                 int dest_off = struct_ret_dest_;
@@ -4472,6 +4687,31 @@ private:
                 load.op = MOP_LOAD;
                 load.vd = vd;
                 load.fp_offset = sret_offset;
+                load.ptr_sz = true;
+                mf_->emit(load);
+                return vd;
+            } else if (ret_loc.kind == ArgLoc::REG_MIXED &&
+                       ret_type && ret_type->is_aggregate()) {
+                int dest_off = struct_ret_dest_;
+
+                if (dest_off == -1) {
+                    static int cap_mixed_tmp_counter2 = 0;
+                    char tmp_buf[32];
+                    snprintf(tmp_buf, sizeof(tmp_buf), "__cap_mixed_buf2_%d__",
+                             cap_mixed_tmp_counter2++);
+                    anode sentinel = (anode)new anode_identifier(tmp_buf);
+                    sentinel->type = ret_type;
+                    dest_off = locs_.alloc(sentinel);
+                }
+
+                capture_mixed_aggregate_return(dest_off, ret_loc,
+                                               ret_type ? ret_type->size() : ret_loc.num_regs * 8);
+
+                int vd = mf_->new_vreg();
+                MInsn load;
+                load.op = MOP_LOAD;
+                load.vd = vd;
+                load.fp_offset = dest_off;
                 load.ptr_sz = true;
                 mf_->emit(load);
                 return vd;
