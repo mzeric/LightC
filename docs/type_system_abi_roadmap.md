@@ -143,6 +143,7 @@ Work:
 - Handle single-SSE, mixed GP/SSE, and multi-SSE two-eightbyte aggregate parameters and returns.
 - Handle packed SSEUP-style float pairs/quads by moving whole SSE eightbytes with `movq` when needed.
 - Recursively classify array and nested-struct members for small aggregates instead of treating only top-level scalar fields.
+- Route aggregates containing unaligned scalar members to MEMORY class for stack arguments and hidden-pointer returns.
 - Keep more complex unsupported cases out of the simplified classifier until MIR can model full SysV classes explicitly.
 - Add cross-link ABI tests: LC caller to GCC callee, and GCC caller to LC callee.
 
@@ -193,3 +194,4 @@ Commit point:
 - 2026-06-05: P5 progressed: single-SSE aggregates, mixed GP/SSE aggregates, and two-eightbyte SSE aggregates now pass focused LC/GCC cross-link tests. Multi-SSE aggregate returns load directly into ABI `%xmmN` registers to avoid virtual-register allocation clobbering earlier return chunks.
 - 2026-06-05: P5 progressed again: packed float-pair/float-quad aggregates now track SSE chunk move width and use `movq` for whole-eightbyte XMM moves, covering SSEUP-style same-eightbyte float fields in focused LC/GCC tests.
 - 2026-06-05: P5 progressed again: the simplified SysV classifier now recursively expands array and nested-struct members for small aggregates, covering `struct { float a[2]; }` and nested float-pair wrappers in LC/GCC cross-link tests.
+- 2026-06-05: P5 progressed again: packed aggregates with unaligned scalar members now use MEMORY ABI, covering stack argument passing and hidden-pointer returns against GCC.

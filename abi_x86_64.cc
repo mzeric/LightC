@@ -112,6 +112,44 @@ static bool classify_aggregate_member(const lightc::Type *type, int byte_offset,
                                           sse_field_count, num_eightbytes);
 }
 
+static bool aggregate_contains_unaligned_member(const lightc::Type *type,
+                                                int byte_offset) {
+    if (!type)
+        return false;
+
+    if (type->is_array()) {
+        auto *arr = static_cast<const lightc::ArrayType*>(type);
+        if (!arr->is_complete() || !arr->element() || arr->length() < 0)
+            return false;
+        int elem_size = arr->element()->size();
+        if (elem_size <= 0)
+            return false;
+        for (int i = 0; i < arr->length(); i++) {
+            if (aggregate_contains_unaligned_member(arr->element(),
+                                                    byte_offset + i * elem_size))
+                return true;
+        }
+        return false;
+    }
+
+    if (type->is_aggregate()) {
+        auto *st = static_cast<const lightc::StructType*>(type);
+        if (st->is_union())
+            return false;
+        for (const lightc::FieldDecl &field : st->fields()) {
+            if (!field.type || field.bit_width >= 0)
+                continue;
+            if (aggregate_contains_unaligned_member(field.type,
+                                                    byte_offset + field.offset))
+                return true;
+        }
+        return false;
+    }
+
+    int align = type->align();
+    return align > 1 && (byte_offset % align) != 0;
+}
+
 static bool classify_simple_aggregate(const lightc::Type *type,
                                       ArgLoc::RegClass classes[8],
                                       bool reg_is_double[8],
@@ -242,6 +280,13 @@ ArgLoc X86_64ABI::assign_arg(ABICumulative &cum, const lightc::Type *type) const
             return loc;
         }
 
+        if (aggregate_contains_unaligned_member(type, 0)) {
+            loc.kind = ArgLoc::STACK;
+            loc.index = cum.stack_words;
+            cum.stack_words += (sz + 7) / 8;
+            return loc;
+        }
+
         ArgLoc::RegClass classes[8];
         bool reg_is_double[8];
         int reg_size[8];
@@ -346,6 +391,13 @@ ArgLoc X86_64ABI::assign_return(const lightc::Type *type) const {
             loc.index = REG_XMM0;
             loc.is_fp = true;
             loc.is_double = sse_field->is_double();
+            return loc;
+        }
+
+        if (aggregate_contains_unaligned_member(type, 0)) {
+            loc.kind = ArgLoc::HIDDEN_PTR;
+            loc.num_regs = 1;
+            loc.index = REG_RAX;
             return loc;
         }
 
