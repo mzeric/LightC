@@ -116,6 +116,37 @@ enum ABIRegKind {
     ABI_SRET_PTR    // callee sret: first param is hidden return pointer
 };
 
+struct MachineValueType {
+    enum class Kind {
+        Unknown,
+        Int,
+        Pointer,
+        Float,
+        Aggregate
+    };
+
+    Kind kind;
+    int bits;
+    bool is_unsigned;
+
+    MachineValueType() : kind(Kind::Unknown), bits(0), is_unsigned(false) {}
+    MachineValueType(Kind k, int b, bool uns = false)
+        : kind(k), bits(b), is_unsigned(uns) {}
+
+    static MachineValueType unknown() { return MachineValueType(); }
+    static MachineValueType integer(int bits, bool is_unsigned) {
+        return MachineValueType(Kind::Int, bits, is_unsigned);
+    }
+    static MachineValueType pointer() { return MachineValueType(Kind::Pointer, 64, true); }
+    static MachineValueType floating(int bits) { return MachineValueType(Kind::Float, bits, false); }
+    static MachineValueType aggregate(int bits) { return MachineValueType(Kind::Aggregate, bits, true); }
+
+    bool valid() const { return kind != Kind::Unknown && bits > 0; }
+    bool is_float() const { return kind == Kind::Float; }
+    bool is_pointer() const { return kind == Kind::Pointer; }
+    int size_bytes() const { return bits > 0 ? (bits + 7) / 8 : 0; }
+};
+
 // One machine instruction (virtual registers before RA, physical after)
 struct MInsn {
     MOp          op;
@@ -141,6 +172,8 @@ struct MInsn {
     bool         is_unsigned;  // true if narrow type is unsigned (affects sign/zero extension)
     int          op_size;      // operand size in bytes: 1(byte), 2(word), 4(dword), 8(qword). 0 = default
     int          src_size;     // source operand size for widening conversions (0 = same as op_size)
+    MachineValueType value_type;      // structured result/value type metadata
+    MachineValueType source_type;     // structured source type for conversions
 
     MInsn()
         : op(MOP_NOP), vd(-1), imm(0), fp_offset(0), scale(1), cc(CC_EQ),
@@ -149,6 +182,32 @@ struct MInsn {
           is_fp(false), is_double(false), is_unsigned(false), op_size(0), src_size(0) {
         vs[0] = vs[1] = -1;
         ps[0] = ps[1] = -1;
+    }
+
+    void set_value_type(MachineValueType type) {
+        value_type = type;
+        sync_value_type_legacy_fields();
+    }
+
+    void set_source_type(MachineValueType type) {
+        source_type = type;
+        if (type.valid())
+            src_size = type.size_bytes();
+    }
+
+    void sync_value_type_legacy_fields() {
+        if (!value_type.valid())
+            return;
+        int size = value_type.size_bytes();
+        if (size > 0)
+            op_size = size;
+        is_unsigned = value_type.is_unsigned;
+        if (value_type.is_pointer())
+            ptr_sz = true;
+        if (value_type.is_float()) {
+            is_fp = true;
+            is_double = (value_type.bits == 64);
+        }
     }
 
     // Reinterpret imm bits as double (for FMOV_IMM dump)

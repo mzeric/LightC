@@ -4,6 +4,7 @@
 #include "emit_final.h"
 #include "abi.h"
 #include "abi_plan.h"
+#include "machine_value_type.h"
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -525,8 +526,7 @@ private:
         insn.fp_offset = ref.offset;
         if (ref.is_global)
             insn.label = ref.label ? ref.label : "unknown";
-        insn.ptr_sz = true;
-        insn.op_size = 8;
+        MachineValueTypeManager::apply_pointer(insn);
         mf_->emit(insn);
         return vd;
     }
@@ -560,14 +560,12 @@ private:
         load.fp_offset = ref.offset;
         if (ref.is_global)
             load.label = ref.label ? ref.label : "unknown";
-        if (mem && mem->type) {
-            load.op_size = mem->type->size();
-            load.is_unsigned = is_type_unsigned(mem);
-            if (mem->type->is_pointer())
-                load.ptr_sz = true;
+        if (mem && mem->type)
+            MachineValueTypeManager::apply_value(load, mem->type);
+        if (is_fp) {
+            load.is_fp = true;
+            load.is_double = is_double_expr(mem);
         }
-        load.is_fp = is_fp;
-        load.is_double = is_fp && is_double_expr(mem);
         mf_->emit(load);
         return vd;
     }
@@ -581,11 +579,14 @@ private:
         store.fp_offset = ref.offset;
         if (ref.is_global)
             store.label = ref.label ? ref.label : "unknown";
-        store.op_size = get_op_size(mem);
-        if (mem && mem->type && mem->type->is_pointer())
-            store.ptr_sz = true;
-        store.is_fp = is_fp;
-        store.is_double = is_fp && is_double_expr(mem);
+        if (mem && mem->type)
+            MachineValueTypeManager::apply_value(store, mem->type);
+        else
+            store.op_size = get_op_size(mem);
+        if (is_fp) {
+            store.is_fp = true;
+            store.is_double = is_double_expr(mem);
+        }
         mf_->emit(store);
     }
 
@@ -1807,7 +1808,7 @@ private:
         load.op = MOP_LOAD;
         load.vd = vd;
         load.fp_offset = fp_offset;
-        load.ptr_sz = true;
+        MachineValueTypeManager::apply_pointer(load);
         mf_->emit(load);
         return vd;
     }
@@ -1847,7 +1848,10 @@ private:
             MInsn cap;
             cap.op = MOP_CAPTURE_STRUCT2;
             cap.fp_offset = dest_off;
-            cap.op_size = ret_type ? ret_type->size() : 16;
+            if (ret_type)
+                MachineValueTypeManager::apply_value(cap, ret_type);
+            else
+                cap.op_size = 16;
             mf_->emit(cap);
             return load_stack_pointer_value(dest_off);
         }
@@ -1858,10 +1862,8 @@ private:
         mov_ret.op = ret_fp ? MOP_FMOV_REG : MOP_MOV_REG;
         mov_ret.vd = vd;
         mov_ret.vs[0] = -1;
-        if (ret_type && ret_type->is_integer())
-            mov_ret.op_size = ret_type->size();
-        else if (ret_type && ret_type->is_pointer())
-            mov_ret.op_size = 8;
+        if (ret_type && !ret_type->is_aggregate())
+            MachineValueTypeManager::apply_value(mov_ret, ret_type);
         else if (ret_type && ret_type->is_aggregate())
             mov_ret.op_size = 8;
         else if (!ret_type)

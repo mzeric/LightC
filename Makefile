@@ -2,7 +2,7 @@ OBJS=token.o anode.o main.o decl.o ssa_cons2.o parse.o dfa.o ra.o lower.o \
      ssa_cons.o ssa_destruct.o emit.o isel.o burg.o codegen_burg.o \
      emit_final.o backend_pipeline.o types.o type_rules.o builtin_registry.o semantic.o \
      symbol_table.o type_builder.o abi_x86_64.o
-Headers= anode.h
+Headers= anode.h abi.h abi_plan.h machine_insn.h machine_value_type.h types.h type_rules.h
 
 CFLAGS?=-g -O2 -std=c++17
 CXXFLAGS?=-g -O2 -std=c++17
@@ -15,6 +15,12 @@ parse.cc : parse.y
 	bison -d -o parse.cc parse.y
 token.cpp : token.l parse.cc
 	flex -t token.l > token.cpp
+%.o:%.cc ${Headers}
+	${CXX} ${CXXFLAGS} -c -o $@ $<
+
+%.o:%.cpp ${Headers}
+	${CXX} ${CXXFLAGS} -c -o $@ $<
+
 %.o:%.c ${Headers}
 
 test/test_types: test/test_types.cc types.o type_rules.o types.h type_rules.h
