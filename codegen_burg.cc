@@ -3,6 +3,7 @@
 #include "burg.h"
 #include "emit_final.h"
 #include "abi.h"
+#include "abi_plan.h"
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -1692,14 +1693,28 @@ private:
         return false;
     }
 
+    std::vector<const lightc::Type*> collect_call_arg_types(anode args) const {
+        std::vector<const lightc::Type*> types;
+        for (anode a = args; a; a = ANODE_CHAIN(a)) {
+            anode arg = ANODE_VALUE(a);
+            types.push_back(arg ? arg->type : nullptr);
+        }
+        return types;
+    }
+
+    ABICallPlan build_call_plan(anode args, const lightc::Type *return_type) const {
+        if (!abi_)
+            return ABICallPlan();
+        ABICallPlanManager planner(*abi_);
+        return planner.build(collect_call_arg_types(args), return_type);
+    }
+
     // Emit call arguments using ABI to assign registers/stack.
-    CallArgInfo emit_call_args(anode args, bool sret_call, int sret_offset) {
+    CallArgInfo emit_call_args(anode args, const ABICallPlan &plan, int sret_offset) {
         CallArgInfo info;
+        bool sret_call = plan.uses_sret;
         if (!args && !sret_call) return info;
         if (!abi_ && !sret_call) return info;
-
-        ABICumulative cum;
-        if (abi_) abi_->init_cumulative(cum, false, true);
 
         // If sret, prepare hidden pointer as first argument
         // Compute LEA and spill to stack so it survives Phase 1 arg evaluation.
@@ -1726,12 +1741,7 @@ private:
             spill.ptr_sz = true;
             mf_->emit(spill);
 
-            // Consume one GP arg register
-            if (abi_) {
-                ArgLoc dummy;
-                dummy.kind = ArgLoc::REG_GP;
-                abi_->assign_arg(cum, nullptr);
-            }
+            // The call plan has already reserved the hidden first GP argument.
         }
 
         if ((!args || !abi_) && !sret_call) return info;
@@ -1782,23 +1792,26 @@ private:
         };
         std::vector<StackArg> stack_args;
         std::vector<RegArg> reg_args;
-        int stack_area_bytes = 0;
 
         // Phase 1: compute all argument values into vregs
+        int arg_index = 0;
         for (anode a = args; a; a = ANODE_CHAIN(a)) {
             anode arg = ANODE_VALUE(a);
+            const ABIArgPlan *arg_plan = nullptr;
+            if (arg_index < (int)plan.args.size())
+                arg_plan = &plan.args[arg_index];
+            arg_index++;
+
             if (!arg) continue;
             const lightc::Type *arg_type = arg->type;
             bool is_agg = arg_type && arg_type->is_aggregate();
-            ArgLoc loc = abi_->assign_arg(cum, arg_type);
+            ArgLoc loc;
+            if (arg_plan)
+                loc = arg_plan->location;
 
             if (loc.kind == ArgLoc::STACK) {
                 int arg_sz = is_agg ? arg_type->size() : (arg_type ? arg_type->size() : 8);
-                int arg_slot_bytes = ((arg_sz + 7) / 8) * 8;
                 int arg_base_offset = loc.index * 8;
-                int arg_end = arg_base_offset + arg_slot_bytes;
-                if (arg_end > stack_area_bytes)
-                    stack_area_bytes = arg_end;
 
                 if (is_agg) {
                     AggregateAddr src;
@@ -2037,7 +2050,7 @@ private:
         // Phase 2: materialize stack arguments in one contiguous outgoing
         // argument area. MEMORY-class aggregates must be byte-contiguous; a
         // sequence of pushq instructions would add padding between chunks.
-        int total_stack_bytes = (stack_area_bytes + 15) & ~15;
+        int total_stack_bytes = plan.stack_bytes;
         if (total_stack_bytes > 0) {
             MInsn sub;
             sub.op = MOP_ADJSP;
@@ -2098,7 +2111,7 @@ private:
             MInsn set_arg;
             set_arg.op = MOP_SET_ARG;
             set_arg.vs[0] = reload_vr;
-            set_arg.imm = abi_ ? abi_->gp_arg_reg(0) : 5;  // %rdi
+            set_arg.imm = (plan.sret_gp_reg >= 0) ? plan.sret_gp_reg : 5;  // %rdi
             set_arg.ptr_sz = true;
             mf_->emit(set_arg);
         }
@@ -2135,7 +2148,7 @@ private:
         }
 
         info.stack_bytes = total_stack_bytes;
-        info.sse_reg_count = cum.sse_used;
+        info.sse_reg_count = plan.vararg_xmm_count;
         return info;
     }
 
@@ -2601,8 +2614,26 @@ private:
             int builtin_result = emit_builtin_call(fn_name, args, stmt);
             if (builtin_result == -2) break; // no-return builtin (unreachable/trap)
             if (builtin_result >= 0) break;  // builtin handled, result in vreg
+
+            const lightc::Type *call_type = stmt ? stmt->type : nullptr;
+            if (!call_type && func && func->type && func->type->is_function()) {
+                auto *fty = static_cast<const lightc::FunctionType*>(func->type);
+                call_type = fty->return_type();
+            }
+
+            ABICallPlan call_plan = build_call_plan(args, call_type);
+            int sret_offset = 0;
+            if (call_plan.uses_sret) {
+                static int stmt_sret_tmp_counter = 0;
+                char tmp_buf[40];
+                snprintf(tmp_buf, sizeof(tmp_buf), "__stmt_sret_buf_%d__", stmt_sret_tmp_counter++);
+                anode sentinel = (anode)new anode_identifier(tmp_buf);
+                sentinel->type = call_type;
+                sret_offset = locs_.alloc(sentinel);
+            }
+
             // Normal call
-            CallArgInfo call_args = emit_call_args(args, false, 0);
+            CallArgInfo call_args = emit_call_args(args, call_plan, sret_offset);
             // SysV variadic callees read %al as the XMM argument register count.
             // Fixed-prototype callees ignore it, so setting it for every call is safe.
             MInsn set_eax;
@@ -4089,11 +4120,9 @@ private:
                 auto *fty = static_cast<const lightc::FunctionType*>(func->type);
                 call_type = fty->return_type();
             }
-            // Check if sret return needed
-            ArgLoc ret_loc;
-            if (abi_)
-                ret_loc = abi_->assign_return(call_type);
-            bool is_sret_call = (ret_loc.kind == ArgLoc::HIDDEN_PTR);
+            ABICallPlan call_plan = build_call_plan(args, call_type);
+            ArgLoc ret_loc = call_plan.return_location;
+            bool is_sret_call = call_plan.uses_sret;
             int sret_offset = 0;
 
             if (is_sret_call) {
@@ -4110,7 +4139,7 @@ private:
             }
 
             // Normal call
-            CallArgInfo call_args = emit_call_args(args, is_sret_call, sret_offset);
+            CallArgInfo call_args = emit_call_args(args, call_plan, sret_offset);
             MInsn set_eax;
             set_eax.op = MOP_SET_EAX;
             set_eax.imm = call_args.sse_reg_count;
@@ -4677,10 +4706,9 @@ private:
                 auto *fty = static_cast<const lightc::FunctionType*>(func->type);
                 ret_type = fty->return_type();
             }
-            ArgLoc ret_loc;
-            if (abi_)
-                ret_loc = abi_->assign_return(ret_type);
-            bool is_sret_call = (ret_loc.kind == ArgLoc::HIDDEN_PTR);
+            ABICallPlan call_plan = build_call_plan(args, ret_type);
+            ArgLoc ret_loc = call_plan.return_location;
+            bool is_sret_call = call_plan.uses_sret;
             int sret_offset = 0;
 
             if (is_sret_call) {
@@ -4697,7 +4725,7 @@ private:
             }
 
             // Normal call
-            CallArgInfo call_args = emit_call_args(args, is_sret_call, sret_offset);
+            CallArgInfo call_args = emit_call_args(args, call_plan, sret_offset);
             MInsn set_eax;
             set_eax.op = MOP_SET_EAX;
             set_eax.imm = call_args.sse_reg_count;
