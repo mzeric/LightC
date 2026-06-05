@@ -15,6 +15,9 @@ class TypeRules {
 public:
     explicit TypeRules(TypeContext *ctx);
 
+    const Type *integer_promotion(const Type *type) const;
+    const Type *usual_arithmetic_conversion(const Type *lhs_type,
+                                            const Type *rhs_type) const;
     ConversionPlan assignment_conversion(const Type *lhs_type,
                                          const Type *rhs_type) const;
     ConversionPlan return_conversion(const Type *return_type,

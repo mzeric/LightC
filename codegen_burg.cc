@@ -5,6 +5,7 @@
 #include "abi.h"
 #include "abi_plan.h"
 #include "machine_value_type.h"
+#include "type_rules.h"
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -1585,7 +1586,8 @@ private:
             if (fd->bit_width > 0 && fd->bit_width < 32)
                 return g_type_ctx->int_ty;
         }
-        return g_type_ctx->integer_promotion(ty);
+        lightc::TypeRules rules(g_type_ctx);
+        return rules.integer_promotion(ty);
     }
 
     const lightc::Type *arithmetic_common_type(anode lhs, anode rhs) {
@@ -1595,7 +1597,8 @@ private:
         const lightc::Type *rt = integer_promoted_value_type(rhs);
         if (!lt || !rt || !lt->is_arithmetic() || !rt->is_arithmetic())
             return nullptr;
-        return g_type_ctx->usual_arithmetic_conversion(lt, rt);
+        lightc::TypeRules rules(g_type_ctx);
+        return rules.usual_arithmetic_conversion(lt, rt);
     }
 
     int get_cmp_op_size(anode cmp_expr) {

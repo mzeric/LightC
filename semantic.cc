@@ -364,7 +364,7 @@ const lightc::Type *SemanticAnalyzer::analyze_binary(anode expr) {
     const lightc::Type *conv_lt = arithmetic_conversion_input_type(lhs, lt);
     const lightc::Type *conv_rt = arithmetic_conversion_input_type(rhs, rt);
     const lightc::Type *result =
-        ctx_->usual_arithmetic_conversion(conv_lt, conv_rt);
+        type_rules_.usual_arithmetic_conversion(conv_lt, conv_rt);
     if (!result) {
         error("invalid operands to %s (%s and %s)",
               anode_code_name(ANODE_CODE(expr)),
@@ -543,7 +543,7 @@ const lightc::Type *SemanticAnalyzer::analyze_comparison(anode expr) {
         const lightc::Type *conv_lt = arithmetic_conversion_input_type(lhs, lt);
         const lightc::Type *conv_rt = arithmetic_conversion_input_type(rhs, rt);
         const lightc::Type *common =
-            ctx_->usual_arithmetic_conversion(conv_lt, conv_rt);
+            type_rules_.usual_arithmetic_conversion(conv_lt, conv_rt);
         if (!lightc::TypeContext::types_equal(lt, common))
             insert_conversion(&ANODE_OPERAND(expr, 0), common);
         if (!lightc::TypeContext::types_equal(rt, common))
@@ -585,7 +585,7 @@ const lightc::Type *SemanticAnalyzer::analyze_cond(anode expr) {
             const lightc::Type *conv_tt = arithmetic_conversion_input_type(then_e, tt);
             const lightc::Type *conv_et = arithmetic_conversion_input_type(else_e, et);
             const lightc::Type *common =
-                ctx_->usual_arithmetic_conversion(conv_tt, conv_et);
+                type_rules_.usual_arithmetic_conversion(conv_tt, conv_et);
             if (!lightc::TypeContext::types_equal(tt, common))
                 insert_conversion(&ANODE_OPERAND(expr, 1), common);
             if (!lightc::TypeContext::types_equal(et, common))
@@ -762,7 +762,7 @@ const lightc::Type *SemanticAnalyzer::arithmetic_conversion_input_type(
     if (!t) return nullptr;
     if (narrow_unsigned_bitfield_promotes_to_int(expr))
         return ctx_->int_ty;
-    return ctx_->integer_promotion(t);
+    return type_rules_.integer_promotion(t);
 }
 
 void SemanticAnalyzer::set_type(anode node, const lightc::Type *t) {

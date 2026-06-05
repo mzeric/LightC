@@ -4,6 +4,19 @@ namespace lightc {
 
 TypeRules::TypeRules(TypeContext *ctx) : ctx_(ctx) {}
 
+const Type *TypeRules::integer_promotion(const Type *type) const {
+    if (!ctx_ || !type)
+        return type;
+    return ctx_->integer_promotion(type);
+}
+
+const Type *TypeRules::usual_arithmetic_conversion(const Type *lhs_type,
+                                                   const Type *rhs_type) const {
+    if (!ctx_ || !lhs_type || !rhs_type)
+        return nullptr;
+    return ctx_->usual_arithmetic_conversion(lhs_type, rhs_type);
+}
+
 ConversionPlan TypeRules::conversion_to(const Type *source,
                                         const Type *target,
                                         bool is_valid) const {
@@ -48,7 +61,7 @@ ConversionPlan TypeRules::default_argument_promotion(const Type *arg_type) const
         return ConversionPlan{arg_type, arg_type, false, false};
 
     if (arg_type->is_integer()) {
-        const Type *target = ctx_->integer_promotion(arg_type);
+        const Type *target = integer_promotion(arg_type);
         return conversion_to(arg_type, target,
                              TypeContext::is_argument_convertible(arg_type, target));
     }

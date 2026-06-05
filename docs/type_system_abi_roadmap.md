@@ -187,6 +187,7 @@ Status:
 - Shared conversion emission now covers both DAG and direct fallback paths in the backend.
 - Backend arithmetic signedness selection now asks the canonical type system for the common arithmetic type, preserving only expression-specific bitfield promotion handling locally.
 - `TypeContext` now exposes context-specific conversion predicates for scalar, assignment, return, and argument contexts; `TypeRules` consumes those APIs instead of the broad compatibility predicate.
+- `TypeRules` is now also the frontend/lowering/backend entry point for integer promotion and usual arithmetic conversion queries.
 - csmith safe helper lowering remains in the backend because it implements helper operation semantics; it is no longer treated as parameter-repair fallback.
 - The old direct emitter remains only as a matcher coverage fallback, not as a separate call/conversion implementation strategy.
 
@@ -211,4 +212,5 @@ Commit point:
 - 2026-06-05: P7 progressed: DAG and direct `CONVERT_EXPR` emission now share one typed conversion helper, which records both destination `MachineValueType` and source type metadata. A regression during this refactor exposed why source and destination signedness must remain distinct: `uint8_t -> int` must choose zero-extension from the source type even though the destination type is signed. Final emission now uses `source_type` for widening conversion signedness.
 - 2026-06-05: P7 progressed again: backend comparison/division signedness now derives from `TypeContext::usual_arithmetic_conversion()` through a small expression-aware wrapper that handles bitfield promotion before calling the canonical type rule. This removes the previous hand-coded same-size/mixed-signedness decision tree from `codegen_burg.cc`.
 - 2026-06-05: P7 progressed again: broad `TypeContext::is_convertible()` has been split into scalar, assignment, return, and argument conversion predicates. The old API remains as an assignment-compatible wrapper for existing callers/tests, while `TypeRules` now consumes the context-specific predicates.
+- 2026-06-05: P7 progressed again: `TypeRules` now exposes integer-promotion and usual-arithmetic-conversion queries. `semantic.cc`, `lower.cc`, and backend signedness selection call the manager instead of reaching directly into `TypeContext`, leaving only expression-context handling such as bitfield promotion local to the caller.
 - 2026-06-05: P7 verification passed: `make`, `make test`, `bash test/run_tests.sh`, focused csmith/helper/float/ABI scripts, a visible 20-seed level-3 csmith batch (`19/19` LightC-testable seeds passed, `1` GCC/csmith oracle reject), and a final 3-seed mini csmith smoke all completed without LightC failures.

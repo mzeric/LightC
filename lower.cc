@@ -1,6 +1,7 @@
 #include "anode.h"
 #include "lower.h"
 #include "types.h"
+#include "type_rules.h"
 
 static size_t tmp_name_id = 0;
 
@@ -135,13 +136,14 @@ anode create_tmp_var_raw(const lightc::Type *type, const char *prefix) {
 static const lightc::Type *integer_promoted_expr_type(anode val) {
     if (!g_type_ctx || !val)
         return nullptr;
+    lightc::TypeRules rules(g_type_ctx);
     int code = anode_code(val);
     if (code == BIT_NOT_EXPR || code == NEGATE_EXPR) {
         anode op = ANODE_OPERAND(val, 0);
         const lightc::Type *op_ty = op ? op->type : nullptr;
         if (!op_ty || !op_ty->is_integer())
             return nullptr;
-        return g_type_ctx->integer_promotion(op_ty);
+        return rules.integer_promotion(op_ty);
     }
 
     if (code == LSHIFT_EXPR || code == RSHIFT_EXPR) {
@@ -149,7 +151,7 @@ static const lightc::Type *integer_promoted_expr_type(anode val) {
         const lightc::Type *lhs_ty = lhs ? lhs->type : nullptr;
         if (!lhs_ty || !lhs_ty->is_integer())
             return nullptr;
-        return g_type_ctx->integer_promotion(lhs_ty);
+        return rules.integer_promotion(lhs_ty);
     }
 
     if (code == BIT_AND_EXPR || code == BIT_IOR_EXPR || code == BIT_XOR_EXPR ||
@@ -161,7 +163,7 @@ static const lightc::Type *integer_promoted_expr_type(anode val) {
         const lightc::Type *rhs_ty = rhs ? rhs->type : nullptr;
         if (!lhs_ty || !rhs_ty || !lhs_ty->is_arithmetic() || !rhs_ty->is_arithmetic())
             return nullptr;
-        return g_type_ctx->usual_arithmetic_conversion(lhs_ty, rhs_ty);
+        return rules.usual_arithmetic_conversion(lhs_ty, rhs_ty);
     }
 
     return nullptr;
