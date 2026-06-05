@@ -37,6 +37,16 @@ class BurgCodegen : public Codegen {
         int sse_reg_count = 0;
     };
 
+    struct PreparedCall {
+        anode expr = nullptr;
+        anode func = nullptr;
+        anode args = nullptr;
+        const char *fn_name = "";
+        const lightc::Type *return_type = nullptr;
+        ABICallPlan plan;
+        int sret_offset = 0;
+    };
+
 public:
     BurgCodegen(LocationManager &locs, TargetABI *abi = nullptr)
         : locs_(locs), mf_(NULL), label_counter_(0), abi_(abi), sret_vreg_(-1), sret_spill_off_(-1), struct_ret_dest_(-1) {
@@ -1718,6 +1728,185 @@ private:
                              mf_->func_ret_type);
     }
 
+    anode call_function(anode call_expr) const {
+        return call_expr ? ANODE_OPERAND(call_expr, 0) : nullptr;
+    }
+
+    anode call_arguments(anode call_expr) const {
+        return call_expr ? ANODE_OPERAND(call_expr, 1) : nullptr;
+    }
+
+    const char *call_function_name(anode func) const {
+        if (!func)
+            return "";
+        anode name_node = decl_name(func);
+        if (name_node && anode_code(name_node) == IDENTIFIER_NODE)
+            return IDENTIFIER_POINTER(name_node);
+        return "";
+    }
+
+    const lightc::Type *call_return_type(anode call_expr, anode func) const {
+        const lightc::Type *type = call_expr ? call_expr->type : nullptr;
+        if (!type && func && func->type && func->type->is_function()) {
+            auto *fty = static_cast<const lightc::FunctionType*>(func->type);
+            type = fty->return_type();
+        }
+        return type;
+    }
+
+    int allocate_call_temp(const char *prefix, const lightc::Type *type) {
+        static int call_temp_counter = 0;
+        char tmp_buf[64];
+        snprintf(tmp_buf, sizeof(tmp_buf), "__%s_%d__", prefix, call_temp_counter++);
+        anode sentinel = (anode)new anode_identifier(tmp_buf);
+        sentinel->type = type;
+        return locs_.alloc(sentinel);
+    }
+
+    PreparedCall prepare_call(anode call_expr, bool discard_result) {
+        PreparedCall call;
+        call.expr = call_expr;
+        call.func = call_function(call_expr);
+        call.args = call_arguments(call_expr);
+        call.fn_name = call_function_name(call.func);
+        call.return_type = call_return_type(call_expr, call.func);
+        call.plan = build_call_plan(call.args, call.return_type);
+        if (call.plan.uses_sret) {
+            if (!discard_result && struct_ret_dest_ != -1)
+                call.sret_offset = struct_ret_dest_;
+            else
+                call.sret_offset = allocate_call_temp("sret_buf", call.return_type);
+        }
+        return call;
+    }
+
+    void emit_prepared_call(const PreparedCall &call) {
+        CallArgInfo call_args = emit_call_args(call.args, call.plan, call.sret_offset);
+
+        MInsn set_eax;
+        set_eax.op = MOP_SET_EAX;
+        set_eax.imm = call_args.sse_reg_count;
+        mf_->emit(set_eax);
+
+        MInsn insn;
+        insn.op = MOP_CALL;
+        insn.label = strdup(call.fn_name ? call.fn_name : "");
+        mf_->emit(insn);
+
+        if (call_args.stack_bytes > 0) {
+            MInsn adjsp;
+            adjsp.op = MOP_ADJSP;
+            adjsp.imm = -call_args.stack_bytes;
+            mf_->emit(adjsp);
+        }
+    }
+
+    int load_stack_pointer_value(int fp_offset) {
+        int vd = mf_->new_vreg();
+        MInsn load;
+        load.op = MOP_LOAD;
+        load.vd = vd;
+        load.fp_offset = fp_offset;
+        load.ptr_sz = true;
+        mf_->emit(load);
+        return vd;
+    }
+
+    int capture_call_result(const PreparedCall &call) {
+        const lightc::Type *ret_type = call.return_type;
+        ArgLoc ret_loc = call.plan.return_location;
+
+        if (call.plan.uses_sret)
+            return load_stack_pointer_value(call.sret_offset);
+
+        if (ret_loc.kind == ArgLoc::REG_MIXED && ret_type && ret_type->is_aggregate()) {
+            int dest_off = struct_ret_dest_;
+            if (dest_off == -1)
+                dest_off = allocate_call_temp("cap_mixed_buf", ret_type);
+
+            capture_mixed_aggregate_return(dest_off, ret_loc,
+                                           ret_type ? ret_type->size() : ret_loc.num_regs * 8);
+            return load_stack_pointer_value(dest_off);
+        }
+
+        if (ret_loc.kind == ArgLoc::REG_SSE && ret_type && ret_type->is_aggregate()) {
+            int dest_off = struct_ret_dest_;
+            if (dest_off == -1)
+                dest_off = allocate_call_temp("cap_sse_buf", ret_type);
+
+            capture_sse_aggregate_return(dest_off, ret_loc.is_double, ret_loc.index,
+                                         sse_aggregate_move_size(ret_loc, 0));
+            return load_stack_pointer_value(dest_off);
+        }
+
+        if (ret_loc.kind == ArgLoc::REG_GP && ret_type && ret_type->is_aggregate()) {
+            int dest_off = struct_ret_dest_;
+            if (dest_off == -1)
+                dest_off = allocate_call_temp("cap_buf", ret_type);
+
+            MInsn cap;
+            cap.op = MOP_CAPTURE_STRUCT2;
+            cap.fp_offset = dest_off;
+            cap.op_size = ret_type ? ret_type->size() : 16;
+            mf_->emit(cap);
+            return load_stack_pointer_value(dest_off);
+        }
+
+        bool ret_fp = (ret_loc.kind == ArgLoc::REG_SSE);
+        int vd = mf_->new_vreg();
+        MInsn mov_ret;
+        mov_ret.op = ret_fp ? MOP_FMOV_REG : MOP_MOV_REG;
+        mov_ret.vd = vd;
+        mov_ret.vs[0] = -1;
+        if (ret_type && ret_type->is_integer())
+            mov_ret.op_size = ret_type->size();
+        else if (ret_type && ret_type->is_pointer())
+            mov_ret.op_size = 8;
+        else if (ret_type && ret_type->is_aggregate())
+            mov_ret.op_size = 8;
+        else if (!ret_type)
+            mov_ret.op_size = 8;
+
+        if (ret_loc.kind == ArgLoc::REG_GP) {
+            mov_ret.abi_reg = ABI_RETURN_GP;
+        } else if (ret_loc.kind == ArgLoc::REG_SSE) {
+            mov_ret.abi_reg = ABI_RETURN_SSE;
+            mov_ret.is_fp = true;
+            mov_ret.is_double = ret_loc.is_double;
+        }
+        mf_->emit(mov_ret);
+        return vd;
+    }
+
+    int emit_call_expression(anode call_expr) {
+        anode func = call_function(call_expr);
+        anode args = call_arguments(call_expr);
+        const char *fn_name = call_function_name(func);
+
+        int builtin_result = emit_builtin_call(fn_name, args, call_expr);
+        if (builtin_result == -2)
+            return mf_->new_vreg();
+        if (builtin_result >= 0)
+            return builtin_result;
+
+        PreparedCall call = prepare_call(call_expr, false);
+        emit_prepared_call(call);
+        return capture_call_result(call);
+    }
+
+    void emit_call_statement(anode call_expr) {
+        anode func = call_function(call_expr);
+        anode args = call_arguments(call_expr);
+        const char *fn_name = call_function_name(func);
+
+        int builtin_result = emit_builtin_call(fn_name, args, call_expr);
+        if (builtin_result == -2 || builtin_result >= 0)
+            return;
+
+        PreparedCall call = prepare_call(call_expr, true);
+        emit_prepared_call(call);
+    }
+
     // Emit call arguments using ABI to assign registers/stack.
     CallArgInfo emit_call_args(anode args, const ABICallPlan &plan, int sret_offset) {
         CallArgInfo info;
@@ -2610,56 +2799,7 @@ private:
             break;
         }
         case CALL_EXPR: {
-            anode func = ANODE_OPERAND(stmt, 0);
-            anode args = ANODE_OPERAND(stmt, 1);
-            const char* fn_name = "";
-            if (func) {
-                anode name_node = decl_name(func);
-                if (name_node && anode_code(name_node) == IDENTIFIER_NODE) {
-                    fn_name = IDENTIFIER_POINTER(name_node);
-                }
-            }
-            // Try builtin first
-            int builtin_result = emit_builtin_call(fn_name, args, stmt);
-            if (builtin_result == -2) break; // no-return builtin (unreachable/trap)
-            if (builtin_result >= 0) break;  // builtin handled, result in vreg
-
-            const lightc::Type *call_type = stmt ? stmt->type : nullptr;
-            if (!call_type && func && func->type && func->type->is_function()) {
-                auto *fty = static_cast<const lightc::FunctionType*>(func->type);
-                call_type = fty->return_type();
-            }
-
-            ABICallPlan call_plan = build_call_plan(args, call_type);
-            int sret_offset = 0;
-            if (call_plan.uses_sret) {
-                static int stmt_sret_tmp_counter = 0;
-                char tmp_buf[40];
-                snprintf(tmp_buf, sizeof(tmp_buf), "__stmt_sret_buf_%d__", stmt_sret_tmp_counter++);
-                anode sentinel = (anode)new anode_identifier(tmp_buf);
-                sentinel->type = call_type;
-                sret_offset = locs_.alloc(sentinel);
-            }
-
-            // Normal call
-            CallArgInfo call_args = emit_call_args(args, call_plan, sret_offset);
-            // SysV variadic callees read %al as the XMM argument register count.
-            // Fixed-prototype callees ignore it, so setting it for every call is safe.
-            MInsn set_eax;
-            set_eax.op = MOP_SET_EAX;
-            set_eax.imm = call_args.sse_reg_count;
-            mf_->emit(set_eax);
-            MInsn call;
-            call.op = MOP_CALL;
-            call.label = strdup(fn_name ? fn_name : "");
-            mf_->emit(call);
-            // Clean up stack if we pushed arguments
-            if (call_args.stack_bytes > 0) {
-                MInsn adjsp;
-                adjsp.op = MOP_ADJSP;
-                adjsp.imm = -call_args.stack_bytes;
-                mf_->emit(adjsp);
-            }
+            emit_call_statement(stmt);
             break;
         }
         case IR_GOTO: {
@@ -4110,181 +4250,9 @@ private:
             }
         }
         case CALL_EXPR: {
-            anode func = node->ir_node ? ANODE_OPERAND(node->ir_node, 0) : nullptr;
-            anode args = node->ir_node ? ANODE_OPERAND(node->ir_node, 1) : nullptr;
-            const char* fn_name = "";
-            if (func) {
-                anode name_node = decl_name(func);
-                if (name_node && anode_code(name_node) == IDENTIFIER_NODE) {
-                    fn_name = IDENTIFIER_POINTER(name_node);
-                }
-            }
-            // Try builtin first
-            int builtin_result = emit_builtin_call(fn_name, args, node->ir_node);
-            if (builtin_result == -2) return mf_->new_vreg(); // no-return builtin
-            if (builtin_result >= 0) return builtin_result;
-            // Determine return type from CALL_EXPR type or from function declaration
-            const lightc::Type *call_type = node->ir_node ? node->ir_node->type : nullptr;
-            if (!call_type && func && func->type && func->type->is_function()) {
-                auto *fty = static_cast<const lightc::FunctionType*>(func->type);
-                call_type = fty->return_type();
-            }
-            ABICallPlan call_plan = build_call_plan(args, call_type);
-            ArgLoc ret_loc = call_plan.return_location;
-            bool is_sret_call = call_plan.uses_sret;
-            int sret_offset = 0;
-
-            if (is_sret_call) {
-                if (struct_ret_dest_ != -1) {
-                    sret_offset = struct_ret_dest_;
-                } else {
-                    static int sret_tmp_counter = 0;
-                    char tmp_buf[32];
-                    snprintf(tmp_buf, sizeof(tmp_buf), "__sret_buf_%d__", sret_tmp_counter++);
-                    anode sentinel = (anode)new anode_identifier(tmp_buf);
-                    sentinel->type = call_type;
-                    sret_offset = locs_.alloc(sentinel);
-                }
-            }
-
-            // Normal call
-            CallArgInfo call_args = emit_call_args(args, call_plan, sret_offset);
-            MInsn set_eax;
-            set_eax.op = MOP_SET_EAX;
-            set_eax.imm = call_args.sse_reg_count;
-            mf_->emit(set_eax);
-            MInsn call;
-            call.op = MOP_CALL;
-            call.label = strdup(fn_name ? fn_name : "");
-            mf_->emit(call);
-            // Clean up stack if we pushed arguments
-            if (call_args.stack_bytes > 0) {
-                MInsn adjsp;
-                adjsp.op = MOP_ADJSP;
-                adjsp.imm = -call_args.stack_bytes;
-                mf_->emit(adjsp);
-            }
-
-            // Capture return value
-            if (is_sret_call) {
-                // sret: result is already written to sret_offset, return a placeholder
-                // The sret pointer was in %rax after call — we don't need it
-                // The struct data is at sret_offset on our stack
-                // Caller should use sret_offset directly for subsequent loads
-                // For now, return a vreg that loads from sret_offset
-                int vd = mf_->new_vreg();
-                MInsn load;
-                load.op = MOP_LOAD;
-                load.vd = vd;
-                load.fp_offset = sret_offset;
-                load.ptr_sz = true;
-                mf_->emit(load);
-                return vd;
-            } else if (ret_loc.kind == ArgLoc::REG_MIXED &&
-                       call_type && call_type->is_aggregate()) {
-                int dest_off = struct_ret_dest_;
-
-                if (dest_off == -1) {
-                    static int cap_mixed_tmp_counter = 0;
-                    char tmp_buf[32];
-                    snprintf(tmp_buf, sizeof(tmp_buf), "__cap_mixed_buf_%d__",
-                             cap_mixed_tmp_counter++);
-                    anode sentinel = (anode)new anode_identifier(tmp_buf);
-                    sentinel->type = call_type;
-                    dest_off = locs_.alloc(sentinel);
-                }
-
-                capture_mixed_aggregate_return(dest_off, ret_loc,
-                                               call_type ? call_type->size() : ret_loc.num_regs * 8);
-
-                int vd = mf_->new_vreg();
-                MInsn load;
-                load.op = MOP_LOAD;
-                load.vd = vd;
-                load.fp_offset = dest_off;
-                load.ptr_sz = true;
-                mf_->emit(load);
-                return vd;
-            } else if (ret_loc.kind == ArgLoc::REG_SSE &&
-                       call_type && call_type->is_aggregate()) {
-                int dest_off = struct_ret_dest_;
-
-                if (dest_off == -1) {
-                    static int cap_sse_tmp_counter = 0;
-                    char tmp_buf[32];
-                    snprintf(tmp_buf, sizeof(tmp_buf), "__cap_sse_buf_%d__",
-                             cap_sse_tmp_counter++);
-                    anode sentinel = (anode)new anode_identifier(tmp_buf);
-                    sentinel->type = call_type;
-                    dest_off = locs_.alloc(sentinel);
-                }
-
-                capture_sse_aggregate_return(dest_off, ret_loc.is_double, ret_loc.index);
-
-                int vd = mf_->new_vreg();
-                MInsn load;
-                load.op = MOP_LOAD;
-                load.vd = vd;
-                load.fp_offset = dest_off;
-                load.ptr_sz = true;
-                mf_->emit(load);
-                return vd;
-            } else if (ret_loc.kind == ArgLoc::REG_GP &&
-                       call_type && call_type->is_aggregate()) {
-                // Small aggregate return: capture %rax/%rdx bytes into a stack object.
-                int dest_off = struct_ret_dest_;
-
-                if (dest_off == -1) {
-                    static int cap_tmp_counter = 0;
-                    char tmp_buf[32];
-                    snprintf(tmp_buf, sizeof(tmp_buf), "__cap_buf_%d__", cap_tmp_counter++);
-                    anode sentinel = (anode)new anode_identifier(tmp_buf);
-                    sentinel->type = call_type;
-                    dest_off = locs_.alloc(sentinel);
-                }
-
-                MInsn cap;
-                cap.op = MOP_CAPTURE_STRUCT2;
-                cap.fp_offset = dest_off;
-                cap.op_size = call_type ? call_type->size() : 16;
-
-                mf_->emit(cap);
-
-                int vd = mf_->new_vreg();
-                MInsn load;
-                load.op = MOP_LOAD;
-                load.vd = vd;
-                load.fp_offset = dest_off;
-                load.ptr_sz = true;
-                mf_->emit(load);
-                return vd;
-            } else {
-                // Normal scalar return
-                bool ret_fp = (ret_loc.kind == ArgLoc::REG_SSE);
-                int vd = mf_->new_vreg();
-                MInsn mov_ret;
-                mov_ret.op = ret_fp ? MOP_FMOV_REG : MOP_MOV_REG;
-                mov_ret.vd = vd;
-                mov_ret.vs[0] = -1;
-                if (call_type && call_type->is_integer())
-                    mov_ret.op_size = call_type->size();
-                else if (call_type && call_type->is_pointer())
-                    mov_ret.op_size = 8;
-                else if (call_type && call_type->is_aggregate())
-                    mov_ret.op_size = 8;
-                else if (!call_type)
-                    mov_ret.op_size = 8;
-                if (ret_loc.kind == ArgLoc::REG_GP) {
-                    mov_ret.abi_reg = ABI_RETURN_GP;
-                } else if (ret_loc.kind == ArgLoc::REG_SSE) {
-                    mov_ret.abi_reg = ABI_RETURN_SSE;
-                    mov_ret.is_fp = true;
-                    mov_ret.is_double = ret_loc.is_double;
-                }
-                mf_->emit(mov_ret);
-                return vd;
-            }
-        }        default:
+            return emit_call_expression(node->ir_node);
+        }
+        default:
             return mf_->new_vreg();
         }
     }
@@ -4696,166 +4664,7 @@ private:
             }
         }
         case CALL_EXPR: {
-            anode func = ANODE_OPERAND(expr, 0);
-            anode args = ANODE_OPERAND(expr, 1);
-            const char* fn_name = "";
-            if (func) {
-                anode name_node = decl_name(func);
-                if (name_node && anode_code(name_node) == IDENTIFIER_NODE) {
-                    fn_name = IDENTIFIER_POINTER(name_node);
-                }
-            }
-            // Try builtin first
-            int builtin_result = emit_builtin_call(fn_name, args, expr);
-            if (builtin_result == -2) return mf_->new_vreg(); // no-return builtin
-            if (builtin_result >= 0) return builtin_result;
-            // Determine return type
-            const lightc::Type *ret_type = expr->type;
-            if (!ret_type && func && func->type && func->type->is_function()) {
-                auto *fty = static_cast<const lightc::FunctionType*>(func->type);
-                ret_type = fty->return_type();
-            }
-            ABICallPlan call_plan = build_call_plan(args, ret_type);
-            ArgLoc ret_loc = call_plan.return_location;
-            bool is_sret_call = call_plan.uses_sret;
-            int sret_offset = 0;
-
-            if (is_sret_call) {
-                if (struct_ret_dest_ != -1) {
-                    sret_offset = struct_ret_dest_;
-                } else {
-                    static int sret_tmp_counter2 = 0;
-                    char tmp_buf[32];
-                    snprintf(tmp_buf, sizeof(tmp_buf), "__sret_buf2_%d__", sret_tmp_counter2++);
-                    anode sentinel = (anode)new anode_identifier(tmp_buf);
-                    sentinel->type = ret_type;
-                    sret_offset = locs_.alloc(sentinel);
-                }
-            }
-
-            // Normal call
-            CallArgInfo call_args = emit_call_args(args, call_plan, sret_offset);
-            MInsn set_eax;
-            set_eax.op = MOP_SET_EAX;
-            set_eax.imm = call_args.sse_reg_count;
-            mf_->emit(set_eax);
-            MInsn call;
-            call.op = MOP_CALL;
-            call.label = strdup(fn_name ? fn_name : "");
-            mf_->emit(call);
-            if (call_args.stack_bytes > 0) {
-                MInsn adjsp;
-                adjsp.op = MOP_ADJSP;
-                adjsp.imm = -call_args.stack_bytes;
-                mf_->emit(adjsp);
-            }
-
-            if (is_sret_call) {
-                int vd = mf_->new_vreg();
-                MInsn load;
-                load.op = MOP_LOAD;
-                load.vd = vd;
-                load.fp_offset = sret_offset;
-                load.ptr_sz = true;
-                mf_->emit(load);
-                return vd;
-            } else if (ret_loc.kind == ArgLoc::REG_MIXED &&
-                       ret_type && ret_type->is_aggregate()) {
-                int dest_off = struct_ret_dest_;
-
-                if (dest_off == -1) {
-                    static int cap_mixed_tmp_counter2 = 0;
-                    char tmp_buf[32];
-                    snprintf(tmp_buf, sizeof(tmp_buf), "__cap_mixed_buf2_%d__",
-                             cap_mixed_tmp_counter2++);
-                    anode sentinel = (anode)new anode_identifier(tmp_buf);
-                    sentinel->type = ret_type;
-                    dest_off = locs_.alloc(sentinel);
-                }
-
-                capture_mixed_aggregate_return(dest_off, ret_loc,
-                                               ret_type ? ret_type->size() : ret_loc.num_regs * 8);
-
-                int vd = mf_->new_vreg();
-                MInsn load;
-                load.op = MOP_LOAD;
-                load.vd = vd;
-                load.fp_offset = dest_off;
-                load.ptr_sz = true;
-                mf_->emit(load);
-                return vd;
-            } else if (ret_loc.kind == ArgLoc::REG_SSE &&
-                       ret_type && ret_type->is_aggregate()) {
-                int dest_off = struct_ret_dest_;
-
-                if (dest_off == -1) {
-                    static int cap_sse_tmp_counter2 = 0;
-                    char tmp_buf[32];
-                    snprintf(tmp_buf, sizeof(tmp_buf), "__cap_sse_buf2_%d__",
-                             cap_sse_tmp_counter2++);
-                    anode sentinel = (anode)new anode_identifier(tmp_buf);
-                    sentinel->type = ret_type;
-                    dest_off = locs_.alloc(sentinel);
-                }
-
-                capture_sse_aggregate_return(dest_off, ret_loc.is_double, ret_loc.index);
-
-                int vd = mf_->new_vreg();
-                MInsn load;
-                load.op = MOP_LOAD;
-                load.vd = vd;
-                load.fp_offset = dest_off;
-                load.ptr_sz = true;
-                mf_->emit(load);
-                return vd;
-            } else if (ret_loc.kind == ArgLoc::REG_GP &&
-                       ret_type && ret_type->is_aggregate()) {
-                int dest_off = struct_ret_dest_;
-
-                if (dest_off == -1) {
-                    static int cap_tmp_counter2 = 0;
-                    char tmp_buf[32];
-                    snprintf(tmp_buf, sizeof(tmp_buf), "__cap_buf2_%d__", cap_tmp_counter2++);
-                    anode sentinel = (anode)new anode_identifier(tmp_buf);
-                    sentinel->type = ret_type;
-                    dest_off = locs_.alloc(sentinel);
-                }
-
-                MInsn cap;
-                cap.op = MOP_CAPTURE_STRUCT2;
-                cap.fp_offset = dest_off;
-                cap.op_size = ret_type ? ret_type->size() : 16;
-                mf_->emit(cap);
-
-                int vd = mf_->new_vreg();
-                MInsn load;
-                load.op = MOP_LOAD;
-                load.vd = vd;
-                load.fp_offset = dest_off;
-                load.ptr_sz = true;
-                mf_->emit(load);
-                return vd;
-            } else {
-                bool ret_fp = (ret_loc.kind == ArgLoc::REG_SSE);
-                int vd = mf_->new_vreg();
-                MInsn mov_ret;
-                mov_ret.op = ret_fp ? MOP_FMOV_REG : MOP_MOV_REG;
-                mov_ret.vd = vd;
-                mov_ret.vs[0] = -1;
-                if (ret_type && ret_type->is_integer())
-                    mov_ret.op_size = ret_type->size();
-                else if (ret_type && ret_type->is_pointer())
-                    mov_ret.op_size = 8;
-                if (ret_loc.kind == ArgLoc::REG_GP) {
-                    mov_ret.abi_reg = ABI_RETURN_GP;
-                } else if (ret_loc.kind == ArgLoc::REG_SSE) {
-                    mov_ret.abi_reg = ABI_RETURN_SSE;
-                    mov_ret.is_fp = true;
-                    mov_ret.is_double = ret_loc.is_double;
-                }
-                mf_->emit(mov_ret);
-                return vd;
-            }
+            return emit_call_expression(expr);
         }
         default:
             return mf_->new_vreg();
